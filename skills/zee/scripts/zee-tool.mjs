@@ -2636,6 +2636,9 @@ function detectFormalChecks(targetRepo, canDiff) {
         if (!coveredFiles.includes(normalized)) coveredFiles.push(normalized);
       }
       const syncCommit = syncMatch ? syncMatch[1] : null;
+      // 技能目录内的驱动脚本在“先提交再记 sync commit”约定下必然晚于 sync commit 入库，不参与过期判定，否则新建即告警
+      const skillDirRel = path.relative(targetRepo, path.dirname(skillPath)).split(path.sep).join("/");
+      const diffFiles = coveredFiles.filter((f) => !(f === skillDirRel || f.startsWith(`${skillDirRel}/`)));
       let status = syncCommit ? "unknown" : "no-sync-commit";
       let changedFiles = [];
       if (syncCommit && canDiff) {
@@ -2643,8 +2646,10 @@ function detectFormalChecks(targetRepo, canDiff) {
           execFileSync("git", ["-C", targetRepo, "rev-parse", "--verify", "--quiet", `${syncCommit}^{commit}`], { stdio: ["ignore", "pipe", "pipe"] });
           if (coveredFiles.length === 0) {
             status = "no-coverage";
+          } else if (diffFiles.length === 0) {
+            status = "in-sync";
           } else {
-            const out = execFileSync("git", ["-C", targetRepo, "diff", "--name-only", syncCommit, "--", ...coveredFiles], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+            const out = execFileSync("git", ["-C", targetRepo, "diff", "--name-only", syncCommit, "--", ...diffFiles], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
             changedFiles = out ? out.split(/\r?\n/) : [];
             status = changedFiles.length > 0 ? "stale" : "in-sync";
           }

@@ -14,7 +14,7 @@
   - `/zee-why`（自动，来自 `why`）：只读溯源，用 `git log -L` / `blame` / PR / 决策记录回答“为什么这样写”，推断标 `[推断]`。
   - `/zee-catchup`（自动，合并 `ketchup` 与 `bro`）：只读进度速览与待拍板清单，`plain` 模式把上一条回复说成人话。
   - 自动唤醒：`zee-why` / `zee-catchup` 不设 `disable-model-invocation`，`allow_implicit_invocation: true`，Pi 路由段与 `rules/AGENTS.md` 写明触发语；Pi 里显式调用时走 review 只读锁。
-- `doctor --repo` 新增 `projectProfile.formalChecks[]`：扫描 `.agents/skills`、`.pi/skills` 等目录下带 sync commit 的项目内校验技能，用 `git diff --name-only <sync> -- <覆盖文件>` 判定 `in-sync` / `stale` / `unknown-commit` / `no-sync-commit` / `no-coverage`，过期时告警；`feature.md` / `bug-fix.md` / `design.md` 收口时据此自动按 `/zee-prove` B 节复核。
+- `doctor --repo` 新增 `projectProfile.formalChecks[]`：扫描 `.agents/skills`、`.pi/skills` 等目录下带 sync commit 的项目内校验技能，用 `git diff --name-only <sync> -- <覆盖文件>` 判定 `in-sync` / `stale` / `unknown-commit` / `no-sync-commit` / `no-coverage`，过期时告警（技能目录内的驱动脚本按“先提交再记 sync commit”必然晚于 sync commit，不参与判定）；`feature.md` / `bug-fix.md` / `design.md` / `perf.md` 收口时据此自动按 `/zee-prove` B 节复核。
 - Pi 扩展新增 `/zee-hud` 多行 HUD 仪表（`pi-extension/hud.ts`，`setWidget("zee-hud", …, aboveEditor)`）：
   - 工作流：当前运行 slug/状态/耗时、单元进度条与活动单元（含并行数、失败数）、委派预算条（达 70% 截断线变色并提示合流）、`resumeNext` 接棒、`decisions.tsv` 最近一条决策；
   - 子代理：每个运行中 `zee_subagent` 的角色·车道、任务摘要、模型:思考档位、耗时、轮次、成本，以及在途工具与参数或纯思考计时；结束后保留 10 分钟完成/异常行；

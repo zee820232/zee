@@ -1023,9 +1023,10 @@ test("doctor 识别项目内形式化校验技能：同步 / 过期 / sync commi
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(
       path.join(dir, "SKILL.md"),
-      `---\nname: ${name}\ndescription: test\n---\n\n## Run\n\nnode check.mjs\n\n## Coverage record\n\n| Check | Covers |\n|---|---|\n| \`check.mjs\` | \`src/orders.js\`: \`submit\` |\n\n**Sync commit: \`${sha}\`**\n\n## Notes\n\n\`src/other.js\`\n`,
+      `---\nname: ${name}\ndescription: test\n---\n\n## Run\n\nnode check.mjs\n\n## Coverage record\n\n| Check | Covers |\n|---|---|\n| \`check.mjs\` | \`src/orders.js\`: \`submit\` |\n| \`.agents/skills/${name}/run.mjs\` | harness |\n\n**Sync commit: \`${sha}\`**\n\n## Notes\n\n\`src/other.js\`\n`,
       "utf8",
     );
+    fs.writeFileSync(path.join(dir, "run.mjs"), "// harness\n", "utf8");
   };
   try {
     fs.mkdirSync(path.join(repo, "src"), { recursive: true });
@@ -1037,12 +1038,15 @@ test("doctor 识别项目内形式化校验技能：同步 / 过期 / sync commi
     const sha = git("rev-parse", "--short", "HEAD");
     writeSkill("order-check", sha);
     writeSkill("ghost-check", "deadbee");
+    // 技能与驱动脚本按约定在 sync commit 之后入库，不应被判过期
+    git("add", ".");
+    git("commit", "-qm", "add formal skills");
 
     const doc1 = JSON.parse(runTool(["doctor", "--repo", repo], { env }).stdout);
     const byName = (doc) => Object.fromEntries(doc.projectProfile.formalChecks.map((c) => [c.name, c]));
     let checks = byName(doc1);
     assert.equal(checks["order-check"].status, "in-sync");
-    assert.deepEqual(checks["order-check"].coveredFiles.sort(), ["check.mjs", "src/orders.js"]);
+    assert.deepEqual(checks["order-check"].coveredFiles.sort(), [".agents/skills/order-check/run.mjs", "check.mjs", "src/orders.js"]);
     assert.equal(checks["ghost-check"].status, "unknown-commit");
     assert.equal(doc1.warnings.some((w) => w.includes("ghost-check")), true);
     assert.equal(doc1.warnings.some((w) => w.includes("order-check")), false);

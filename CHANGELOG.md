@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- 从 `cursor/plugins/pstack`（commit `4d5593e`）移植 3 个专项技能，全部只能显式调用：
+  - `/zee-interrogate`：至少派出 2 个不同模型家族的 adversary，各自在 `sandbox-export --prefix probe` 只读副本里设法打破改动或设计；主会话复跑后只保留实证发现，凑不齐家族时标 `[单家族降级]`；只报告，不修复；Pi 扩展里走 review 只读锁。
+  - `/zee-reframe`：给出 8 到 12 个行内术语和 2 到 3 个邻近领域，用新术语重写需求，并产出带 `_Avoid_` 的 `GLOSSARY.md` 片段；每个引用都用 `fetch_content` 核实。
+  - `/zee-unslop`：保留 pstack 的稳定规则编号（3, 5, 7–20, 22–33），每条补中文规则，代码、命令和路径原样保留。
+- `scripts/install.mjs` 的 `SKILL_NAMES`、Pi 扩展命令注册与测试同步更新（Pi 命令从 8 个增至 11 个）。
+
 ## [5.3.0] - 2026-11-27
 
 > 基于 Zenn 全书《Cursor pstack: build the environment behind 2,500 agent PRs a month》（69 节，含 RGDD 附录）与官方 `cursor/plugins/pstack v0.15.48` 源码深度对标，在严格守住零配置自然语言直通、跨 5 宿主与零常驻膨胀的前提下，落地 P0–P1 全部核心升级并完成仓库自身验证自举。

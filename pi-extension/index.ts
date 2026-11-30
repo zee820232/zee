@@ -2,8 +2,9 @@
  * zee Pi Extension v5.3.0 — 个人主厨自动驾驶编排器 + zee_subagent 并行引擎
  *
  * 保留硬核能力并修复全层审计边界：
- * 1. 11 个干净命令（/zee、/zee-plan、/zee-verify、/zee-review、/zee-interrogate、/zee-night、/zee-retro、/zee-setup、/zee-reframe、/zee-unslop、/zee-mode），默认 auto 开箱即用
+ * 1. 12 个干净命令（/zee、/zee-plan、/zee-verify、/zee-review、/zee-interrogate、/zee-night、/zee-retro、/zee-setup、/zee-reframe、/zee-unslop、/zee-mode、/zee-hud），默认 auto 开箱即用
  * 2. 1 行状态栏徽章（setStatus("zee-mode") 实时展示模式/锁、运行中子代理数 sub:N 与当前单元进度 U?(done/total)，绝不调用 setFooter()，静默支持 Print/JSON/ZEE_WORKER=1；非交互 pi -p 主会话仍注入路由）
+ *    + 编辑器上方多行 HUD（setWidget("zee-hud")，渲染见 hud.ts）：单元/预算/子代理在途任务与工具/最近决策，/zee-hud auto|on|off|status
  * 3. 工具级安全守卫：项目 denyCommands + 跨平台破坏性命令 + plan/review 写路径锁与空仓兼容的增量脏树告警
  * 4. zee_subagent：-ne -e worker-guard.ts、429/5xx 跨会话熔断 0ms 切备免扣预算、10s 心跳、Windows 进程树强杀 + 孙进程管道防挂死、
  *    声明式原子 worktree（含活锁检查与安全 junction 卸载）、>2KB 抢救落盘、70% 截断、只读事后脏区回滚与全量 adversary 跨家族硬拦截
@@ -57,7 +58,10 @@ import {
 	unmountNodeModulesLink,
 } from "../skills/zee/scripts/lib/repo-utils.mjs";
 
+import { buildHudRun, createZeeHud, describeToolArgs, summarizeSubagentTask, type HudHostContext, type HudMode, type HudRun, type HudSubagentStatus } from "./hud.ts";
+
 export { resolveSafeWorktreeBranch };
+export { renderZeeHud, summarizeSubagentTask } from "./hud.ts";
 export type ZeeMode = "off" | "auto" | "strict";
 export type GateMode = "none" | "plan" | "review";
 
@@ -485,7 +489,13 @@ export interface ActiveUnitProgress {
 	label: string;
 }
 
-export function readActiveRunUnitProgress(cwd: string): ActiveUnitProgress | null {
+const ACTIVE_RUN_STATUSES = new Set(["running", "planned", "in_progress"]);
+
+/** 扫描当前仓库（含 git 根别名）下 24h 内最近更新的活动运行总线 */
+function findLatestActiveRun(
+	cwd: string,
+	accept: (st: Record<string, unknown>) => boolean,
+): { st: Record<string, unknown>; runDir: string; slug: string } | null {
 	try {
 		if (!fs.existsSync(RUNS_ROOT)) return null;
 		const keySet = new Set<string>(repoKeyCandidates(cwd));
@@ -493,7 +503,7 @@ export function readActiveRunUnitProgress(cwd: string): ActiveUnitProgress | nul
 		if (gitRoot) repoKeyCandidates(gitRoot).forEach((k) => keySet.add(k));
 		const maxAgeMs = getNightStaleMs();
 		const now = Date.now();
-		let latest: { tsMs: number; progress: ActiveUnitProgress } | null = null;
+		let latest: { tsMs: number; st: Record<string, unknown>; runDir: string; slug: string } | null = null;
 		for (const key of keySet) {
 			const repoRunDir = path.join(RUNS_ROOT, key);
 			if (!fs.existsSync(repoRunDir)) continue;
@@ -502,39 +512,42 @@ export function readActiveRunUnitProgress(cwd: string): ActiveUnitProgress | nul
 				const sp = path.join(runDir, "state.json");
 				if (!fs.existsSync(sp)) continue;
 				try {
-					const st = JSON.parse(fs.readFileSync(sp, "utf8")) as {
-						slug?: string;
-						status?: string;
-						updatedAt?: string;
-						createdAt?: string;
-						units?: Array<{ id?: string; status?: string }>;
-					};
-					const status = String(st.status || "").toLowerCase();
-					if (status !== "running" && status !== "planned" && status !== "in_progress") continue;
-					if (!Array.isArray(st.units) || st.units.length === 0) continue;
-					const tsMs = Date.parse(st.updatedAt || st.createdAt || "") || fs.statSync(sp).mtimeMs;
+					const st = JSON.parse(fs.readFileSync(sp, "utf8")) as Record<string, unknown>;
+					if (!ACTIVE_RUN_STATUSES.has(String(st.status || "").toLowerCase()) || !accept(st)) continue;
+					const tsMs = Date.parse(String(st.updatedAt || st.createdAt || "")) || fs.statSync(sp).mtimeMs;
 					if (Number.isFinite(tsMs) && now - tsMs > maxAgeMs) continue;
-					if (!latest || tsMs > latest.tsMs) {
-						const total = st.units.length;
-						const done = st.units.filter((u) => {
-							const us = String(u?.status || "").toLowerCase();
-							return us === "done" || us === "completed";
-						}).length;
-						const active =
-							st.units.find((u) => String(u?.status || "").toLowerCase() === "in_progress") ||
-							st.units.find((u) => String(u?.status || "").toLowerCase() === "pending") ||
-							null;
-						const currentUnitId = active?.id ? String(active.id) : null;
-						const label = currentUnitId ? `${currentUnitId}(${done}/${total})` : `${done}/${total}`;
-						latest = { tsMs, progress: { slug: st.slug || slug, currentUnitId, done, total, label } };
-					}
+					if (!latest || tsMs > latest.tsMs) latest = { tsMs, st, runDir, slug };
 				} catch {}
 			}
 		}
-		return latest ? latest.progress : null;
+		return latest ? { st: latest.st, runDir: latest.runDir, slug: latest.slug } : null;
 	} catch {
 		return null;
 	}
+}
+
+/** HUD 用：不要求已拆分 units，running 但尚未规划的运行也展示 */
+export function readActiveHudRun(cwd: string): HudRun | null {
+	const found = findLatestActiveRun(cwd, () => true);
+	return found ? buildHudRun(found.st, found.runDir, found.slug) : null;
+}
+
+export function readActiveRunUnitProgress(cwd: string): ActiveUnitProgress | null {
+	const found = findLatestActiveRun(cwd, (s) => Array.isArray(s.units) && s.units.length > 0);
+	if (!found) return null;
+	const st = found.st as { slug?: string; units: Array<{ id?: string; status?: string }> };
+	const total = st.units.length;
+	const done = st.units.filter((u) => {
+		const us = String(u?.status || "").toLowerCase();
+		return us === "done" || us === "completed";
+	}).length;
+	const active =
+		st.units.find((u) => String(u?.status || "").toLowerCase() === "in_progress") ||
+		st.units.find((u) => String(u?.status || "").toLowerCase() === "pending") ||
+		null;
+	const currentUnitId = active?.id ? String(active.id) : null;
+	const label = currentUnitId ? `${currentUnitId}(${done}/${total})` : `${done}/${total}`;
+	return { slug: st.slug || found.slug, currentUnitId, done, total, label };
 }
 
 export function formatZeeStatusBadge({
@@ -675,6 +688,11 @@ export default function zeeExtension(pi: ExtensionAPI) {
 	let writeGate: GateMode = "none";
 	let gatePreSnapshot: Set<string> | null = null;
 	let activeSubagents = 0;
+	let hudMode: HudMode = "auto";
+	const hud = createZeeHud({
+		readRun: (cwd) => readActiveHudRun(cwd),
+		getState: () => ({ routingMode, writeGate }),
+	});
 
 	const isSilentSession = (ctx: ExtensionContext): boolean => {
 		if (process.env.ZEE_WORKER === "1" || !ctx.hasUI) return true;
@@ -687,6 +705,14 @@ export default function zeeExtension(pi: ExtensionAPI) {
 		const unitProgress = readActiveRunUnitProgress(ctx.cwd);
 		const badge = formatZeeStatusBadge({ routingMode, writeGate, activeSubagents, unitProgress, nightWarning });
 		ctx.ui.setStatus("zee-mode", badge);
+		hud.attach(ctx as unknown as HudHostContext, { nightWarning });
+	};
+
+	const setHudMode = (next: HudMode, ctx: ExtensionContext, persist = true) => {
+		hudMode = next;
+		hud.setMode(next);
+		if (persist) pi.appendEntry("zee-hud", { mode: next });
+		updateStatusBar(ctx);
 	};
 
 	const setMode = (next: ZeeMode, ctx: ExtensionContext, persist = true) => {
@@ -715,6 +741,8 @@ export default function zeeExtension(pi: ExtensionAPI) {
 		let nextGate: GateMode = "none";
 		let foundMode = false;
 		let foundGate = false;
+		let nextHud: HudMode = "auto";
+		let foundHud = false;
 		const branch = ctx.sessionManager.getBranch();
 		for (let i = branch.length - 1; i >= 0; i--) {
 			const entry = branch[i] as { type?: string; customType?: string; data?: { mode?: unknown; gate?: unknown } };
@@ -728,10 +756,16 @@ export default function zeeExtension(pi: ExtensionAPI) {
 				if (g === "none" || g === "plan" || g === "review") { nextGate = g; foundGate = true; }
 				else if (g === "init-design") { nextGate = "plan"; foundGate = true; }
 			}
-			if (foundMode && foundGate) break;
+			if (!foundHud && entry.customType === "zee-hud") {
+				const h = String(entry.data.mode ?? "").toLowerCase();
+				if (h === "auto" || h === "on" || h === "off") { nextHud = h; foundHud = true; }
+			}
+			if (foundMode && foundGate && foundHud) break;
 		}
 		routingMode = nextMode;
 		writeGate = nextGate;
+		hudMode = nextHud;
+		hud.setMode(nextHud);
 		gatePreSnapshot = nextGate !== "none" ? captureGateSnapshot(ctx.cwd) : null;
 		updateStatusBar(ctx);
 	};
@@ -739,7 +773,10 @@ export default function zeeExtension(pi: ExtensionAPI) {
 	pi.registerFlag("zee-mode", { type: "string", description: "启动时启用 zee 自动路由模式：auto（默认） | strict | off" });
 	pi.on("session_start", (_e, ctx) => restoreState(ctx));
 	pi.on("session_tree", (_e, ctx) => restoreState(ctx));
-	pi.on("session_shutdown", (_e, ctx) => { if (!isSilentSession(ctx)) ctx.ui.setStatus("zee-mode", undefined); });
+	pi.on("session_shutdown", (_e, ctx) => {
+		hud.dispose();
+		if (!isSilentSession(ctx)) ctx.ui.setStatus("zee-mode", undefined);
+	});
 
 	pi.on("agent_settled", (_e, ctx) => {
 		if (writeGate !== "none" && gatePreSnapshot) {
@@ -895,6 +932,39 @@ export default function zeeExtension(pi: ExtensionAPI) {
 				return;
 			}
 			if (!isSilentSession(ctx)) ctx.ui.notify("用法：/zee-mode auto | strict | off | status", "warning");
+		},
+	});
+
+	// 1b. /zee-hud：多行 HUD 面板（工作流单元/预算/子代理实时任务）
+	pi.registerCommand("zee-hud", {
+		description: "zee HUD 仪表面板：auto（有运行/子代理时显示，默认） | on | off | status",
+		getArgumentCompletions: (prefix) =>
+			[
+				{ value: "auto", label: "auto — 有活动运行或子代理时自动展开（默认）" },
+				{ value: "on", label: "on — 常驻显示（空闲也显示）" },
+				{ value: "off", label: "off — 隐藏面板（保留状态栏徽标）" },
+				{ value: "status", label: "status — 输出当前 HUD 文本快照" },
+			].filter((i) => !prefix.trim() || i.value.startsWith(prefix.trim().toLowerCase())),
+		handler: async (args, ctx) => {
+			const arg = args.trim().toLowerCase();
+			if (arg === "auto" || arg === "on" || arg === "off") {
+				setHudMode(arg, ctx);
+				if (!isSilentSession(ctx)) ctx.ui.notify(`zee HUD 已切换为：${arg}`, "info");
+				return;
+			}
+			if (!arg || arg === "status" || arg === "toggle") {
+				if (arg === "toggle" || (!arg && hudMode === "off")) {
+					setHudMode(hudMode === "off" ? "on" : "off", ctx);
+					if (!isSilentSession(ctx)) ctx.ui.notify(`zee HUD 已切换为：${hudMode}`, "info");
+					return;
+				}
+				if (!isSilentSession(ctx)) {
+					updateStatusBar(ctx);
+					ctx.ui.notify(`zee HUD 模式：${hudMode}\n${hud.render(100).join("\n")}`, "info");
+				}
+				return;
+			}
+			if (!isSilentSession(ctx)) ctx.ui.notify("用法：/zee-hud auto | on | off | status", "warning");
 		},
 	});
 
@@ -1065,6 +1135,21 @@ export default function zeeExtension(pi: ExtensionAPI) {
 			let toolSeq = 0;
 			const inFlightTools = new Map<string, { name: string; startedAt: number; benignSearch: boolean }>();
 			let thinkingStreamStartedAt = 0;
+			const inFlightDetails = new Map<string, string>();
+			// HUD 只消费内存快照，不参与子进程控制流
+			const syncHud = () => {
+				let oldestKey = "";
+				let oldestItem: { name: string; startedAt: number } | null = null;
+				for (const [k, v] of inFlightTools.entries()) if (!oldestItem || v.startedAt < oldestItem.startedAt) { oldestItem = v; oldestKey = k; }
+				hud.patchSubagent(toolCallId, {
+					model: details.model,
+					turns: details.usage.turns,
+					cost: details.usage.cost,
+					lastAction: lastToolLabel === "init" ? undefined : lastToolLabel,
+					inFlight: oldestItem ? { name: oldestItem.name, detail: inFlightDetails.get(oldestKey), since: oldestItem.startedAt } : undefined,
+					thinkingSince: thinkingStreamStartedAt > 0 ? thinkingStreamStartedAt : undefined,
+				});
+			};
 
 			const getOldestInFlight = () => {
 				let oldest: { name: string; startedAt: number; benignSearch: boolean } | null = null;
@@ -1083,6 +1168,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 					? ` | inFlight=${oldest.name}(${Math.round((Date.now() - oldest.startedAt) / 1000)}s)`
 					: thinkingStreamStartedAt > 0 ? ` | thinking=${Math.round((Date.now() - thinkingStreamStartedAt) / 1000)}s` : "";
 				const header = `[zee_subagent:${role}] model=${details.model || params.model || "default"} | ${elapsedSec}s | turns=${details.usage.turns} | cost=$${details.usage.cost.toFixed(4)} | last=${lastToolLabel}${inFlightPart}`;
+				syncHud();
 				const preview = streamingAssistantText.trim() || latestAssistantText.trim();
 				onUpdate?.({
 					content: [{ type: "text", text: preview ? `${header}\n${truncateSubagentOutput(preview.slice(0, 600))}` : header }],
@@ -1092,7 +1178,18 @@ export default function zeeExtension(pi: ExtensionAPI) {
 
 			emitProgress();
 			let outcome: { code: number | null; termSignal: NodeJS.Signals | null; spawnError?: Error };
+			let hudOutcome: typeof outcome | undefined;
 			activeSubagents += 1;
+			hud.startSubagent({
+				id: toolCallId,
+				role,
+				label: summarizeSubagentTask(params.task),
+				unit: params.worktree?.lane,
+				model: details.model,
+				thinkingLevel: params.thinkingLevel,
+				branch: resolvedWorktreeBranch,
+				startedAt,
+			});
 			updateStatusBar(ctx);
 			try {
 				outcome = await new Promise((resolve) => {
@@ -1164,6 +1261,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 							const rawArgs = evt.args !== undefined ? JSON.stringify(evt.args) : "";
 							const shortArg = rawArgs.length > 80 ? `${rawArgs.slice(0, 77)}...` : rawArgs;
 							inFlightTools.set(callKey, { name: tName, startedAt: Date.now(), benignSearch: isBenignReadOnlySearchCommand(tName, evt.args) });
+							inFlightDetails.set(callKey, describeToolArgs(evt.args));
 							recordAction(`${tName}(${shortArg})`);
 							resetIdleTimer(toolIdleTimeoutMs);
 							const sig = `${tName}:${crypto.createHash("sha1").update(rawArgs).digest("hex").slice(0, 12)}`;
@@ -1184,9 +1282,10 @@ export default function zeeExtension(pi: ExtensionAPI) {
 							if (evt.toolCallId !== undefined && inFlightTools.has(String(evt.toolCallId))) {
 								finishedEntry = inFlightTools.get(String(evt.toolCallId));
 								inFlightTools.delete(String(evt.toolCallId));
+								inFlightDetails.delete(String(evt.toolCallId));
 							} else {
 								for (const [k, v] of inFlightTools.entries()) {
-									if (v.name === tName) { finishedEntry = v; inFlightTools.delete(k); break; }
+									if (v.name === tName) { finishedEntry = v; inFlightTools.delete(k); inFlightDetails.delete(k); break; }
 								}
 							}
 							resetIdleTimer(inFlightTools.size > 0 ? toolIdleTimeoutMs : idleTimeoutMs);
@@ -1223,7 +1322,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 								streamingAssistantText = ame.content;
 								resetIdleTimer();
 							} else if (ame?.type === "thinking_delta" || ame?.type === "reasoning_delta") {
-								if (!thinkingStreamStartedAt) thinkingStreamStartedAt = Date.now();
+								if (!thinkingStreamStartedAt) { thinkingStreamStartedAt = Date.now(); syncHud(); }
 								const elapsed = Date.now() - thinkingStreamStartedAt;
 								if (elapsed >= THINKING_STREAM_TIMEOUT_MS) {
 									idleTimedOut = true;
@@ -1260,6 +1359,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 						if (msg.stopReason) details.stopReason = msg.stopReason;
 						if (msg.errorMessage) details.errorMessage = msg.errorMessage;
 						if (text) latestAssistantText = text;
+						syncHud();
 						streamingAssistantText = "";
 						emitProgress();
 					};
@@ -1314,9 +1414,20 @@ export default function zeeExtension(pi: ExtensionAPI) {
 						else signal.addEventListener("abort", onAbort, { once: true });
 					}
 				});
+				hudOutcome = outcome;
 			} finally {
 				activeSubagents = Math.max(0, activeSubagents - 1);
 				removeWorktreeActiveLock(activeLockPath);
+				const o = hudOutcome;
+				const hudStatus: HudSubagentStatus =
+					!o || o.spawnError ? "failed"
+					: stagnancyTripped ? "stagnancy_loop"
+					: idleTimedOut ? "idle_timeout"
+					: timedOut ? "timeout"
+					: aborted ? "aborted"
+					: o.code !== 0 || details.stopReason === "error" || o.termSignal ? "failed"
+					: "completed";
+				hud.finishSubagent(toolCallId, hudStatus);
 				updateStatusBar(ctx);
 			}
 

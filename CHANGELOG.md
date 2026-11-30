@@ -8,6 +8,10 @@
   - `/zee-reframe`：给出 8 到 12 个行内术语和 2 到 3 个邻近领域，用新术语重写需求，并产出带 `_Avoid_` 的 `GLOSSARY.md` 片段；每个引用都用 `fetch_content` 核实。
   - `/zee-unslop`：保留 pstack 的稳定规则编号（3, 5, 7–20, 22–33），每条补中文规则，代码、命令和路径原样保留。
 - `scripts/install.mjs` 的 `SKILL_NAMES`、Pi 扩展命令注册与测试同步更新（Pi 命令从 8 个增至 11 个）。
+- Pi 扩展新增 `/zee-hud` 多行 HUD 仪表（`pi-extension/hud.ts`，`setWidget("zee-hud", …, aboveEditor)`）：
+  - 工作流：当前运行 slug/状态/耗时、单元进度条与活动单元（含并行数、失败数）、委派预算条（达 70% 截断线变色并提示合流）、`resumeNext` 接棒、`decisions.tsv` 最近一条决策；
+  - 子代理：每个运行中 `zee_subagent` 的角色·车道、任务摘要、模型:思考档位、耗时、轮次、成本，以及在途工具与参数或纯思考计时；结束后保留 10 分钟完成/异常行；
+  - `auto`（默认）仅在有活动运行或子代理时展开；TUI 每秒刷新，RPC 退化为文本快照，Print/JSON/`ZEE_WORKER=1` 全静默；不占 footer、不注册快捷键，模式写入会话条目 `zee-hud` 并在 `/tree` 切换时恢复。
 
 ## [5.3.0] - 2026-11-27
 

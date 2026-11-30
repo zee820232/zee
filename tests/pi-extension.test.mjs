@@ -76,7 +76,9 @@ const {
   readGitSnapshot,
   formatZeeStatusBadge,
   readActiveRunUnitProgress,
+  readActiveHudRun,
 } = await import(pathToFileURL(path.join(REPO_ROOT, "pi-extension", "index.ts")).href);
+const hudLib = await import(pathToFileURL(path.join(REPO_ROOT, "pi-extension", "hud.ts")).href);
 const { default: zeeWorkerGuard } = await import(pathToFileURL(path.join(REPO_ROOT, "pi-extension", "worker-guard.ts")).href);
 
 function createMockPi({ cwd = REPO_ROOT, hasUI = true, mode = "interactive" } = {}) {
@@ -152,10 +154,10 @@ function createMockPi({ cwd = REPO_ROOT, hasUI = true, mode = "interactive" } = 
   return { pi, ctx, commands, shortcuts, tools, entries, messages, flags, statuses, notifications, emit, getFooterCalls: () => footerCalls };
 }
 
-test("扩展仅注册 11 个干净命令、1 个工具、0 快捷键且不接管 footer", () => {
+test("扩展仅注册 12 个干净命令、1 个工具、0 快捷键且不接管 footer", () => {
   const m = createMockPi();
   zeeExtension(m.pi);
-  assert.deepEqual([...m.commands.keys()].sort(), ["zee", "zee-interrogate", "zee-mode", "zee-night", "zee-plan", "zee-reframe", "zee-retro", "zee-review", "zee-setup", "zee-unslop", "zee-verify"]);
+  assert.deepEqual([...m.commands.keys()].sort(), ["zee", "zee-hud", "zee-interrogate", "zee-mode", "zee-night", "zee-plan", "zee-reframe", "zee-retro", "zee-review", "zee-setup", "zee-unslop", "zee-verify"]);
   assert.equal(m.shortcuts.size, 0);
   assert.deepEqual([...m.tools.keys()], ["zee_subagent"]);
   assert.equal(m.getFooterCalls(), 0);
@@ -978,4 +980,159 @@ test("setStatus 单行状态栏实时显示运行中子代理数 (sub:N) 与当�
     if (busDir) fs.rmSync(path.dirname(busDir), { recursive: true, force: true });
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("HUD 纯渲染：单元进度、预算截断、运行中子代理任务与在途工具，且不超宽", () => {
+  const now = Date.parse("2026-01-01T10:10:00Z");
+  const model = {
+    routingMode: "auto",
+    writeGate: "plan",
+    nightWarning: false,
+    now,
+    run: {
+      slug: "hud-demo",
+      status: "running",
+      mode: "standard",
+      createdAtMs: now - 5 * 60_000,
+      units: [
+        { id: "U1", title: "数据模型", status: "done" },
+        { id: "U2", title: "HUD 渲染层", role: "coder", wave: 1, status: "in_progress" },
+        { id: "U3", title: "接线", status: "pending" },
+      ],
+      delegatesDispatched: 29,
+      abortedDelegates: 0,
+      maxDelegates: 40,
+      cutoffAt: 28,
+      resumeNext: null,
+      lastDecision: { ts: "2026-01-01T10:09:00Z", unit: "U2", phase: "verify", decision: "跑目标测试", why: "", evidence: "", result: "pass" },
+    },
+    subagents: [
+      {
+        id: "a", role: "coder", label: "实现 HUD 渲染层与控制器", unit: "U2", model: "claude-x", thinkingLevel: "high",
+        status: "running", startedAt: now - 90_000, turns: 3, cost: 0.1234,
+        inFlight: { name: "bash", detail: "npm test", since: now - 12_000 },
+      },
+      { id: "b", role: "scout", label: "摸底事件流", status: "completed", startedAt: now - 200_000, endedAt: now - 100_000, turns: 2, cost: 0.01 },
+    ],
+  };
+  const lines = hudLib.renderZeeHud(model, 90);
+  const text = lines.join("\n");
+  assert.match(lines[0], /ZEE HUD/);
+  assert.match(text, /plan🔒/);
+  assert.match(text, /hud-demo/);
+  assert.match(text, /U2/);
+  assert.match(text, /1\/3/);
+  assert.match(text, /29\/40/);
+  assert.match(text, /已越线/);
+  assert.match(text, /coder/);
+  assert.match(text, /实现 HUD 渲染层与控制器/);
+  assert.match(text, /bash/);
+  assert.match(text, /npm test/);
+  assert.match(text, /scout/);
+  assert.match(text, /跑目标测试/);
+  for (const l of lines) assert.ok(hudLib.textWidth(l) <= 90, `行超宽(${hudLib.textWidth(l)}): ${l}`);
+  for (const l of hudLib.renderZeeHud(model, 40)) assert.ok(hudLib.textWidth(l) <= 40, `窄屏行超宽: ${l}`);
+
+  assert.equal(hudLib.shouldShowHud("auto", "auto", { run: null, subagents: [] }), false);
+  assert.equal(hudLib.shouldShowHud("on", "auto", { run: null, subagents: [] }), true);
+  assert.equal(hudLib.shouldShowHud("off", "auto", model), false);
+  assert.equal(hudLib.summarizeSubagentTask("[zee-worker]\n遵守 worker.md 契约\n目标：修复登录超时\n细节..."), "修复登录超时");
+});
+
+test("HUD 接线：TUI 下 zee_subagent 运行期间面板展示子代理任务与在途工具，结束后保留完成行，/zee-hud off 卸载", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-hud-live-"));
+  const repo = path.join(tmpDir, "repo");
+  const fakePi = path.join(tmpDir, "fake-pi.mjs");
+  const prevBin = process.env.ZEE_PI_BIN;
+  let busDir = "";
+  try {
+    fs.mkdirSync(repo, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    fs.writeFileSync(
+      fakePi,
+      [
+        `const out = (o) => console.log(JSON.stringify(o));`,
+        `out({ type: "tool_execution_start", toolName: "read", toolCallId: "t1", args: { path: "src/app.ts" } });`,
+        `await new Promise((r) => setTimeout(r, 150));`,
+        `out({ type: "tool_execution_end", toolName: "read", toolCallId: "t1", isError: false });`,
+        `out({ type: "message_end", message: { role: "assistant", model: "fake-model", stopReason: "end_turn", usage: { output: 5, cost: { total: 0.02 } }, content: [{ type: "text", text: "ok" }] } });`,
+      ].join("\n"),
+      "utf8",
+    );
+    process.env.ZEE_PI_BIN = fakePi;
+    const zeeTool = path.join(REPO_ROOT, "skills", "zee", "scripts", "zee-tool.mjs");
+    busDir = JSON.parse(execFileSync(process.execPath, [zeeTool, "init-run", repo, "hud-live"], { encoding: "utf8" })).busDir;
+    execFileSync(process.execPath, [zeeTool, "update-state", busDir, "--status", "running", "--units", JSON.stringify([{ id: "U1", title: "接线", status: "in_progress" }])], { encoding: "utf8" });
+
+    const run = readActiveHudRun(repo);
+    assert.equal(run?.slug, "hud-live");
+    assert.equal(run?.units.length, 1);
+
+    const m = createMockPi({ cwd: repo, mode: "tui" });
+    const widgets = [];
+    let renders = 0;
+    m.ctx.ui.setWidget = (key, content, opts) => widgets.push({ key, content, opts });
+    const fakeTui = { requestRender: () => { renders += 1; } };
+    let component = null;
+    const renderNow = () => {
+      const last = widgets.filter((w) => w.key === "zee-hud").at(-1);
+      if (!last || last.content === undefined) return null;
+      if (typeof last.content === "function") {
+        component = component || last.content(fakeTui, { fg: (_c, t) => t, bold: (t) => t });
+        return component.render(100).join("\n");
+      }
+      return last.content.join("\n");
+    };
+
+    zeeExtension(m.pi);
+    await m.emit("session_start");
+    assert.match(renderNow() || "", /hud-live/, "有活动运行时 auto 模式应挂载 HUD");
+
+    const seen = [];
+    await m.tools.get("zee_subagent").execute(
+      "tc-hud",
+      { task: "[zee-worker]\n目标：核对 app 入口", role: "scout" },
+      undefined,
+      () => { const t = renderNow(); if (t) seen.push(t); },
+      m.ctx,
+    );
+    assert.ok(seen.some((t) => /scout/.test(t) && /核对 app 入口/.test(t)), "运行中应显示子代理角色与任务摘要");
+    assert.ok(seen.some((t) => /read/.test(t) && /src\/app\.ts/.test(t)), "运行中应显示在途工具与参数");
+    const after = renderNow() || "";
+    assert.match(after, /✓/);
+    assert.match(after, /核对 app 入口/);
+    assert.ok(renders > 0, "子代理事件应触发 requestRender");
+
+    await m.commands.get("zee-hud").handler("off", m.ctx);
+    assert.equal(widgets.at(-1).key, "zee-hud");
+    assert.equal(widgets.at(-1).content, undefined, "/zee-hud off 应卸载面板");
+    assert.equal(m.entries.at(-1)?.customType, "zee-hud");
+
+    await m.commands.get("zee-hud").handler("on", m.ctx);
+    assert.notEqual(widgets.at(-1).content, undefined);
+    await m.emit("session_shutdown");
+    assert.equal(widgets.at(-1).content, undefined, "会话结束须清理面板");
+  } finally {
+    if (prevBin === undefined) delete process.env.ZEE_PI_BIN; else process.env.ZEE_PI_BIN = prevBin;
+    if (busDir) fs.rmSync(path.dirname(busDir), { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("HUD 在无 setWidget 的宿主与 ZEE_WORKER=1 / print 模式下静默降级", async () => {
+  const m = createMockPi();
+  zeeExtension(m.pi);
+  await m.emit("session_start");
+  await m.commands.get("zee-hud").handler("on", m.ctx);
+  assert.match(m.notifications.at(-1)?.msg || "", /zee HUD 已切换为：on/);
+  await m.commands.get("zee-hud").handler("status", m.ctx);
+  assert.match(m.notifications.at(-1)?.msg || "", /ZEE HUD/);
+
+  const mp = createMockPi({ hasUI: false, mode: "print" });
+  let called = 0;
+  mp.ctx.ui.setWidget = () => { called += 1; };
+  zeeExtension(mp.pi);
+  await mp.emit("session_start");
+  await mp.commands.get("zee-hud").handler("on", mp.ctx);
+  assert.equal(called, 0);
 });

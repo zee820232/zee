@@ -44,3 +44,4 @@ npm run typecheck && npm test && npm run verify
 - `/zee-reframe` — 教行内专家术语与邻近领域说法，用新术语重写需求描述并产出 `GLOSSARY.md` 片段（引用逐条打开核实）
 - `/zee-unslop` — 中英文去 AI 腔改写（稳定编号规则，保留代码/命令/路径原样）
 - `/zee-mode`（Pi）— 切换 `auto`（默认）| `strict` | `off` | `status`
+- `/zee-hud`（Pi）— 编辑器上方的多行 HUD 仪表：运行总线单元进度、委派预算与 70% 截断线、每个运行中子代理的角色/任务摘要/模型/耗时/成本/在途工具、最近决策；`auto`（默认，有活动运行或子代理时展开）| `on` | `off` | `status`

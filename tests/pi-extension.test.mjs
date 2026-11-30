@@ -154,10 +154,10 @@ function createMockPi({ cwd = REPO_ROOT, hasUI = true, mode = "interactive" } = 
   return { pi, ctx, commands, shortcuts, tools, entries, messages, flags, statuses, notifications, emit, getFooterCalls: () => footerCalls };
 }
 
-test("扩展仅注册 12 个干净命令、1 个工具、0 快捷键且不接管 footer", () => {
+test("扩展仅注册 16 个干净命令、1 个工具、0 快捷键且不接管 footer", () => {
   const m = createMockPi();
   zeeExtension(m.pi);
-  assert.deepEqual([...m.commands.keys()].sort(), ["zee", "zee-hud", "zee-interrogate", "zee-mode", "zee-night", "zee-plan", "zee-reframe", "zee-retro", "zee-review", "zee-setup", "zee-unslop", "zee-verify"]);
+  assert.deepEqual([...m.commands.keys()].sort(), ["zee", "zee-arena", "zee-catchup", "zee-hud", "zee-interrogate", "zee-mode", "zee-night", "zee-plan", "zee-prove", "zee-reframe", "zee-retro", "zee-review", "zee-setup", "zee-unslop", "zee-verify", "zee-why"]);
   assert.equal(m.shortcuts.size, 0);
   assert.deepEqual([...m.tools.keys()], ["zee_subagent"]);
   assert.equal(m.getFooterCalls(), 0);
@@ -236,17 +236,19 @@ test("writeGate 保护锁守卫 write/edit 与 denyCommands，支持自然语言
     await m.emit("agent_settled", {});
     assert.equal(m.statuses.at(-1)?.value, "zee:auto");
 
-    // /zee-interrogate 进入只读 review 锁，展开后再进 before_agent_start 锁不能自毁
-    await m.commands.get("zee-interrogate").handler("", m.ctx);
-    assert.equal(m.statuses.at(-1)?.value, "zee:rev🔒");
-    await m.emit("before_agent_start", { messageType: "user", prompt: m.messages.at(-1).msg, systemPromptOptions: { sections: {} } });
-    assert.equal(m.statuses.at(-1)?.value, "zee:rev🔒");
-    assert.equal((await m.emit("tool_call", { toolName: "write", input: { path: "src/a.js" } }))?.block, true);
-    await m.emit("agent_settled", {});
-    assert.equal(m.statuses.at(-1)?.value, "zee:auto");
+    // /zee-interrogate、/zee-why、/zee-catchup 进入只读 review 锁，展开后再进 before_agent_start 锁不能自毁
+    for (const cmd of ["zee-interrogate", "zee-why", "zee-catchup"]) {
+      await m.commands.get(cmd).handler("", m.ctx);
+      assert.equal(m.statuses.at(-1)?.value, "zee:rev🔒", `${cmd} 应加 review 锁`);
+      await m.emit("before_agent_start", { messageType: "user", prompt: m.messages.at(-1).msg, systemPromptOptions: { sections: {} } });
+      assert.equal(m.statuses.at(-1)?.value, "zee:rev🔒");
+      assert.equal((await m.emit("tool_call", { toolName: "write", input: { path: "src/a.js" } }))?.block, true);
+      await m.emit("agent_settled", {});
+      assert.equal(m.statuses.at(-1)?.value, "zee:auto");
+    }
 
-    // /zee-unslop 与 /zee-reframe 不加锁
-    for (const cmd of ["zee-unslop", "zee-reframe"]) {
+    // /zee-unslop、/zee-reframe、/zee-arena、/zee-prove 不加锁
+    for (const cmd of ["zee-unslop", "zee-reframe", "zee-arena", "zee-prove"]) {
       await m.commands.get(cmd).handler("README.md", m.ctx);
       assert.equal(m.statuses.at(-1)?.value, "zee:auto");
       assert.equal(m.messages.at(-1).msg.includes(`<skill name="${cmd}"`), true);

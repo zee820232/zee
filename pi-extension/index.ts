@@ -2,7 +2,7 @@
  * zee Pi Extension v5.3.0 — 个人主厨自动驾驶编排器 + zee_subagent 并行引擎
  *
  * 保留硬核能力并修复全层审计边界：
- * 1. 12 个干净命令（/zee、/zee-plan、/zee-verify、/zee-review、/zee-interrogate、/zee-night、/zee-retro、/zee-setup、/zee-reframe、/zee-unslop、/zee-mode、/zee-hud），默认 auto 开箱即用
+ * 1. 16 个干净命令（/zee、/zee-plan、/zee-verify、/zee-review、/zee-interrogate、/zee-arena、/zee-prove、/zee-why、/zee-catchup、/zee-night、/zee-retro、/zee-setup、/zee-reframe、/zee-unslop、/zee-mode、/zee-hud），默认 auto 开箱即用
  * 2. 1 行状态栏徽章（setStatus("zee-mode") 实时展示模式/锁、运行中子代理数 sub:N 与当前单元进度 U?(done/total)，绝不调用 setFooter()，静默支持 Print/JSON/ZEE_WORKER=1；非交互 pi -p 主会话仍注入路由）
  *    + 编辑器上方多行 HUD（setWidget("zee-hud")，渲染见 hud.ts）：单元/预算/子代理在途任务与工具/最近决策，/zee-hud auto|on|off|status
  * 3. 工具级安全守卫：项目 denyCommands + 跨平台破坏性命令 + plan/review 写路径锁与空仓兼容的增量脏树告警
@@ -585,7 +585,8 @@ function buildZeeSection(mode: Exclude<ZeeMode, "off">, gate: GateMode): string 
 		mode === "strict"
 			? `- Mode: **STRICT**（非闲聊工程任务须先加载 \`${ZEE_SKILL_DIR}/SKILL.md\` 并全自动交付）`
 			: `- Mode: **AUTO**（纯问答直答；创建项目/新增需求/修改设计/Bug修复/性能迭代自动加载 \`${ZEE_SKILL_DIR}/SKILL.md\` 零干扰推进到底）`,
-		`- **Skills Root**: \`${SKILLS_ROOT}\`（10 个核心技能：\`zee\`, \`zee-plan\`, \`zee-verify\`, \`zee-review\`, \`zee-interrogate\`, \`zee-night\`, \`zee-retro\`, \`zee-setup\`, \`zee-reframe\`, \`zee-unslop\`）`,
+		`- **Skills Root**: \`${SKILLS_ROOT}\`（14 个核心技能：\`zee\`, \`zee-plan\`, \`zee-verify\`, \`zee-review\`, \`zee-interrogate\`, \`zee-arena\`, \`zee-prove\`, \`zee-why\`, \`zee-catchup\`, \`zee-night\`, \`zee-retro\`, \`zee-setup\`, \`zee-reframe\`, \`zee-unslop\`）`,
+		`- **自动唤醒（只读）**: 问“为什么这样写/为什么选 X/这个值哪来的/什么时候开始坏的”先读 \`${path.join(SKILLS_ROOT, "zee-why", "SKILL.md")}\`；用户回来问“现在什么情况/进度/等我处理什么”或说“没看懂/说人话”先读 \`${path.join(SKILLS_ROOT, "zee-catchup", "SKILL.md")}\`。其余专项技能仅在用户输入对应 /命令时加载。`,
 		"- **Subagents**: 并发/隔离工作树派发统一调用 `zee_subagent`（传递 `role`, `provider`, `model`, `thinkingLevel`, `worktree`, `authorFamily`）。",
 	];
 	if (gate === "plan") lines.push("- **ACTIVE WRITE LOCK (`plan`)**: 禁止写业务源码，仅允许写计划/设计文档、总线或沙盒。");
@@ -837,7 +838,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 				const skillArgs = (skillMatch[2] || "").trim();
 				let nextGate: GateMode = "none";
 				if (sName === "zee-plan") nextGate = "plan";
-				else if (sName === "zee-review" || sName === "zee-interrogate") nextGate = "review";
+				else if (sName === "zee-review" || sName === "zee-interrogate" || sName === "zee-why" || sName === "zee-catchup") nextGate = "review";
 				else if (sName === "zee-verify") nextGate = /^run\b/i.test(skillArgs) ? "review" : "none";
 				else if (sName === "zee") nextGate = inferGateFromZeeArgs(skillArgs);
 				if (writeGate !== nextGate) setGate(nextGate, ctx);
@@ -845,10 +846,10 @@ export default function zeeExtension(pi: ExtensionAPI) {
 				const subMatch = promptTrimmed.match(/^\/(?:skill:)?zee\s+(.+)$/i);
 				const nextGate = subMatch ? inferGateFromZeeArgs(subMatch[1]) : "plan";
 				setGate(nextGate, ctx);
-			} else if (/^\/(?:skill:)?zee-(?:review|interrogate)\b/i.test(promptTrimmed) || /^\/(?:skill:)?zee\s+review\b/i.test(promptTrimmed) || /^\/(?:skill:)?zee-verify\s+run\b/i.test(promptTrimmed)) {
+			} else if (/^\/(?:skill:)?zee-(?:review|interrogate|why|catchup)\b/i.test(promptTrimmed) || /^\/(?:skill:)?zee\s+review\b/i.test(promptTrimmed) || /^\/(?:skill:)?zee-verify\s+run\b/i.test(promptTrimmed)) {
 				setGate("review", ctx);
 			} else if (
-				/^\/(?:skill:)?zee(?:-(?:night|retro|verify|setup|reframe|unslop))?\b/i.test(promptTrimmed) ||
+				/^\/(?:skill:)?zee(?:-(?:night|retro|verify|setup|reframe|unslop|arena|prove))?\b/i.test(promptTrimmed) ||
 				(writeGate === "plan" && PLAN_UNLOCK_RE.test(promptTrimmed))
 			) {
 				const subMatch = promptTrimmed.match(/^\/(?:skill:)?zee\s+(.+)$/i);
@@ -968,7 +969,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	// 2. 10 个极简核心技能命令
+	// 2. 14 个极简核心技能命令
 	const registerSkillCmd = (
 		name: string,
 		description: string,
@@ -1004,6 +1005,14 @@ export default function zeeExtension(pi: ExtensionAPI) {
 		{ value: "--quick", label: "--quick — 聚焦 diff 轻量单轮快审" },
 	]);
 	registerSkillCmd("zee-interrogate", "多家族异构 adversary 隔离沙盒对抗拷问，只保留复跑实证的发现（只报告不修复）", "review");
+	registerSkillCmd("zee-arena", "多家族模型各做一版，跨家族盲评选底子，手工嫁接亮点后实机验证", "none");
+	registerSkillCmd("zee-prove", "形式化验证：为关键承诺建可穷举重跑的项目内校验技能，或 maintain 在代码变更后保鲜", "none", [
+		{ value: "maintain", label: "maintain — 复核已有形式化校验是否仍与代码同步" },
+	]);
+	registerSkillCmd("zee-why", "只读溯源：从提交、PR 与决策记录回答“为什么这样写”（带引用，标注推断）", "review");
+	registerSkillCmd("zee-catchup", "只读进度速览：大白话讲清做了什么、哪些等你拍板；plain 把上一条回复说成人话", "review", [
+		{ value: "plain", label: "plain — 把上一条回复用大白话重讲" },
+	]);
 	registerSkillCmd("zee-night", "个人主厨无人值守过夜模式（本地隔离分支 + 3 分钟中文晨报）", "none");
 	registerSkillCmd("zee-retro", "实证复盘 + 4 级环境固化阶梯（架构/Lint/测试/文档 + 园艺队列 + Bite Proof）", "none");
 	registerSkillCmd("zee-setup", "按能力梯队为当前宿主配置 fast / workhorse / adversary 三槽位（单宿主隔离）", "none");

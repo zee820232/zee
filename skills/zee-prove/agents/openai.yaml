@@ -1,0 +1,5 @@
+interface:
+  display_name: "Zee Prove"
+  short_description: "形式化验证：为关键承诺建可穷举重跑的项目内校验技能（/zee-prove），并在代码变更后保鲜（/zee-prove maintain）"
+policy:
+  allow_implicit_invocation: false

@@ -23,6 +23,8 @@ description: 下载即用全自动研发工作流：纯问答直答；创建项�
 
 辅助剧本：`understand.md`（只读摸底）· `verify.md`（实机验证与 `--fuzz`）· `overnight.md`（过夜循环）· `ship.md`（提交/PR/防注入评论分诊）。仅显式 `/zee-plan` 或用户要求“只出方案等我确认”才停门。
 
+**形式化保鲜**：`projectProfile.formalChecks` 过期时收口前按 `../zee-prove/SKILL.md` B 节复核。
+
 ## 2. 零配置单兵与三槽位多模型
 
 无 `~/.agents/zee-config.json` 时零配置单兵开箱直通（绝不阻塞去跑 `/zee-setup`）；有配置按宿主读 `harnesses.<h>.slots`（`fast`=`scout` / `workhorse`=`architect,coder,ui,verifier` / `adversary`=`reviewer,judge`，最低 `medium`）：
@@ -45,4 +47,4 @@ description: 下载即用全自动研发工作流：纯问答直答；创建项�
 
 ## 4. 红线与三块交付
 
-仅 4 条不可逆红线先确认：删持久化数据、`git push --force`、无据改已有门禁/密钥、生产发布或付费资源。非阻断 P2 坏味道用 `finding add` 入队列不扩 scope。交付 3 块收口：**结论与改动** / **实跑证据** / **审查与待拍板项**。命令：`/zee` · `/zee-plan` · `/zee-verify` · `/zee-review` · `/zee-night` · `/zee-retro` · `/zee-setup` · `/zee-mode`。
+仅 4 条不可逆红线先确认：删持久化数据、`git push --force`、无据改已有门禁/密钥、生产发布或付费资源。非阻断 P2 坏味道用 `finding add` 入队列不扩 scope。交付 3 块：**结论与改动** / **实跑证据** / **审查与待拍板项**。专项命令见 README。

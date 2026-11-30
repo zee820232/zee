@@ -21,3 +21,4 @@
 ## 3. 防篡改、对抗审查与收口
 - 运行全量测试、`.agents/verify-ctl.mjs`（若无且属 Web/应用型项目按 `verify.md` 自举）及 `<ZEE_TOOL> gate-tamper-diff --repo <repoRoot> --working-tree`；
 - 架构重设计或核心界面改版派跨家族 `reviewer`（传 `--author-family <fam>`）核验爆炸半径与“使其安全的唯一关键事实”；非阻断坏味道写入 `finding add`；确认无误后落袋交付（附视觉/渲染实测证据与产物路径）。
+- 用户要求“出几版对比/多模型 PK”时按 `../../zee-arena/SKILL.md` 竞速；架构重设计触及 `projectProfile.formalChecks` 覆盖文件时，收口前按 `../../zee-prove/SKILL.md` B 节复核。

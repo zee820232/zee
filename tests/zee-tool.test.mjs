@@ -1012,3 +1012,52 @@ test("v5.3.0 trustLevel 硬闸门自动降级、Feature Map 探测与单仓只�
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test("doctor 识别项目内形式化校验技能：同步 / 过期 / sync commit 不存在 三态并给出告警", () => {
+  const repo = initGitRepo("zee-formal-");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zee-formal-cfg-"));
+  const env = { ZEE_CONFIG_PATH: path.join(tmp, "zee-config.json"), ZEE_PROVIDER_HEALTH_PATH: path.join(tmp, "provider-health.json") };
+  const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  const writeSkill = (name, sha) => {
+    const dir = path.join(repo, ".agents", "skills", name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "SKILL.md"),
+      `---\nname: ${name}\ndescription: test\n---\n\n## Run\n\nnode check.mjs\n\n## Coverage record\n\n| Check | Covers |\n|---|---|\n| \`check.mjs\` | \`src/orders.js\`: \`submit\` |\n\n**Sync commit: \`${sha}\`**\n\n## Notes\n\n\`src/other.js\`\n`,
+      "utf8",
+    );
+  };
+  try {
+    fs.mkdirSync(path.join(repo, "src"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "src", "orders.js"), "export const submit = () => 1;\n", "utf8");
+    fs.writeFileSync(path.join(repo, "src", "other.js"), "x\n", "utf8");
+    fs.writeFileSync(path.join(repo, "check.mjs"), "// check\n", "utf8");
+    git("add", ".");
+    git("commit", "-qm", "orders");
+    const sha = git("rev-parse", "--short", "HEAD");
+    writeSkill("order-check", sha);
+    writeSkill("ghost-check", "deadbee");
+
+    const doc1 = JSON.parse(runTool(["doctor", "--repo", repo], { env }).stdout);
+    const byName = (doc) => Object.fromEntries(doc.projectProfile.formalChecks.map((c) => [c.name, c]));
+    let checks = byName(doc1);
+    assert.equal(checks["order-check"].status, "in-sync");
+    assert.deepEqual(checks["order-check"].coveredFiles.sort(), ["check.mjs", "src/orders.js"]);
+    assert.equal(checks["ghost-check"].status, "unknown-commit");
+    assert.equal(doc1.warnings.some((w) => w.includes("ghost-check")), true);
+    assert.equal(doc1.warnings.some((w) => w.includes("order-check")), false);
+
+    // 覆盖范围外的文件改动不触发过期；覆盖文件改动触发
+    fs.writeFileSync(path.join(repo, "src", "other.js"), "y\n", "utf8");
+    assert.equal(byName(JSON.parse(runTool(["doctor", "--repo", repo], { env }).stdout))["order-check"].status, "in-sync");
+    fs.writeFileSync(path.join(repo, "src", "orders.js"), "export const submit = () => 2;\n", "utf8");
+    const doc2 = JSON.parse(runTool(["doctor", "--repo", repo], { env }).stdout);
+    checks = byName(doc2);
+    assert.equal(checks["order-check"].status, "stale");
+    assert.deepEqual(checks["order-check"].changedFiles, ["src/orders.js"]);
+    assert.equal(doc2.warnings.some((w) => w.includes("order-check") && w.includes("/zee-prove maintain")), true);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

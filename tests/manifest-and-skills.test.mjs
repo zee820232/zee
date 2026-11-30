@@ -8,8 +8,10 @@ import { fileURLToPath } from "node:url";
 import { buildWinCmdInvocation, cleanDups, findDuplicateSkillDirs, isEphemeralSource, quoteWinCmdArg } from "../scripts/install.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const EXPECTED_SKILLS = ["zee", "zee-plan", "zee-verify", "zee-review", "zee-night", "zee-retro", "zee-setup", "zee-interrogate", "zee-reframe", "zee-unslop"];
-const EXPLICIT_ONLY_SKILLS = ["zee-plan", "zee-verify", "zee-review", "zee-night", "zee-retro", "zee-setup", "zee-interrogate", "zee-reframe", "zee-unslop"];
+const EXPECTED_SKILLS = ["zee", "zee-plan", "zee-verify", "zee-review", "zee-night", "zee-retro", "zee-setup", "zee-interrogate", "zee-arena", "zee-prove", "zee-why", "zee-catchup", "zee-reframe", "zee-unslop"];
+const EXPLICIT_ONLY_SKILLS = ["zee-plan", "zee-verify", "zee-review", "zee-night", "zee-retro", "zee-setup", "zee-interrogate", "zee-arena", "zee-prove", "zee-reframe", "zee-unslop"];
+// 只读、无副作用的专项允许模型按需自动唤醒
+const AUTO_READONLY_SKILLS = ["zee-why", "zee-catchup"];
 const EXPECTED_PLAYBOOKS = ["understand.md", "plan.md", "feature.md", "design.md", "bug-fix.md", "perf.md", "verify.md", "overnight.md", "ship.md"];
 const EXPECTED_ROLES = ["scout.md", "architect.md", "ui.md", "coder.md", "verifier.md", "reviewer.md", "judge.md"];
 
@@ -47,7 +49,7 @@ test("v5.3.0 清单文件、发布白名单、自举验证设施与 AGY 1× 规�
   assert.equal(fs.existsSync(path.join(REPO_ROOT, "AGENTS.md")), false, "AGY 插件根目录严禁放置 AGENTS.md，否则 agy plugin validate --strict 会报错");
 });
 
-test("主技能开放自然语言隐式唤醒，9 把专项单刀保留显式触发隔离，v4 冗余已彻底清理", () => {
+test("主技能开放自然语言隐式唤醒，11 把专项单刀保留显式触发隔离、只读专项可自动唤醒，v4 冗余已彻底清理", () => {
   const removedPaths = [
     "pi-extension/fsm.ts",
     "pi-extension/hub-ui.ts",
@@ -85,7 +87,7 @@ test("主技能开放自然语言隐式唤醒，9 把专项单刀保留显式触
   const mainYaml = fs.readFileSync(path.join(REPO_ROOT, "skills", "zee", "agents", "openai.yaml"), "utf8");
   assert.match(mainYaml, /allow_implicit_invocation:\s*true/, "主入口 skills/zee/agents/openai.yaml 须开启 allow_implicit_invocation: true");
 
-  // 其余 9 把专项单刀保持显式触发，防止劫持普通对话
+  // 其余 11 把专项单刀保持显式触发，防止劫持普通对话
   for (const name of EXPLICIT_ONLY_SKILLS) {
     const mdPath = path.join(REPO_ROOT, "skills", name, "SKILL.md");
     const yamlPath = path.join(REPO_ROOT, "skills", name, "agents", "openai.yaml");
@@ -95,6 +97,15 @@ test("主技能开放自然语言隐式唤醒，9 把专项单刀保留显式触
     assert.match(md, /^---[\s\S]*?disable-model-invocation:\s*true[\s\S]*?---/, `${name}/SKILL.md 须显式禁用隐式触发`);
     const yaml = fs.readFileSync(yamlPath, "utf8");
     assert.match(yaml, /allow_implicit_invocation:\s*false/, `${name}/agents/openai.yaml 须设置 allow_implicit_invocation: false`);
+  }
+  // 只读专项（溯源/进度速览）无副作用，允许按自然语言自动唤醒
+  for (const name of AUTO_READONLY_SKILLS) {
+    const md = fs.readFileSync(path.join(REPO_ROOT, "skills", name, "SKILL.md"), "utf8");
+    assert.doesNotMatch(md, /disable-model-invocation:\s*true/, `${name}/SKILL.md 应允许自动唤醒`);
+    assert.match(md, /只读/, `${name}/SKILL.md 须声明只读`);
+    assert.match(md, /触发词/, `${name}/SKILL.md description 须写明触发词`);
+    const yaml = fs.readFileSync(path.join(REPO_ROOT, "skills", name, "agents", "openai.yaml"), "utf8");
+    assert.match(yaml, /allow_implicit_invocation:\s*true/, `${name}/agents/openai.yaml 须开启隐式唤醒`);
   }
 });
 
@@ -188,6 +199,24 @@ test("skills/zee 体积控制在 <= 4KB，9 份剧本/原则/角色卡契约完�
   assert.match(reframeSkill, /GLOSSARY/);
   assert.match(reframeSkill, /_Avoid_/);
   assert.match(reframeSkill, /fetch_content/);
+
+  const proveSkill = fs.readFileSync(path.join(REPO_ROOT, "skills", "zee-prove", "SKILL.md"), "utf8");
+  assert.match(proveSkill, /Coverage record/);
+  assert.match(proveSkill, /Sync commit/);
+  assert.match(proveSkill, /IN_SYNC/);
+  assert.match(proveSkill, /BLOCKED/);
+  assert.match(proveSkill, /formalChecks/);
+  assert.match(proveSkill, /绝不改业务代码/);
+  const arenaSkill = fs.readFileSync(path.join(REPO_ROOT, "skills", "zee-arena", "SKILL.md"), "utf8");
+  assert.match(arenaSkill, /resolve-model --role judge --author-family/);
+  assert.match(arenaSkill, /评分表\*\*不发给选手\*\*/);
+  assert.match(arenaSkill, /cleanup-worktrees/);
+  const whySkill = fs.readFileSync(path.join(REPO_ROOT, "skills", "zee-why", "SKILL.md"), "utf8");
+  assert.match(whySkill, /git log -L/);
+  assert.match(whySkill, /\[推断\]/);
+  const catchupSkill = fs.readFileSync(path.join(REPO_ROOT, "skills", "zee-catchup", "SKILL.md"), "utf8");
+  assert.match(catchupSkill, /说人话/);
+  assert.match(catchupSkill, /绝不编造/);
 });
 
 test("install.mjs 辅助函数、Windows 安全参数转义、--target auto/all 与 strict 参数拦截正确工作", () => {

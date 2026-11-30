@@ -2590,7 +2590,79 @@ function detectProjectProfile(targetRepo, verifyCtlPath, verifySkillPath, projec
     recommendedTrust,
     effectiveTrust,
     trustGateGaps,
+    formalChecks: detectFormalChecks(targetRepo, isGitRepo && hasHeadCommit),
   };
+}
+
+// 形式化校验技能识别契约（与 skills/zee-prove/SKILL.md A3 第 7 条一致）：SKILL.md 含 `Sync commit ... \`<sha>\`` 与 Coverage record 段。
+const FORMAL_SKILL_DIRS = [".agents/skills", ".pi/skills", ".claude/skills", ".cursor/skills", ".codex/skills", "skills"];
+const FORMAL_SYNC_RE = /sync commit[^`\r\n]{0,40}`([0-9a-f]{7,40})`/i;
+
+function detectFormalChecks(targetRepo, canDiff) {
+  const checks = [];
+  const seen = new Set();
+  for (const rel of FORMAL_SKILL_DIRS) {
+    const root = path.join(targetRepo, rel);
+    let entries = [];
+    try { entries = fs.readdirSync(root, { withFileTypes: true }); } catch { continue; }
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      const skillPath = path.join(root, ent.name, "SKILL.md");
+      let text = "";
+      try { text = fs.readFileSync(skillPath, "utf8"); } catch { continue; }
+      const syncMatch = text.match(FORMAL_SYNC_RE);
+      const coverageStart = text.search(/^#{2,3}\s+coverage record/im);
+      if (!syncMatch && coverageStart < 0) continue;
+      const realKey = path.resolve(skillPath).toLowerCase();
+      if (seen.has(realKey)) continue;
+      seen.add(realKey);
+      const nameMatch = text.match(/^name:\s*(.+)$/m);
+      let coverageText = "";
+      if (coverageStart >= 0) {
+        const rest = text.slice(coverageStart);
+        const firstLineEnd = rest.indexOf("\n");
+        const body = firstLineEnd >= 0 ? rest.slice(firstLineEnd + 1) : "";
+        const nextHeading = body.search(/^#{1,2}\s/m);
+        coverageText = nextHeading >= 0 ? rest.slice(0, firstLineEnd + 1 + nextHeading) : rest;
+      }
+      const coveredFiles = [];
+      for (const m of coverageText.matchAll(/`([^`\r\n]+)`/g)) {
+        const candidate = m[1].trim().replace(/:\d+(?:-\d+)?$/, "");
+        if (!/[\\/.]/.test(candidate) || /\s/.test(candidate) || path.isAbsolute(candidate)) continue;
+        const abs = path.resolve(targetRepo, candidate);
+        const relToRepo = path.relative(targetRepo, abs);
+        if (relToRepo.startsWith("..") || !fs.existsSync(abs)) continue;
+        const normalized = relToRepo.split(path.sep).join("/");
+        if (!coveredFiles.includes(normalized)) coveredFiles.push(normalized);
+      }
+      const syncCommit = syncMatch ? syncMatch[1] : null;
+      let status = syncCommit ? "unknown" : "no-sync-commit";
+      let changedFiles = [];
+      if (syncCommit && canDiff) {
+        try {
+          execFileSync("git", ["-C", targetRepo, "rev-parse", "--verify", "--quiet", `${syncCommit}^{commit}`], { stdio: ["ignore", "pipe", "pipe"] });
+          if (coveredFiles.length === 0) {
+            status = "no-coverage";
+          } else {
+            const out = execFileSync("git", ["-C", targetRepo, "diff", "--name-only", syncCommit, "--", ...coveredFiles], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+            changedFiles = out ? out.split(/\r?\n/) : [];
+            status = changedFiles.length > 0 ? "stale" : "in-sync";
+          }
+        } catch {
+          status = "unknown-commit";
+        }
+      }
+      checks.push({
+        name: nameMatch ? nameMatch[1].trim() : ent.name,
+        skillPath,
+        syncCommit,
+        coveredFiles,
+        status,
+        changedFiles,
+      });
+    }
+  }
+  return checks;
 }
 
 function cmdDoctor(args) {
@@ -2710,6 +2782,13 @@ function cmdDoctor(args) {
         warnings.push("目标仓库尚无基线 commit（HEAD 不存在），启用 worktree 或 /zee-night 前请用 init-run --ensure-git 建基线提交。");
       } else if (projectProfile.dirtyFilesCount > 0) {
         warnings.push(`目标仓库存在 ${projectProfile.dirtyFilesCount} 项未提交改动，新建 worktree 仅基于 HEAD，未提交改动不会同步到子代理工作树。`);
+      }
+      for (const fc of projectProfile.formalChecks) {
+        if (fc.status === "stale") {
+          warnings.push(`形式化校验 ${fc.name} 已过期：覆盖文件自 sync commit ${fc.syncCommit} 后有改动（${fc.changedFiles.join(", ")}），收口前按 /zee-prove maintain 复核。`);
+        } else if (fc.status === "unknown-commit" || fc.status === "no-sync-commit") {
+          warnings.push(`形式化校验 ${fc.name} 的 sync commit 无法核对（${fc.status}），收口前按 /zee-prove maintain 复核。`);
+        }
       }
       if (projectProfile.configuredTrust && projectProfile.effectiveTrust !== projectProfile.configuredTrust) {
         warnings.push(

@@ -8,7 +8,7 @@
 | 工程规则 | 机械拦截位置（Enforcer） | 状态 |
 | :--- | :--- | :---: |
 | 主入口 `skills/zee/SKILL.md` 严控 `<= 4096B` 且允许隐式唤醒 | `tests/manifest-and-skills.test.mjs` | 已强制 |
-| 9 把专项单刀禁隐式唤醒，防劫持普通对话 | `tests/manifest-and-skills.test.mjs` | 已强制 |
+| 11 把有副作用或高成本的专项单刀禁隐式唤醒；只读的 `zee-why` / `zee-catchup` 允许自动唤醒 | `tests/manifest-and-skills.test.mjs` | 已强制 |
 | `principles.md <= 12` 行、角色卡 `<= 35` 行且必含 `Return:` | `tests/manifest-and-skills.test.mjs` | 已强制 |
 | 全部 `.mjs` 与 `.ts` 无语法错误（零外部依赖检查） | `npm run typecheck` / `.agents/verify-ctl.mjs` | 已强制 |
 | AGY `hooks.json` 仅挂载 `Stop`（严禁挂 `PreToolUse`） | `tests/manifest-and-skills.test.mjs` | 已强制 |

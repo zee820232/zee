@@ -1,0 +1,5 @@
+interface:
+  display_name: "Zee Catchup"
+  short_description: "只读进度速览：大白话讲清做了什么、在跑什么、哪些等你拍板；也可把上一条回复说成人话"
+policy:
+  allow_implicit_invocation: true

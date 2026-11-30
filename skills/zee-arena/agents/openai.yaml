@@ -1,0 +1,5 @@
+interface:
+  display_name: "Zee Arena"
+  short_description: "多家族模型各做一版，跨家族盲评选底子，手工嫁接亮点后实机验证"
+policy:
+  allow_implicit_invocation: false

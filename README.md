@@ -38,6 +38,10 @@ npm run typecheck && npm test && npm run verify
 - `/zee-verify` — `init` 自建并双向验真 `.agents/verify-ctl.mjs`、`maintain` 防腐保鲜、`run [--fuzz]` 实机验收与防篡改
 - `/zee-review` — 只读跨家族实证对抗审查与爆炸半径校验（`--strict` / `--quick`）
 - `/zee-interrogate` — 多家族异构 adversary 各自在隔离沙盒里设法打破改动或设计，只保留主会话复跑实证的发现（只报告不修复）
+- `/zee-arena` — 多家族模型各在独立工作树里做一版，跨家族裁判按隐藏评分表盲评，选底子后手工嫁接亮点再实机验证
+- `/zee-prove` — 形式化验证：为“坏了伤用户、测试又难碰到”的承诺（不重复扣款、终态不回退、并发不丢数据）建可穷举重跑的项目内校验技能；`/zee-prove maintain` 在代码变更后复核（`doctor` 发现过期时主流程自动复核）
+- `/zee-why` — 只读溯源：从提交、PR 与决策记录回答“为什么这样写”（**可自动唤醒**）
+- `/zee-catchup` — 只读进度速览：大白话讲清做了什么、哪些等你拍板；`plain` 把上一条回复说成人话（**可自动唤醒**）
 - `/zee-night` — 过夜无人值守循环（两败停损 + `decisions.tsv` + `wip:` 接棒 + 3 分钟中文晨报）
 - `/zee-retro` — 实跑验盘 + 跨 Run 决策与园艺队列聚类 + 4+1 级环境固化（架构/Lint/测试/文档/Skill + Bite Proof）
 - `/zee-setup` — 按能力梯队与预算档位为当前宿主配置 `fast` / `workhorse` / `adversary` 三槽位（单宿主隔离）

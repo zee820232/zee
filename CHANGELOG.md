@@ -8,6 +8,13 @@
   - `/zee-reframe`：给出 8 到 12 个行内术语和 2 到 3 个邻近领域，用新术语重写需求，并产出带 `_Avoid_` 的 `GLOSSARY.md` 片段；每个引用都用 `fetch_content` 核实。
   - `/zee-unslop`：保留 pstack 的稳定规则编号（3, 5, 7–20, 22–33），每条补中文规则，代码、命令和路径原样保留。
 - `scripts/install.mjs` 的 `SKILL_NAMES`、Pi 扩展命令注册与测试同步更新（Pi 命令从 8 个增至 11 个）。
+- 再移植 4 个 pstack 技能，按“有副作用或高成本的手动、只读的自动”划分：
+  - `/zee-arena`（手动，来自 `arena`）：至少 2 个模型家族各在独立 worktree 做一版，评分表不发给选手；裁判用 `resolve-model --role judge --author-family` 取异家族；选底子后手工嫁接，禁止取平均；实机验证后 `cleanup-worktrees`。
+  - `/zee-prove`（手动，合并 `create-formal-verification-skill` 与 `maintain-formal-verification-skill`）：为关键承诺生成项目内校验技能（末尾必带 `## Coverage record` 与 `**Sync commit: \`<sha>\`**`）；`/zee-prove maintain` 四结局 `IN_SYNC` / `UPDATED` / `BUG` / `BLOCKED`，绝不改业务代码。
+  - `/zee-why`（自动，来自 `why`）：只读溯源，用 `git log -L` / `blame` / PR / 决策记录回答“为什么这样写”，推断标 `[推断]`。
+  - `/zee-catchup`（自动，合并 `ketchup` 与 `bro`）：只读进度速览与待拍板清单，`plain` 模式把上一条回复说成人话。
+  - 自动唤醒：`zee-why` / `zee-catchup` 不设 `disable-model-invocation`，`allow_implicit_invocation: true`，Pi 路由段与 `rules/AGENTS.md` 写明触发语；Pi 里显式调用时走 review 只读锁。
+- `doctor --repo` 新增 `projectProfile.formalChecks[]`：扫描 `.agents/skills`、`.pi/skills` 等目录下带 sync commit 的项目内校验技能，用 `git diff --name-only <sync> -- <覆盖文件>` 判定 `in-sync` / `stale` / `unknown-commit` / `no-sync-commit` / `no-coverage`，过期时告警；`feature.md` / `bug-fix.md` / `design.md` 收口时据此自动按 `/zee-prove` B 节复核。
 - Pi 扩展新增 `/zee-hud` 多行 HUD 仪表（`pi-extension/hud.ts`，`setWidget("zee-hud", …, aboveEditor)`）：
   - 工作流：当前运行 slug/状态/耗时、单元进度条与活动单元（含并行数、失败数）、委派预算条（达 70% 截断线变色并提示合流）、`resumeNext` 接棒、`decisions.tsv` 最近一条决策；
   - 子代理：每个运行中 `zee_subagent` 的角色·车道、任务摘要、模型:思考档位、耗时、轮次、成本，以及在途工具与参数或纯思考计时；结束后保留 10 分钟完成/异常行；

@@ -1,0 +1,5 @@
+interface:
+  display_name: "Zee Why"
+  short_description: "只读溯源：从提交、PR 与决策记录回答“为什么这样写”，带引用并标注推断"
+policy:
+  allow_implicit_invocation: true

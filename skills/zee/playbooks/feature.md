@@ -16,3 +16,4 @@
    - 跑 `<ZEE_TOOL> gate-tamper-diff --repo <repoRoot> --working-tree`（纯新增测试归 `testFilesAdded` 不误报，若 `requiresCountersign: true` 须核查 `GATE_CHANGE_RATIONALE:`）；
    - 审查或施工发现的非阻断 P2 坏味道/缺失 Seam，用 `<ZEE_TOOL> finding add --repo <repoRoot> --pattern <slug> --summary "<摘要>"` 入园艺队列，**不扩 scope 顺手大改**；
    - 允许提交上下文下主测跑绿先 `update-state`、`log-decision` 与小步 `git commit` 落袋，最后 `cleanup-worktrees <repoRoot> --prune-safe` 清理已合入工作树。
+   - **形式化保鲜**：`projectProfile.formalChecks[]` 中 `status` 为 `stale` / `unknown-commit` / `no-sync-commit` 的校验，收口前按 `../../zee-prove/SKILL.md` B 节复核并把结局（`IN_SYNC`/`UPDATED`/`BUG`/`BLOCKED`）写进交付；新增钱、权限、幂等、并发类承诺而无校验时，只记 `finding add --pattern formal-candidate`，由用户决定是否 `/zee-prove`。

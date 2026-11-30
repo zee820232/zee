@@ -1,0 +1,5 @@
+interface:
+  display_name: "Zee Unslop"
+  short_description: "中英文去 AI 腔改写：按稳定编号规则删除 AI 写作痕迹，保留原意与语气"
+policy:
+  allow_implicit_invocation: false

@@ -18,7 +18,7 @@ const HOME = os.homedir();
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const GITHUB_HTTPS = "https://github.com/zee820232/zee";
 const PI_GIT_SOURCE = "git:github.com/zee820232/zee";
-export const SKILL_NAMES = ["zee", "zee-plan", "zee-verify", "zee-review", "zee-night", "zee-retro", "zee-setup"];
+export const SKILL_NAMES = ["zee", "zee-plan", "zee-verify", "zee-review", "zee-night", "zee-retro", "zee-setup", "zee-interrogate", "zee-reframe", "zee-unslop"];
 
 export function isEphemeralSource(forceRemote, repoRoot = REPO_ROOT) {
   if (forceRemote) return true;
@@ -147,7 +147,7 @@ function installPi(dryRun, useRemote, cleanShared) {
   cleanDups([path.join(HOME, ".pi", "agent", "skills")], dryRun);
   warnSharedSkillsIfPresent(dryRun, cleanShared);
   runCrossPlatformCmd("pi", ["install", useRemote ? PI_GIT_SOURCE : REPO_ROOT], dryRun);
-  console.log("✅ Pi 安装完成！装完即默认开启 auto 自动驾驶（随时可 /zee-mode off）。可用命令：/zee、/zee-plan、/zee-verify、/zee-review、/zee-night、/zee-retro、/zee-setup、/zee-mode");
+  console.log("✅ Pi 安装完成！装完即默认开启 auto 自动驾驶（随时可 /zee-mode off）。可用命令：/zee、/zee-plan、/zee-verify、/zee-review、/zee-night、/zee-retro、/zee-setup、/zee-interrogate、/zee-reframe、/zee-unslop、/zee-mode");
   return true;
 }
 

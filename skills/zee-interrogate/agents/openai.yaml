@@ -1,0 +1,5 @@
+interface:
+  display_name: "Zee Interrogate"
+  short_description: "多家族异构 adversary 隔离沙盒对抗拷问，只保留主会话复跑实证的发现，只报告不修复"
+policy:
+  allow_implicit_invocation: false

@@ -37,7 +37,10 @@ npm run typecheck && npm test && npm run verify
 - `/zee-plan` — 显式纯规划模式（原型探针、2-Shape 对比、落盘 `plan.md` 与 `units` 后停门等确认）
 - `/zee-verify` — `init` 自建并双向验真 `.agents/verify-ctl.mjs`、`maintain` 防腐保鲜、`run [--fuzz]` 实机验收与防篡改
 - `/zee-review` — 只读跨家族实证对抗审查与爆炸半径校验（`--strict` / `--quick`）
+- `/zee-interrogate` — 多家族异构 adversary 各自在隔离沙盒里设法打破改动或设计，只保留主会话复跑实证的发现（只报告不修复）
 - `/zee-night` — 过夜无人值守循环（两败停损 + `decisions.tsv` + `wip:` 接棒 + 3 分钟中文晨报）
 - `/zee-retro` — 实跑验盘 + 跨 Run 决策与园艺队列聚类 + 4+1 级环境固化（架构/Lint/测试/文档/Skill + Bite Proof）
 - `/zee-setup` — 按能力梯队与预算档位为当前宿主配置 `fast` / `workhorse` / `adversary` 三槽位（单宿主隔离）
+- `/zee-reframe` — 教行内专家术语与邻近领域说法，用新术语重写需求描述并产出 `GLOSSARY.md` 片段（引用逐条打开核实）
+- `/zee-unslop` — 中英文去 AI 腔改写（稳定编号规则，保留代码/命令/路径原样）
 - `/zee-mode`（Pi）— 切换 `auto`（默认）| `strict` | `off` | `status`

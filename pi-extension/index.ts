@@ -2,7 +2,7 @@
  * zee Pi Extension v5.3.0 — 个人主厨自动驾驶编排器 + zee_subagent 并行引擎
  *
  * 保留硬核能力并修复全层审计边界：
- * 1. 8 个干净命令（/zee、/zee-plan、/zee-verify、/zee-review、/zee-night、/zee-retro、/zee-setup、/zee-mode），默认 auto 开箱即用
+ * 1. 11 个干净命令（/zee、/zee-plan、/zee-verify、/zee-review、/zee-interrogate、/zee-night、/zee-retro、/zee-setup、/zee-reframe、/zee-unslop、/zee-mode），默认 auto 开箱即用
  * 2. 1 行状态栏徽章（setStatus("zee-mode") 实时展示模式/锁、运行中子代理数 sub:N 与当前单元进度 U?(done/total)，绝不调用 setFooter()，静默支持 Print/JSON/ZEE_WORKER=1；非交互 pi -p 主会话仍注入路由）
  * 3. 工具级安全守卫：项目 denyCommands + 跨平台破坏性命令 + plan/review 写路径锁与空仓兼容的增量脏树告警
  * 4. zee_subagent：-ne -e worker-guard.ts、429/5xx 跨会话熔断 0ms 切备免扣预算、10s 心跳、Windows 进程树强杀 + 孙进程管道防挂死、
@@ -572,7 +572,7 @@ function buildZeeSection(mode: Exclude<ZeeMode, "off">, gate: GateMode): string 
 		mode === "strict"
 			? `- Mode: **STRICT**（非闲聊工程任务须先加载 \`${ZEE_SKILL_DIR}/SKILL.md\` 并全自动交付）`
 			: `- Mode: **AUTO**（纯问答直答；创建项目/新增需求/修改设计/Bug修复/性能迭代自动加载 \`${ZEE_SKILL_DIR}/SKILL.md\` 零干扰推进到底）`,
-		`- **Skills Root**: \`${SKILLS_ROOT}\`（7 个核心技能：\`zee\`, \`zee-plan\`, \`zee-verify\`, \`zee-review\`, \`zee-night\`, \`zee-retro\`, \`zee-setup\`）`,
+		`- **Skills Root**: \`${SKILLS_ROOT}\`（10 个核心技能：\`zee\`, \`zee-plan\`, \`zee-verify\`, \`zee-review\`, \`zee-interrogate\`, \`zee-night\`, \`zee-retro\`, \`zee-setup\`, \`zee-reframe\`, \`zee-unslop\`）`,
 		"- **Subagents**: 并发/隔离工作树派发统一调用 `zee_subagent`（传递 `role`, `provider`, `model`, `thinkingLevel`, `worktree`, `authorFamily`）。",
 	];
 	if (gate === "plan") lines.push("- **ACTIVE WRITE LOCK (`plan`)**: 禁止写业务源码，仅允许写计划/设计文档、总线或沙盒。");
@@ -800,7 +800,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 				const skillArgs = (skillMatch[2] || "").trim();
 				let nextGate: GateMode = "none";
 				if (sName === "zee-plan") nextGate = "plan";
-				else if (sName === "zee-review") nextGate = "review";
+				else if (sName === "zee-review" || sName === "zee-interrogate") nextGate = "review";
 				else if (sName === "zee-verify") nextGate = /^run\b/i.test(skillArgs) ? "review" : "none";
 				else if (sName === "zee") nextGate = inferGateFromZeeArgs(skillArgs);
 				if (writeGate !== nextGate) setGate(nextGate, ctx);
@@ -808,10 +808,10 @@ export default function zeeExtension(pi: ExtensionAPI) {
 				const subMatch = promptTrimmed.match(/^\/(?:skill:)?zee\s+(.+)$/i);
 				const nextGate = subMatch ? inferGateFromZeeArgs(subMatch[1]) : "plan";
 				setGate(nextGate, ctx);
-			} else if (/^\/(?:skill:)?zee-review\b/i.test(promptTrimmed) || /^\/(?:skill:)?zee\s+review\b/i.test(promptTrimmed) || /^\/(?:skill:)?zee-verify\s+run\b/i.test(promptTrimmed)) {
+			} else if (/^\/(?:skill:)?zee-(?:review|interrogate)\b/i.test(promptTrimmed) || /^\/(?:skill:)?zee\s+review\b/i.test(promptTrimmed) || /^\/(?:skill:)?zee-verify\s+run\b/i.test(promptTrimmed)) {
 				setGate("review", ctx);
 			} else if (
-				/^\/(?:skill:)?zee(?:-(?:night|retro|verify|setup))?\b/i.test(promptTrimmed) ||
+				/^\/(?:skill:)?zee(?:-(?:night|retro|verify|setup|reframe|unslop))?\b/i.test(promptTrimmed) ||
 				(writeGate === "plan" && PLAN_UNLOCK_RE.test(promptTrimmed))
 			) {
 				const subMatch = promptTrimmed.match(/^\/(?:skill:)?zee\s+(.+)$/i);
@@ -898,7 +898,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	// 2. 7 个极简核心技能命令
+	// 2. 10 个极简核心技能命令
 	const registerSkillCmd = (
 		name: string,
 		description: string,
@@ -933,9 +933,12 @@ export default function zeeExtension(pi: ExtensionAPI) {
 		{ value: "--strict", label: "--strict — 隔离沙盒 + 跨家族实证对抗审查（默认）" },
 		{ value: "--quick", label: "--quick — 聚焦 diff 轻量单轮快审" },
 	]);
+	registerSkillCmd("zee-interrogate", "多家族异构 adversary 隔离沙盒对抗拷问，只保留复跑实证的发现（只报告不修复）", "review");
 	registerSkillCmd("zee-night", "个人主厨无人值守过夜模式（本地隔离分支 + 3 分钟中文晨报）", "none");
 	registerSkillCmd("zee-retro", "实证复盘 + 4 级环境固化阶梯（架构/Lint/测试/文档 + 园艺队列 + Bite Proof）", "none");
 	registerSkillCmd("zee-setup", "按能力梯队为当前宿主配置 fast / workhorse / adversary 三槽位（单宿主隔离）", "none");
+	registerSkillCmd("zee-reframe", "教行内专家术语与邻近领域说法，用新术语重写需求并产出 GLOSSARY 片段", "none");
+	registerSkillCmd("zee-unslop", "中英文去 AI 腔改写（稳定编号规则，保留原意与语气）", "none");
 
 	// 3. zee_subagent 工具
 	pi.registerTool({

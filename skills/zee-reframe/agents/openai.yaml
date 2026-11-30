@@ -1,0 +1,5 @@
+interface:
+  display_name: "Zee Reframe"
+  short_description: "教行内专家术语与邻近领域说法，用新术语重写需求并产出 GLOSSARY 片段"
+policy:
+  allow_implicit_invocation: false

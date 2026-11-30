@@ -8,8 +8,8 @@ import { fileURLToPath } from "node:url";
 import { buildWinCmdInvocation, cleanDups, findDuplicateSkillDirs, isEphemeralSource, quoteWinCmdArg } from "../scripts/install.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const EXPECTED_SKILLS = ["zee", "zee-plan", "zee-verify", "zee-review", "zee-night", "zee-retro", "zee-setup"];
-const EXPLICIT_ONLY_SKILLS = ["zee-plan", "zee-verify", "zee-review", "zee-night", "zee-retro", "zee-setup"];
+const EXPECTED_SKILLS = ["zee", "zee-plan", "zee-verify", "zee-review", "zee-night", "zee-retro", "zee-setup", "zee-interrogate", "zee-reframe", "zee-unslop"];
+const EXPLICIT_ONLY_SKILLS = ["zee-plan", "zee-verify", "zee-review", "zee-night", "zee-retro", "zee-setup", "zee-interrogate", "zee-reframe", "zee-unslop"];
 const EXPECTED_PLAYBOOKS = ["understand.md", "plan.md", "feature.md", "design.md", "bug-fix.md", "perf.md", "verify.md", "overnight.md", "ship.md"];
 const EXPECTED_ROLES = ["scout.md", "architect.md", "ui.md", "coder.md", "verifier.md", "reviewer.md", "judge.md"];
 
@@ -47,7 +47,7 @@ test("v5.3.0 清单文件、发布白名单、自举验证设施与 AGY 1× 规�
   assert.equal(fs.existsSync(path.join(REPO_ROOT, "AGENTS.md")), false, "AGY 插件根目录严禁放置 AGENTS.md，否则 agy plugin validate --strict 会报错");
 });
 
-test("主技能开放自然语言隐式唤醒，6 把专项单刀保留显式触发隔离，v4 冗余已彻底清理", () => {
+test("主技能开放自然语言隐式唤醒，9 把专项单刀保留显式触发隔离，v4 冗余已彻底清理", () => {
   const removedPaths = [
     "pi-extension/fsm.ts",
     "pi-extension/hub-ui.ts",
@@ -85,7 +85,7 @@ test("主技能开放自然语言隐式唤醒，6 把专项单刀保留显式触
   const mainYaml = fs.readFileSync(path.join(REPO_ROOT, "skills", "zee", "agents", "openai.yaml"), "utf8");
   assert.match(mainYaml, /allow_implicit_invocation:\s*true/, "主入口 skills/zee/agents/openai.yaml 须开启 allow_implicit_invocation: true");
 
-  // 其余 6 把专项单刀保持显式触发，防止劫持普通对话
+  // 其余 9 把专项单刀保持显式触发，防止劫持普通对话
   for (const name of EXPLICIT_ONLY_SKILLS) {
     const mdPath = path.join(REPO_ROOT, "skills", name, "SKILL.md");
     const yamlPath = path.join(REPO_ROOT, "skills", name, "agents", "openai.yaml");
@@ -172,6 +172,22 @@ test("skills/zee 体积控制在 <= 4KB，9 份剧本/原则/角色卡契约完�
   assert.match(retroSkill, /Bite Proof/);
   assert.match(retroSkill, /Rule -> Enforcer/);
   assert.match(retroSkill, /finding list/);
+
+  // pstack 移植技能：保留跨家族实证、只读沙盒与稳定规则编号契约
+  const interrogateSkill = fs.readFileSync(path.join(REPO_ROOT, "skills", "zee-interrogate", "SKILL.md"), "utf8");
+  assert.match(interrogateSkill, /--author-family/);
+  assert.match(interrogateSkill, /sandbox-export/);
+  assert.match(interrogateSkill, /sandbox-clean/);
+  assert.match(interrogateSkill, /\[单家族降级\]/);
+  assert.match(interrogateSkill, /只报告，不修复/);
+  assert.match(interrogateSkill, /Model:"inherit"/);
+  const unslopSkill = fs.readFileSync(path.join(REPO_ROOT, "skills", "zee-unslop", "SKILL.md"), "utf8");
+  const ruleIds = [...unslopSkill.matchAll(/^(\d+)\. /gm)].map((x) => Number(x[1]));
+  assert.deepEqual(ruleIds, [3, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33], "unslop 规则编号须与 pstack 稳定 id 一致，删除规则只留空号");
+  const reframeSkill = fs.readFileSync(path.join(REPO_ROOT, "skills", "zee-reframe", "SKILL.md"), "utf8");
+  assert.match(reframeSkill, /GLOSSARY/);
+  assert.match(reframeSkill, /_Avoid_/);
+  assert.match(reframeSkill, /fetch_content/);
 });
 
 test("install.mjs 辅助函数、Windows 安全参数转义、--target auto/all 与 strict 参数拦截正确工作", () => {

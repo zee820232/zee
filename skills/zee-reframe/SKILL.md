@@ -1,6 +1,6 @@
 ---
 name: zee-reframe
-description: Zee 专家术语重构（移植自 pstack reframe）：从用户自己的文件、代码和描述出发，教会用户所做东西的行内术语，借来邻近领域解决同类问题的说法，再用新术语重写需求描述，并产出可并入 GLOSSARY.md 的术语片段。触发词：reframe、这个东西行内叫什么、专业术语、换个说法描述需求、帮我重新表述
+description: Zee 专家术语重构（移植自 pstack reframe）：从用户自己的文件、代码和描述出发，讲清行内术语与邻近领域说法，再用新术语重写需求描述并产出可并入 GLOSSARY.md 的术语片段。仅在用户显式调用 /zee-reframe 时激活。
 disable-model-invocation: true
 ---
 

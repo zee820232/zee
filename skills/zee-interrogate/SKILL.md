@@ -1,6 +1,6 @@
 ---
 name: zee-interrogate
-description: Zee 多家族对抗拷问（移植自 pstack interrogate）：多个异构 adversary 各自在隔离沙盒里设法打破当前改动或设计，只保留经主会话复跑实证的发现，只报告不修复。触发词：拷问、对抗审查、多模型审查、挑刺、压力测试这段代码、找盲区、tear this apart、interrogate
+description: Zee 多家族对抗拷问（移植自 pstack interrogate）：多个异构 adversary 各自在隔离沙盒里设法打破当前改动或设计，只保留经主会话复跑实证的发现，只报告不修复。仅在用户显式调用 /zee-interrogate 时激活。
 disable-model-invocation: true
 ---
 

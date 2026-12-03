@@ -1,8 +1,36 @@
 # Changelog
 
-## [Unreleased]
+## [5.4.0] - 2026-12-03
 
-### Added
+> 对照官方教程《Building Reliable AI Agents with Gemini Neon 4》（全 20 节）与 Antigravity `v1.5.22`、`@earendil-works/pi-coding-agent` `v1.7.0` 真机源码交叉核验，落地 **P0-1..5** 与 **P1-1..3** 共 8 项双端同效确定性升级（主入口 `skills/zee/SKILL.md` 0 字节膨胀、0 新增外部依赖、0 新增日常高频 Hook 延迟税）。
+
+### Hardened & Fixed — AGY × Pi 双端同效确定性加固（P0-1..5 + P1-1..3）
+- **[P0-1] `/zee-night` 双端自动续命、环境变量会话自绑定与完成前置硬闸门（`guard-core.mjs`, `zee-tool.mjs`, `agy-guard.mjs`, `pi-extension/index.ts`）**：
+  - `init-run` / `update-state` 新增 `detectHostConversationId`，自动按 `ANTIGRAVITY_CONVERSATION_ID -> PI_SESSION_ID -> T3CODE_THREAD_ID` 优先级回填会话 ID（保留 `--conversation-id none` 测试置空），根治 AGY 漏传可选 ID 导致 `Stop` 100% 断尾的问题；
+  - `update-state --status completed` 在有单元时强校验无 `pending`/`in_progress` 残留且 `night` 模式必有非空 `<busDir>/morning-report.md`；
+  - 抽取共享 `evaluateNightContinuation`（对纯 `log-decision` 无代码/单元变动最多豁免 1 次，达上限自动置 `handoff` 并记录 `stopReason`），Pi 侧接入 v1.7 原生 `agent_before_settle` 返回 `{ entries: [custom_message], continue: true }` 并按 `sessionId` 隔离（用户按 Esc `aborted` 时不续跑），实现 TUI 与 `pi -p` 同步自动续跑。
+- **[P0-2] 修复 Pi 误删已提交 Worktree 缺陷 + 激活 `riskPaths` 与门禁防作弊闭环（`pi-extension/index.ts`, `worker-guard.ts`, `guard-core.mjs`, `zee-tool.mjs`, `zee-arena/SKILL.md`）**：
+  - `prepareAtomicWorktree` 记录 `baseSha`，当 `curSnap.head !== baseSha` 且未显式设 `autoCleanup: true` 时保留已提交 worktree，并在 `zee-arena/SKILL.md` 补齐命名 `branch: "arena-<slug>-cand-<n>"`；
+  - 新增 `isProtectedGateOrRiskPath` 激活 `.agents/zee.project.json#riskPaths[]` 并覆盖 `hooks.json`/`.agents/RULES.md`/`.husky/**`，收紧 `plan` 锁与 `worker-guard.ts` 禁止子代理（含 `coder`/`ui`）篡改门禁配置；
+  - `gate-tamper-diff` 新增测试 `.only(`/`.skip(`/`xit(`/抑制注解扫描（即使位于 `testFilesAdded` 也置 `requiresCountersign: true`）、`package.json#scripts.(test|lint|typecheck|verify)` 改动与无锁新增依赖检测，并解析 hunk 头输出精确 `lineNumber`。
+- **[P0-3] `zee-tool.mjs` 严格子命令参数 Schema + 双端 `authorFamily` 代码级强制兜底（`zee-tool.mjs`, `pi-extension/index.ts`）**：
+  - 为全部 15 个 CLI 子命令建立 `SUBCOMMAND_SCHEMAS` 拦截未知 flag（返回 `{ ok: false, code: "INVALID_ARGS" }`，杜绝吞位置参数漏扫门禁）与非法 `status`/`mode` 枚举；
+  - `ZeeSubagentParams` 补齐 `additionalProperties: false`；`resolve-model` 与 `zee_subagent` 在缺省 `authorFamily` 时自动按当前宿主/父会话模型推导作者家族、自动路由异构 `adversary` 模型并输出 `singleFamilyDegraded`。
+- **[P0-4] 修复双端真机 JSONL 转录解析“0% 提取”失明 + 评测自校准与多词元 `recall`（`tests/eval/blind-eval.mjs`, `.agents/verify-ctl.mjs`, `zee-tool.mjs`）**：
+  - `blind-eval.mjs` 新增 `parseNormalizedTranscript` 同构解析 AGY `transcript.jsonl`（`tool_calls` + 双引号参数解包 + `GENERIC` 退出码关联）、Pi v1.7 `session.jsonl`（`toolCall.arguments` + `toolResult.isError`）与 Pi `--mode json` 事件流（`tool_execution_start`/`end`）；升级 `verifyTranscriptChain` 支持词法级命令真跑核验（排除 `echo`/`rg` 伪造）、`orderedSteps` 轨迹顺序、门禁非错状态、`forbiddenCommands` 与 `verifyOutcome`，内置真机正负校准矩阵并挂入 `.agents/verify-ctl.mjs` `eval-calibration`；
+  - `zee-tool.mjs recall` 识别 AGY `USER_INPUT`/`PLANNER_RESPONSE`，支持多词元命中率排序并默认折叠 `superseded` ADR 与旧审计行。
+- **[P0-5] 显式单刀触发词去重与 Pi 防旧副本遮蔽 + 独立审查核对原始需求 + 零轮次结构化交接（`skills/zee-*/SKILL.md`, `roles/*.md`, `playbooks/feature.md`, `pi-extension/index.ts`, `zee-tool.mjs`）**：
+  - 清理全部 11 个 `disable-model-invocation: true` 显式单刀 `description` 中的正向口语 `触发词：`（加单测门禁）；Pi 在 `before_agent_start` 过滤外部同名旧副本并注入包内 3 个自动技能，精简常驻提示词；
+  - `roles/coder.md` 与 `roles/ui.md` 升级 `STATUS: DONE | BLOCKED | NEEDS_DECISION` 与 `UNCERTAINTIES` 回执；`roles/reviewer.md` 与 `zee-review` 强制第 1 步核对原始需求与 `<busDir>/plan.md` 验收标准（漏做未拆单判 `CHANGES_REQUESTED`）并扩充 `NEEDS_HUMAN_REVIEW`；`playbooks/feature.md` 锁死 `standalone: true` 仍须拉起独立子代理盲审；
+  - `resolve-model`/`zee_subagent` 顺路内联角色简报装配，并在 `update-state --unit-upsert`/`zee_subagent` 收尾自动校验回执与干净工作树。
+- **[P1-1] 全维度硬预算断路器、只读子代理自动绑总线与 `edit↔fail` 乒乓死循环早停（`guard-core.mjs`, `zee-tool.mjs`, `pi-extension/index.ts`）**：
+  - 共享 `checkBudgetGate` 对 `maxDelegates`/`maxCostUsd`/`maxDurationMinutes` 执行 100% 派发前硬阻断，单单元连败 2 次自动钳制 `blocked`；Pi 省略 `busDir` 时自动绑定活跃总线，并新增归一化构建/测试命令连败 3 次与 6 步二元交替周期早停。
+- **[P1-2] `update-state` 最小图防撞校验 + `doctor` 接棒与 Pi 压缩防失忆（`zee-tool.mjs`, `agy-guard.mjs`, `pi-extension/index.ts`, `hud.ts`）**：
+  - `update-state` 内置 `dependsOn` 悬空/环硬拦截、同波次 `files[]` 重叠告警、`readyParallelBatch` 与 `allRemainingBlocked` 计算（全阻塞时 AGY `Stop` 立即转 `handoff`）；`doctor --repo` 输出 24h `activeRuns` 与高频 `systemicFindings`；Pi 监听 `session_compact` 注入 `nextTurn` 总线胶囊。
+- **[P1-3] 全链路写前敏感信息脱敏 `redactSensitiveText`、`<busDir>/events.jsonl` 与跨宿主 CLI HUD（`repo-utils.mjs`, `provider-health.mjs`, `hud-render.mjs`, `zee-tool.mjs`, `pi-extension/index.ts`）**：
+  - 在 `decisions.tsv`、`state.json`、`provider-health.json`、`partial-*.md` 与 `<busDir>/events.jsonl` 写盘前统一强制脱敏密钥与凭证；`init-run` 记录 `runId`、`zeeVersion` 与 `skillsDigest`；`list-runs --hud` 与 `doctor --repo --hud` 输出与 Pi `/zee-hud` 同构的终端面板。
+
+### Added — 专项技能与 HUD 扩展能力
 - 从 `cursor/plugins/pstack`（commit `4d5593e`）移植 3 个专项技能，全部只能显式调用：
   - `/zee-interrogate`：至少派出 2 个不同模型家族的 adversary，各自在 `sandbox-export --prefix probe` 只读副本里设法打破改动或设计；主会话复跑后只保留实证发现，凑不齐家族时标 `[单家族降级]`；只报告，不修复；Pi 扩展里走 review 只读锁。
   - `/zee-reframe`：给出 8 到 12 个行内术语和 2 到 3 个邻近领域，用新术语重写需求，并产出带 `_Avoid_` 的 `GLOSSARY.md` 片段；每个引用都用 `fetch_content` 核实。

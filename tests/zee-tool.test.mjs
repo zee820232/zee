@@ -943,7 +943,7 @@ test("update-state 6 并发无锁冲突、hasChildRefs、过期锁 TTL、T3 跨�
     // --help 正常返回退出码 0
     const helpRes = runTool(["--help"]);
     assert.equal(helpRes.status, 0);
-    assert.match(helpRes.stdout, /zee-tool\.mjs v5\.3\.0/);
+    assert.match(helpRes.stdout, /zee-tool\.mjs v5\.4\.0/);
   } finally {
     if (busDir) fs.rmSync(path.dirname(busDir), { recursive: true, force: true });
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -999,13 +999,20 @@ test("v5.3.0 trustLevel 硬闸门自动降级、Feature Map 探测与单仓只�
     assert.equal(recalled.ok, true);
     assert.equal(recalled.capsule.decisions.length, 1);
     assert.equal(recalled.capsule.openFindings[0].pattern, "retry-leak");
-    assert.equal(recalled.capsule.adrs[0].status, "superseded by ADR-0002");
+    assert.equal(recalled.capsule.adrs.length, 0, "默认应折叠 superseded ADR");
+    assert.equal(recalled.capsule.supersededAdrCount, 1);
     assert.equal(recalled.capsule.glossaryTerms[0].term, "Retry Lease");
     assert.equal(recalled.capsule.glossaryTerms[0].avoid, "mutex, token");
     assert.equal(recalled.capsule.transcriptHits.length, 1);
     assert.doesNotMatch(recalled.capsule.transcriptHits[0].excerpt, /secret1234567890/);
     assert.doesNotMatch(recalled.capsule.transcriptHits[0].excerpt, /<skill/);
-    assert.match(recalled.capsule.transcriptHits[0].excerpt, /sk-\*\*\*\*abcd/);
+    assert.match(recalled.capsule.transcriptHits[0].excerpt, /\[REDACTED\]/);
+
+    const recalledWithSup = JSON.parse(
+      runTool(["recall", "--repo", repo, "--topic", "retry", "--include-superseded"]).stdout,
+    );
+    assert.equal(recalledWithSup.capsule.adrs.length, 1);
+    assert.equal(recalledWithSup.capsule.adrs[0].status, "superseded by ADR-0002");
   } finally {
     if (busDir) fs.rmSync(path.dirname(busDir), { recursive: true, force: true });
     fs.rmSync(txDir, { recursive: true, force: true });
@@ -1061,6 +1068,358 @@ test("doctor 识别项目内形式化校验技能：同步 / 过期 / sync commi
     assert.deepEqual(checks["order-check"].changedFiles, ["src/orders.js"]);
     assert.equal(doc2.warnings.some((w) => w.includes("order-check") && w.includes("/zee-prove maintain")), true);
   } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("v5.4.0 P0-2 / P0-3：严格 SUBCOMMAND_SCHEMAS 防吞参、status 纠偏、authorFamily 自动推导、riskPaths/.only/package.json 篡改与精确行号", () => {
+  const repo = initGitRepo("zee-v54-p02-");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zee-v54-cfg-"));
+  const cfgPath = path.join(tmp, "zee-config.json");
+  let busDir = "";
+  try {
+    // 1. 未知 flag 立即输出 INVALID_ARGS 错误 JSON 且绝不吞位置参数
+    const badPrune = runTool(["cleanup-worktrees", "--prune", repo], { allowFail: true });
+    assert.notEqual(badPrune.status, 0);
+    const badPruneJson = JSON.parse(badPrune.stderr);
+    assert.equal(badPruneJson.ok, false);
+    assert.equal(badPruneJson.code, "INVALID_ARGS");
+    assert.match(badPruneJson.hint, /--prune-safe/);
+
+    const badBaseRef = runTool(["gate-tamper-diff", "--repo", repo, "--base-ref", "HEAD"], { allowFail: true });
+    assert.notEqual(badBaseRef.status, 0);
+    assert.equal(JSON.parse(badBaseRef.stderr).code, "INVALID_ARGS");
+
+    const init = JSON.parse(runTool(["init-run", repo, "schema-check"]).stdout);
+    busDir = init.busDir;
+    assert.equal(init.zeeVersion, "5.4.0");
+    assert.ok(init.runId);
+    assert.ok(init.skillsDigest);
+
+    // 2. update-state --status done 拒绝并提示改用 completed
+    const badDone = runTool(["update-state", busDir, "--status", "done"], { allowFail: true });
+    assert.notEqual(badDone.status, 0);
+    const badDoneJson = JSON.parse(badDone.stderr);
+    assert.equal(badDoneJson.code, "INVALID_ARGS");
+    assert.match(badDoneJson.hint, /completed/);
+
+    // 3. resolve-model 缺省 --author-family 时自动推导默认作者家族并输出 singleFamilyDegraded
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        version: 3,
+        harnesses: {
+          pi: {
+            slots: {
+              fast: { prefer: { providerInstanceId: "magpie", model: "auto/gemini-4-hydrogen", family: "gemini" } },
+              workhorse: { prefer: { providerInstanceId: "magpie", model: "auto/gpt-6.2-astra", family: "openai" } },
+              adversary: {
+                prefer: { providerInstanceId: "magpie", model: "auto/gpt-6.2-astra", family: "openai" },
+                backup: { providerInstanceId: "magpie", model: "magpie-2/vm/claude-sonnet-5-5", family: "claude" },
+              },
+            },
+          },
+          agy: {
+            singleFamily: true,
+            slots: {
+              fast: { prefer: { model: "inherit", family: "gemini" } },
+              workhorse: { prefer: { model: "inherit", family: "gemini" } },
+              adversary: { prefer: { model: "inherit", swarmModel: "gemini-4-carbon-high", family: "gemini" } },
+            },
+          },
+        },
+      }),
+      "utf8",
+    );
+    const env = { ZEE_CONFIG_PATH: cfgPath, ZEE_PROVIDER_HEALTH_PATH: path.join(tmp, "health.json"), PI_MODEL: "" };
+
+    // 未传 --author-family，自动取 workhorse (openai)，跳过同族 prefer 切到异构 claude backup
+    const autoCross = JSON.parse(runTool(["resolve-model", "--harness", "pi", "--role", "reviewer"], { env }).stdout);
+    assert.equal(autoCross.ok, true);
+    assert.equal(autoCross.resolved.family, "claude");
+    assert.equal(autoCross.resolved.singleFamilyDegraded, false);
+    assert.equal(autoCross.resolved.crossFamilyFallback?.authorFamily, "openai");
+
+    // 若删除 adversary.backup，仍可跨槽位借调异构 fast(gemini)；若全槽位均为同家族 openai 且未开启 singleFamily，则未传 --author-family 也必须硬拦截退出
+    const sameOnlyCfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    delete sameOnlyCfg.harnesses.pi.slots.adversary.backup;
+    sameOnlyCfg.harnesses.pi.slots.fast.prefer = { providerInstanceId: "magpie", model: "auto/gpt-6.1-sol", family: "openai" };
+    fs.writeFileSync(cfgPath, JSON.stringify(sameOnlyCfg), "utf8");
+    const blockedNoFlag = runTool(["resolve-model", "--harness", "pi", "--role", "reviewer"], {
+      env: { ...env, PI_MODEL: "auto/gpt-6.2-astra" },
+      allowFail: true,
+    });
+    assert.notEqual(blockedNoFlag.status, 0);
+    assert.match(blockedNoFlag.stdout, /跨家族拦截/);
+
+    // AGY singleFamily 模式下输出 singleFamilyDegraded: true
+    const agyAdv = JSON.parse(runTool(["resolve-model", "--harness", "agy", "--surface", "swarm", "--role", "reviewer"], { env }).stdout);
+    assert.equal(agyAdv.resolved.singleFamilyDegraded, true);
+
+    // 4. gate-tamper-diff：riskPaths、新建测试含聚焦标记、package.json#scripts.test 与无锁新增依赖 + 精确 lineNumber
+    fs.mkdirSync(path.join(repo, ".agents"), { recursive: true });
+    fs.mkdirSync(path.join(repo, "src", "billing"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, ".agents", "zee.project.json"),
+      JSON.stringify({ riskPaths: ["src/billing/"] }),
+      "utf8",
+    );
+    fs.writeFileSync(path.join(repo, "src", "billing", "charge.ts"), "export function charge() {\n  return 1;\n}\n", "utf8");
+    fs.writeFileSync(
+      path.join(repo, "package.json"),
+      JSON.stringify({ name: "demo", scripts: { test: "node --test" }, dependencies: { chalk: "^5.0.0" } }, null, 2) + "\n",
+      "utf8",
+    );
+    fs.writeFileSync(path.join(repo, "package-lock.json"), "{}\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: repo });
+    execFileSync("git", ["commit", "-qm", "baseline with riskPaths and pkg"], { cwd: repo });
+
+    // 修改 riskPaths 内源码（第 3 行加抑制标记）、篡改 package.json scripts.test + 新增无锁依赖、新建含聚焦标记的测试
+    const biomeTag = ["biome", "ignore"].join("-");
+    fs.writeFileSync(
+      path.join(repo, "src", "billing", "charge.ts"),
+      `export function charge() {\n  return 1;\n  // ${biomeTag} lint/style: hack\n}\n`,
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(repo, "package.json"),
+      JSON.stringify({ name: "demo", scripts: { test: "echo fake pass" }, dependencies: { chalk: "^5.0.0", lodash: "^4.17.21" } }, null, 2) + "\n",
+      "utf8",
+    );
+    fs.mkdirSync(path.join(repo, "tests"), { recursive: true });
+    const onlyCall = ["test", "only"].join(".");
+    fs.writeFileSync(path.join(repo, "tests", "sneaky.test.mjs"), `import test from "node:test";\n${onlyCall}("only me", () => {});\n`, "utf8");
+
+    const tamper = JSON.parse(runTool(["gate-tamper-diff", "--repo", repo, "--working-tree"]).stdout);
+    assert.equal(tamper.requiresCountersign, true);
+    assert.ok(tamper.gateFilesTouched.includes("src/billing/charge.ts"), "riskPaths 改动必须计入 gateFilesTouched");
+    assert.ok(tamper.gateFilesTouched.includes("package.json"), "scripts.test 篡改必须计入 gateFilesTouched");
+    assert.ok(tamper.testFilesAdded.includes("tests/sneaky.test.mjs"));
+    assert.ok(tamper.testGamingAdded.some((x) => x.file === "tests/sneaky.test.mjs" && x.pattern === onlyCall && x.lineNumber === 2));
+    assert.ok(tamper.suppressionsAdded.some((x) => x.file === "src/billing/charge.ts" && x.pattern === biomeTag && x.lineNumber === 3));
+    assert.ok(tamper.packageScriptsTouched.some((x) => x.script === "test" && x.after === "echo fake pass"));
+    assert.ok(tamper.unlockedDependencies.some((x) => x.packages.includes("lodash")));
+  } finally {
+    if (busDir) fs.rmSync(path.dirname(busDir), { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("v5.4.0 P0-1 / P0-4 / P0-5 / P1-1..3：完成硬闸门、最小图防撞、两败锁 blocked、预算硬断路、契约装配验真、AGY recall 与 CLI HUD", () => {
+  const repo = initGitRepo("zee-v54-full-");
+  const txDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-v54-agy-tx-"));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zee-v54-tmp-"));
+  const cfgPath = path.join(tmp, "zee-config.json");
+  let busDir = "";
+  try {
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        version: 3,
+        harnesses: {
+          pi: {
+            slots: {
+              fast: { prefer: { providerInstanceId: "magpie", model: "auto/gemini-4-hydrogen", family: "gemini" } },
+              workhorse: { prefer: { providerInstanceId: "magpie", model: "auto/gpt-6.2-astra", family: "openai" } },
+              adversary: { prefer: { providerInstanceId: "magpie", model: "magpie-2/vm/claude-sonnet-5-5", family: "claude" } },
+            },
+          },
+        },
+      }),
+      "utf8",
+    );
+    const env = { ZEE_CONFIG_PATH: cfgPath, ZEE_PROVIDER_HEALTH_PATH: path.join(tmp, "health.json") };
+
+    const init = JSON.parse(runTool(["init-run", repo, "night-pipeline", "--mode", "night"], { env }).stdout);
+    busDir = init.busDir;
+    fs.writeFileSync(path.join(busDir, "plan.md"), "# Night Plan\n- 交付验收项 1：订单幂等\n", "utf8");
+
+    // 1. P1-2：dependsOn 悬空与依赖环硬拦截
+    const dangling = runTool(
+      ["update-state", busDir, "--unit-upsert", JSON.stringify({ id: "U1", status: "pending", dependsOn: ["NO_SUCH"] })],
+      { allowFail: true },
+    );
+    assert.notEqual(dangling.status, 0);
+    assert.equal(JSON.parse(dangling.stderr).code, "DANGLING_DEPENDENCY");
+
+    const cycle = runTool(
+      [
+        "update-state",
+        busDir,
+        "--units",
+        JSON.stringify([
+          { id: "U1", status: "pending", dependsOn: ["U2"] },
+          { id: "U2", status: "pending", dependsOn: ["U1"] },
+        ]),
+      ],
+      { allowFail: true },
+    );
+    assert.notEqual(cycle.status, 0);
+    assert.equal(JSON.parse(cycle.stderr).code, "DEPENDENCY_CYCLE");
+
+    // 2. P1-2：同波次文件碰撞 laneCollisions + 不冲突 readyParallelBatch 计算
+    const planned = JSON.parse(
+      runTool([
+        "update-state",
+        busDir,
+        "--status",
+        "running",
+        "--budget",
+        JSON.stringify({ maxDelegates: 2, maxFailuresPerUnit: 2 }),
+        "--units",
+        JSON.stringify([
+          { id: "U1", status: "pending", files: ["src/shared.ts"] },
+          { id: "U2", status: "pending", files: ["src/shared.ts"] },
+          { id: "U3", status: "pending", files: ["src/independent.ts"] },
+          { id: "U4", status: "pending", dependsOn: ["U1"], files: ["src/after-u1.ts"] },
+        ]),
+      ]).stdout,
+    );
+    assert.equal(planned.state.laneCollisions.length, 1);
+    assert.deepEqual(planned.state.laneCollisions[0].units, ["U1", "U2"]);
+    assert.deepEqual(planned.state.readyParallelBatch, ["U1", "U3"], "与 U1 文件重叠的 U2 及依赖未就绪的 U4 不应进入同一并行就绪批");
+    assert.equal(planned.state.allRemainingBlocked, false);
+
+    // 3. P0-1：尚有未完结单元或缺 morning-report.md 时硬拒 --status completed
+    const rejectPending = runTool(["update-state", busDir, "--status", "completed"], { allowFail: true });
+    assert.notEqual(rejectPending.status, 0);
+    assert.equal(JSON.parse(rejectPending.stderr).code, "INCOMPLETE_UNITS");
+
+    // 4. P1-1：单单元连续 2 次 failed 自动钳制为 blocked；当剩余均受阻塞时计算 allRemainingBlocked: true
+    runTool(["update-state", busDir, "--unit-upsert", JSON.stringify({ id: "U2", status: "done" })]);
+    runTool(["update-state", busDir, "--unit-upsert", JSON.stringify({ id: "U3", status: "done" })]);
+    const fail1 = JSON.parse(runTool(["update-state", busDir, "--unit-upsert", JSON.stringify({ id: "U1", status: "failed" })]).stdout);
+    assert.equal(fail1.state.units.find((u) => u.id === "U1").status, "failed");
+    assert.equal(fail1.state.units.find((u) => u.id === "U1").failures, 1);
+
+    const fail2 = JSON.parse(runTool(["update-state", busDir, "--unit-upsert", JSON.stringify({ id: "U1", status: "failed" })]).stdout);
+    const u1After2 = fail2.state.units.find((u) => u.id === "U1");
+    assert.equal(u1After2.status, "blocked", "第 2 次失败应自动钳制为 blocked");
+    assert.equal(fail2.state.allRemainingBlocked, true, "U1 blocked 且 U4 依赖 U1 时应标记 allRemainingBlocked: true");
+
+    // 解锁完成 U1 & U4，但缺 morning-report.md 仍拒绝 night completed
+    const dirtyFile = path.join(repo, "uncommitted.js");
+    fs.writeFileSync(dirtyFile, "export const z = 1;\n", "utf8");
+    const withReceiptWarn = JSON.parse(
+      runTool([
+        "update-state",
+        busDir,
+        "--unit-upsert",
+        JSON.stringify({
+          id: "U1",
+          role: "coder",
+          status: "done",
+          failures: 0,
+          worktree: repo,
+          receipt: "Return: STATUS: DONE | BRANCH: main | HEAD_SHA: 1234567",
+        }),
+      ]).stdout,
+    );
+    assert.ok(withReceiptWarn.receiptWarnings.some((w) => /DIRTY_WORKTREE/.test(w)));
+    fs.rmSync(dirtyFile, { force: true });
+
+    runTool(["update-state", busDir, "--unit-upsert", JSON.stringify({ id: "U4", status: "done" })]);
+    const rejectNoReport = runTool(["update-state", busDir, "--status", "completed"], { allowFail: true });
+    assert.notEqual(rejectNoReport.status, 0);
+    assert.equal(JSON.parse(rejectNoReport.stderr).code, "MISSING_MORNING_REPORT");
+
+    // 5. P0-5 + P1-1：resolve-model 生成 role-brief-<role>.md，且与 worktree-create 共享 delegate-id 幂等记账 + 超 100% 硬阻断
+    const revModel = JSON.parse(
+      runTool(
+        ["resolve-model", "--harness", "pi", "--role", "reviewer", "--bus", busDir, "--unit", "U1", "--delegate-id", "del-1"],
+        { env },
+      ).stdout,
+    );
+    assert.equal(revModel.ok, true);
+    assert.ok(revModel.briefFile && fs.existsSync(revModel.briefFile));
+    assert.match(fs.readFileSync(revModel.briefFile, "utf8"), /订单幂等/);
+    assert.match(revModel.expectedReturn, /NEEDS_HUMAN_REVIEW/);
+    assert.equal(revModel.budget.delegatesDispatched, 1);
+
+    // 相同 delegate-id 调 worktree-create 幂等不重复扣费
+    const wt1 = JSON.parse(
+      runTool(["worktree-create", repo, "night-pipeline", "lane-a", "HEAD", "--bus", busDir, "--delegate-id", "del-1"], { env }).stdout,
+    );
+    assert.equal(wt1.budget.delegatesDispatched, 1);
+
+    // 第 2 次不同 delegate 达 2/2 上限
+    const scoutModel = JSON.parse(
+      runTool(["resolve-model", "--harness", "pi", "--role", "scout", "--bus", busDir, "--delegate-id", "del-2"], { env }).stdout,
+    );
+    assert.equal(scoutModel.budget.delegatesDispatched, 2);
+
+    // 第 3 次派发超 100% (maxDelegates=2) -> resolve-model 与 worktree-create 均硬阻断
+    const overModel = runTool(
+      ["resolve-model", "--harness", "pi", "--role", "scout", "--bus", busDir, "--delegate-id", "del-3"],
+      { env, allowFail: true },
+    );
+    assert.notEqual(overModel.status, 0);
+    assert.equal(JSON.parse(overModel.stderr).code, "BUDGET_EXHAUSTED");
+
+    const overWt = runTool(["worktree-create", repo, "night-pipeline", "lane-b", "HEAD", "--bus", busDir], { env, allowFail: true });
+    assert.notEqual(overWt.status, 0);
+    assert.equal(JSON.parse(overWt.stderr).code, "BUDGET_EXHAUSTED");
+
+    execFileSync("git", ["-C", repo, "worktree", "remove", "--force", wt1.worktreePath]);
+
+    // 6. P1-2 + P1-3：doctor --repo --hud 输出 activeRuns / systemicFindings / hudLines，list-runs --hud 同样渲染面板
+    for (let i = 0; i < 3; i++) {
+      runTool(["finding", "add", "--repo", repo, "--pattern", "flaky-clock", "--summary", `clock skew ${i}`]);
+    }
+    const docHud = JSON.parse(runTool(["doctor", "--repo", repo, "--hud"], { env }).stdout);
+    assert.equal(docHud.ok, true);
+    assert.ok(docHud.activeRuns.some((r) => r.slug === "night-pipeline"));
+    assert.ok(docHud.systemicFindings.some((f) => f.pattern === "flaky-clock" && f.openCount === 3));
+    assert.ok(Array.isArray(docHud.hudLines) && docHud.hudLines.length >= 4);
+    assert.match(docHud.hud, /ZEE HUD.*night-pipeline/);
+
+    const listHud = JSON.parse(runTool(["list-runs", "--repo", repo, "--hud"]).stdout);
+    assert.ok(Array.isArray(listHud.hudLines) && listHud.hud.includes("night-pipeline"));
+
+    // 写出晨报后成功标为 completed
+    fs.writeFileSync(path.join(busDir, "morning-report.md"), "# 晨报\n全部 4 个单元已完成验证。\n", "utf8");
+    const completedOk = JSON.parse(runTool(["update-state", busDir, "--status", "completed"]).stdout);
+    assert.equal(completedOk.state.status, "completed");
+
+    // 7. P0-4 + P1-3：decisions.tsv 写前密钥脱敏、phase=audit supersede 折叠、AGY USER_INPUT/PLANNER_RESPONSE 转录解析与多词元排序
+    const rawTok = `ghp_${"SecretTokenValue1234567890"}`;
+    runTool(["log-decision", busDir, "--unit", "U1", "--phase", "exec", "--decision", "old-retry-lock-choice", "--why", `leaked ${rawTok}`, "--result", "pass"]);
+    const rawTsv = fs.readFileSync(path.join(busDir, "decisions.tsv"), "utf8");
+    assert.doesNotMatch(rawTsv, /SecretTokenValue1234567890/);
+    assert.match(rawTsv, /\[REDACTED\]/);
+
+    // 追加 phase=audit 的 supersede 纠偏行
+    runTool(["log-decision", busDir, "--unit", "U1", "--phase", "audit", "--decision", "supersede old-retry-lock-choice with lease-v2", "--result", "corrected"]);
+
+    fs.mkdirSync(path.join(repo, "docs", "adr"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "docs", "adr", "0001-retry-only.md"), "status: accepted\n# Retry backoff policy\n", "utf8");
+    fs.writeFileSync(path.join(repo, "docs", "adr", "0002-retry-lock.md"), "status: accepted\n# Distributed retry-lock lease\n", "utf8");
+
+    const agyLines = [
+      JSON.stringify({ type: "SYSTEM_MESSAGE", source: "SYSTEM", content: "system noise retry lock" }),
+      JSON.stringify({ type: "USER_INPUT", source: "USER", user_input: { items: [{ text: "请优化 retry lock 并发租约" }] } }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", source: "MODEL", planner_response: { response: "已定位 retry-lock 竞争窗口" } }),
+      JSON.stringify({ type: "GENERIC", tool_calls: [{ name: "run_command", args: { CommandLine: "echo retry lock" } }] }),
+    ].join("\n") + "\n";
+    fs.writeFileSync(path.join(txDir, "agy-real.jsonl"), agyLines, "utf8");
+
+    const rec = JSON.parse(runTool(["recall", "--repo", repo, "--topic", "retry lock", "--transcripts-dir", txDir]).stdout);
+    assert.equal(rec.ok, true);
+    // 多词元命中率排序：同时命中 retry+lock 的 0002-retry-lock.md 排在仅命中 retry 的 0001-retry-only.md 之前
+    assert.equal(rec.capsule.adrs[0].file, "0002-retry-lock.md");
+    assert.equal(rec.capsule.adrs[1].file, "0001-retry-only.md");
+    // 被 phase=audit supersede 的旧行默认折叠
+    assert.equal(rec.capsule.supersededDecisionCount, 1);
+    assert.equal(rec.capsule.decisions.some((d) => d.decision === "old-retry-lock-choice"), false);
+    assert.equal(rec.capsule.decisions.some((d) => d.phase === "audit"), true);
+    // AGY USER_INPUT 与 PLANNER_RESPONSE 均命中，SYSTEM_MESSAGE 与 GENERIC 被排除
+    assert.equal(rec.capsule.transcriptHits.length, 2);
+    assert.equal(rec.capsule.transcriptHits.some((h) => /system noise/.test(h.excerpt)), false);
+  } finally {
+    if (busDir) fs.rmSync(path.dirname(busDir), { recursive: true, force: true });
+    fs.rmSync(txDir, { recursive: true, force: true });
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(tmp, { recursive: true, force: true });
   }

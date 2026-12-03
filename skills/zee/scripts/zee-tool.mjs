@@ -1,32 +1,41 @@
 #!/usr/bin/env node
 /**
- * zee-tool.mjs v5.3.0 — 精简高杠杆确定性 CLI 原语（15 核心子命令）
+ * zee-tool.mjs v5.4.0 — 精简高杠杆确定性 CLI 原语（15 核心子命令）
  *
  * 子命令：
  *   init-run <repoRoot> <slug> [--mode night|standard] [--conversation-id <cid>] [--ensure-git]
- *   update-state <busDir> [--status ...] [--mode ...] [--predicate ...] [--resume-next ...] [--conversation-id <cid>] [--budget '<json>'] [--unit-upsert '<json>'] [--units '<json-array>'] [--units-file <path|->] [--decision '<json>'] [--inc-delegates [N]] [--delegate-id <id>] [--inc-aborted [N]]
+ *   update-state <busDir> [--status ...] [--mode ...] [--predicate ...] [--resume-next ...] [--conversation-id <cid>] [--budget '<json>'] [--unit-upsert '<json>'] [--units '<json-array>'] [--units-file <path|->] [--decision '<json>'] [--inc-delegates [N]] [--delegate-id <id>] [--inc-aborted [N]] [--worktree <path>] [--receipt <text>] [--allow-incomplete] [--require-report]
  *   log-decision <busDir> --unit <id> --phase <p> --decision <d> [--why <w>] [--evidence <e>] [--result <r>]
- *   list-runs [repoRoot | --repo <path> | --all] [--decisions] [--limit <N>]
- *   recall --repo <path> [--topic <kw>] [--days <N>] [--limit <N>] [--transcripts-dir <dir>]
+ *   list-runs [repoRoot | --repo <path> | --all] [--decisions] [--limit <N>] [--hud]
+ *   recall --repo <path> [--topic <kw>] [--days <N>] [--limit <N>] [--transcripts-dir <dir>] [--include-superseded]
  *   finding <add|list|resolve> --repo <path> [--pattern <slug>] [--summary <text>] [--file <path>] [--severity P2|P1] [--note <text>] [--include-resolved]
- *   worktree-create <repoRoot> <slug> <lane> <baseRef> [--branch <name>]
+ *   worktree-create <repoRoot> <slug> <lane> <baseRef> [--branch <name>] [--bus <busDir>] [--delegate-id <id>]
  *   cleanup-worktrees [repoRoot] [--base <ref>] [--prune-safe]
  *   sandbox-export --repo <repoRoot> [--sha <sha> | --working-tree] [--prefix rev|mut|probe|sim|retro|verify]
  *   sandbox-clean <sandboxDir>
  *   gate-tamper-diff --repo <repoRoot> [--base <ref>] [--head <ref> | --working-tree]
  *   recommend-models [--harness pi|t3|agy|codex|claude] [--budget large|medium|small] [--prefer-provider <id>] [--models '<json>'] [--models-file <path>]
- *   resolve-model [--harness pi|t3|agy|codex|claude] [--surface delegate_task|invoke_subagent|swarm|zee_subagent] --role <role> [--author-family <fam>] [--config <path>] [--allow-standalone] [--ignore-cooldown]
+ *   resolve-model [--harness pi|t3|agy|codex|claude] [--surface delegate_task|invoke_subagent|swarm|zee_subagent] --role <role> [--author-family <fam>] [--config <path>] [--repo <path>] [--bus <busDir>] [--unit <id>] [--delegate-id <id>] [--dry] [--allow-standalone] [--ignore-cooldown]
  *   provider-health [--clear [modelKey] | --record <modelKey> [--provider <p>] [--kind rate_limit|transient_5xx] [--reason <r>] [--ttl-ms <ms>]]
- *   doctor [--repo <path>] [--harness <h>]
+ *   doctor [--repo <path>] [--harness <h>] [--hud]
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { extractModelFamily, isAllowedZeeTmpPath } from "./lib/guard-core.mjs";
+import {
+  assembleRoleBrief,
+  checkBudgetGate,
+  extractModelFamily,
+  isAllowedZeeTmpPath,
+  isProtectedGateOrRiskPath,
+  verifyWorkerReceipt,
+} from "./lib/guard-core.mjs";
 import { atomicWriteJson, cleanStaleTempFiles, withFileLock } from "./lib/fs-atomic.mjs";
+import { renderCliHudSnapshot } from "./lib/hud-render.mjs";
 import {
   clearModelCooldown,
   getModelCooldown,
@@ -36,7 +45,11 @@ import {
   resolveProviderHealthPath,
 } from "./lib/provider-health.mjs";
 import {
+  appendBusEvent,
+  detectHostConversationId,
   ensureNodeModulesMount,
+  redactSensitiveText,
+  redactSensitiveValue,
   repoKeyCandidates,
   resolveGitRoot,
   resolveRepoRunDir,
@@ -46,6 +59,7 @@ import {
   unmountNodeModulesLink,
 } from "./lib/repo-utils.mjs";
 
+const ZEE_VERSION = "5.4.0";
 const HOME = os.homedir();
 const DEFAULT_CONFIG = path.join(HOME, ".agents", "zee-config.json");
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -59,23 +73,262 @@ const PROJECT_SKILLS_SUBDIRS = [
   path.join(".cursor", "skills"),
 ];
 
-const KNOWN_VALUE_FLAGS = new Set([
-  "harness", "repo", "bus", "status", "mode", "level", "predicate", "resume-next",
-  "conversation-id", "budget", "unit-upsert", "units", "units-file", "decision", "fallback",
-  "branch", "base", "head", "sha", "prefix", "delegate-id", "surface", "role", "author-family",
-  "config", "dir", "unit", "phase", "why", "evidence", "result",
-  "models", "models-file", "prefer-provider",
-  "record", "provider", "kind", "reason", "ttl-ms",
-  "limit", "pattern", "summary", "file", "severity", "note",
-  "topic", "days", "transcripts-dir",
+const VALID_RUN_MODES = new Set(["standard", "night"]);
+const VALID_RUN_STATUSES = new Set([
+  "initialized",
+  "planned",
+  "running",
+  "in_progress",
+  "completed",
+  "handoff",
+  "blocked",
+  "failed",
 ]);
 
 const MULTI_VALUE_FLAGS = new Set(["unit-upsert", "fallback"]);
 
-const KNOWN_BOOLEAN_FLAGS = new Set([
-  "all", "prune-safe", "working-tree", "allow-standalone", "clear", "ignore-cooldown",
-  "help", "ensure-git", "decisions", "include-resolved",
-]);
+export const SUBCOMMAND_SCHEMAS = {
+  "init-run": {
+    valueFlags: ["mode", "conversation-id", "level", "predicate"],
+    booleanFlags: ["ensure-git", "help"],
+    maxPositional: 2,
+  },
+  "update-state": {
+    valueFlags: [
+      "bus",
+      "status",
+      "mode",
+      "level",
+      "predicate",
+      "resume-next",
+      "conversation-id",
+      "budget",
+      "unit-upsert",
+      "units",
+      "units-file",
+      "decision",
+      "fallback",
+      "delegate-id",
+      "worktree",
+      "receipt",
+      "stop-reason",
+    ],
+    optionalNumericFlags: ["inc-delegates", "inc-aborted"],
+    booleanFlags: ["allow-incomplete", "require-report", "help"],
+    maxPositional: 1,
+  },
+  "log-decision": {
+    valueFlags: ["bus", "unit", "phase", "decision", "why", "evidence", "result"],
+    booleanFlags: ["help"],
+    maxPositional: 2,
+  },
+  "list-runs": {
+    valueFlags: ["repo", "limit", "max-width"],
+    booleanFlags: ["all", "decisions", "hud", "help"],
+    maxPositional: 1,
+  },
+  recall: {
+    valueFlags: ["repo", "topic", "days", "limit", "transcripts-dir"],
+    booleanFlags: ["include-superseded", "help"],
+    maxPositional: 1,
+  },
+  finding: {
+    valueFlags: ["repo", "pattern", "summary", "file", "severity", "note"],
+    booleanFlags: ["include-resolved", "help"],
+    maxPositional: 1,
+  },
+  "worktree-create": {
+    valueFlags: ["branch", "bus", "delegate-id", "role"],
+    booleanFlags: ["ignore-budget", "help"],
+    maxPositional: 4,
+  },
+  "cleanup-worktrees": {
+    valueFlags: ["base", "repo"],
+    booleanFlags: ["prune-safe", "help"],
+    maxPositional: 1,
+  },
+  "sandbox-export": {
+    valueFlags: ["repo", "sha", "prefix"],
+    booleanFlags: ["working-tree", "help"],
+    maxPositional: 1,
+  },
+  "sandbox-clean": {
+    valueFlags: ["dir"],
+    booleanFlags: ["help"],
+    maxPositional: 1,
+  },
+  "gate-tamper-diff": {
+    valueFlags: ["repo", "base", "head", "bus"],
+    booleanFlags: ["working-tree", "help"],
+    maxPositional: 1,
+  },
+  "recommend-models": {
+    valueFlags: ["harness", "budget", "prefer-provider", "models", "models-file"],
+    booleanFlags: ["help"],
+    maxPositional: 0,
+  },
+  "resolve-model": {
+    valueFlags: ["harness", "surface", "role", "author-family", "config", "repo", "bus", "unit", "delegate-id"],
+    booleanFlags: ["allow-standalone", "ignore-cooldown", "dry", "ignore-budget", "help"],
+    maxPositional: 0,
+  },
+  "provider-health": {
+    valueFlags: ["record", "provider", "kind", "reason", "ttl-ms", "error-snippet"],
+    optionalValueFlags: ["clear"],
+    booleanFlags: ["help"],
+    maxPositional: 1,
+  },
+  doctor: {
+    valueFlags: ["repo", "harness", "config", "max-width"],
+    booleanFlags: ["hud", "help"],
+    maxPositional: 1,
+  },
+};
+
+function failInvalidArgs(error, hint = "", extra = {}) {
+  console.error(
+    JSON.stringify(
+      {
+        ok: false,
+        code: "INVALID_ARGS",
+        error,
+        hint: hint || "请运行 node zee-tool.mjs --help 查看子命令参数说明",
+        ...extra,
+      },
+      null,
+      2,
+    ),
+  );
+  process.exit(1);
+}
+
+function suggestClosestFlag(unknownKey, allowedFlags) {
+  const clean = String(unknownKey || "").toLowerCase();
+  for (const cand of allowedFlags) {
+    if (cand.startsWith(clean) || clean.startsWith(cand)) return `--${cand}`;
+  }
+  const norm = clean.replace(/[-_]/g, "");
+  for (const cand of allowedFlags) {
+    const cNorm = cand.replace(/[-_]/g, "");
+    if (cNorm === norm || cNorm.includes(norm) || norm.includes(cNorm)) return `--${cand}`;
+  }
+  return null;
+}
+
+function parseCommandFlags(subcmd, args) {
+  const schema = SUBCOMMAND_SCHEMAS[subcmd];
+  if (!schema) {
+    failInvalidArgs(`未知子命令 "${subcmd}"`, `支持的子命令：${Object.keys(SUBCOMMAND_SCHEMAS).join(", ")}`);
+  }
+  const valueSet = new Set(schema.valueFlags || []);
+  const boolSet = new Set(schema.booleanFlags || []);
+  const optNumSet = new Set(schema.optionalNumericFlags || []);
+  const optValSet = new Set(schema.optionalValueFlags || []);
+  const allAllowed = [...valueSet, ...boolSet, ...optNumSet, ...optValSet].filter((k) => k !== "help");
+
+  const flags = {};
+  const positional = [];
+  let endOfFlags = false;
+
+  const assignValueFlag = (key, val) => {
+    if (MULTI_VALUE_FLAGS.has(key)) {
+      if (!Array.isArray(flags[key])) flags[key] = flags[key] !== undefined ? [flags[key]] : [];
+      flags[key].push(val);
+    } else {
+      flags[key] = val;
+    }
+  };
+
+  const rejectUnknownFlag = (rawKey) => {
+    const suggestion = suggestClosestFlag(rawKey, allAllowed);
+    const hintParts = [];
+    if (suggestion) hintParts.push(`你是否想输入 ${suggestion}？`);
+    if (allAllowed.length > 0) hintParts.push(`${subcmd} 允许的参数：${allAllowed.map((f) => `--${f}`).join(", ")}`);
+    failInvalidArgs(`子命令 "${subcmd}" 不支持未知参数 "--${rawKey}"`, hintParts.join(" "), { subcommand: subcmd, flag: `--${rawKey}` });
+  };
+
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i];
+    if (endOfFlags) {
+      positional.push(token);
+      continue;
+    }
+    if (token === "--") {
+      endOfFlags = true;
+      continue;
+    }
+    if (token === "-h") {
+      flags.help = true;
+      continue;
+    }
+    if (token.startsWith("--") && token.length > 2) {
+      const eqIdx = token.indexOf("=");
+      if (eqIdx > 2) {
+        const key = token.slice(2, eqIdx);
+        const val = token.slice(eqIdx + 1);
+        if (!valueSet.has(key) && !boolSet.has(key) && !optNumSet.has(key) && !optValSet.has(key)) {
+          rejectUnknownFlag(key);
+        }
+        if (boolSet.has(key)) {
+          if (val === "true" || val === "1") flags[key] = true;
+          else if (val === "false" || val === "0") flags[key] = false;
+          else failInvalidArgs(`布尔参数 "--${key}" 不接受值 "${val}"`, `请直接传入 --${key}`);
+        } else if (optNumSet.has(key)) {
+          const n = Number(val);
+          if (!Number.isFinite(n) || n < 0) failInvalidArgs(`参数 "--${key}" 需要非负整数，实际为 "${val}"`);
+          flags[key] = (Number(flags[key]) || 0) + (n || 1);
+        } else {
+          assignValueFlag(key, val);
+        }
+      } else {
+        const key = token.slice(2);
+        if (!valueSet.has(key) && !boolSet.has(key) && !optNumSet.has(key) && !optValSet.has(key)) {
+          rejectUnknownFlag(key);
+        }
+        const next = args[i + 1];
+        const nextIsFlag = typeof next === "string" && (next === "-h" || (next.startsWith("--") && next.length > 2));
+        if (boolSet.has(key)) {
+          flags[key] = true;
+        } else if (optNumSet.has(key)) {
+          if (next !== undefined && /^\d+$/.test(next)) {
+            flags[key] = (Number(flags[key]) || 0) + Number(next);
+            i += 1;
+          } else {
+            flags[key] = (Number(flags[key]) || 0) + 1;
+          }
+        } else if (optValSet.has(key)) {
+          if (next !== undefined && !nextIsFlag) {
+            assignValueFlag(key, next);
+            i += 1;
+          } else {
+            flags[key] = true;
+          }
+        } else if (valueSet.has(key)) {
+          // 允许 stdin 占位符 "-" 作为合法参数值，但拒绝缺失或紧跟另一个 --flag
+          if (next === undefined || nextIsFlag) {
+            failInvalidArgs(`参数 "--${key}" 缺少必填参数值`, `用法示例：--${key} <value>`, { subcommand: subcmd, flag: `--${key}` });
+          }
+          assignValueFlag(key, next);
+          i += 1;
+        }
+      }
+    } else if (token.startsWith("-") && token !== "-") {
+      failInvalidArgs(`子命令 "${subcmd}" 不支持短参数 "${token}"`, "请使用完整双横线参数（如 --help）", { subcommand: subcmd, flag: token });
+    } else {
+      positional.push(token);
+    }
+  }
+
+  if (!flags.help && typeof schema.maxPositional === "number" && positional.length > schema.maxPositional) {
+    failInvalidArgs(
+      `子命令 "${subcmd}" 位置参数过多（最多 ${schema.maxPositional} 个，实际收到 ${positional.length} 个: ${positional.join(", ")}）`,
+      `请检查是否漏写了参数名前缀 "--"`,
+      { subcommand: subcmd },
+    );
+  }
+
+  return { flags, positional };
+}
 
 function normalizeHarnessName(raw) {
   const low = String(raw || "").trim().toLowerCase();
@@ -118,95 +371,38 @@ function detectRuntimeProvider() {
   return null;
 }
 
-function parseFlags(args) {
-  const flags = {};
-  const positional = [];
-  let endOfFlags = false;
-  const assignValueFlag = (key, val) => {
-    if (MULTI_VALUE_FLAGS.has(key)) {
-      if (!Array.isArray(flags[key])) flags[key] = flags[key] !== undefined ? [flags[key]] : [];
-      flags[key].push(val);
-    } else {
-      flags[key] = val;
-    }
-  };
-  for (let i = 0; i < args.length; i++) {
-    const token = args[i];
-    if (endOfFlags) { positional.push(token); continue; }
-    if (token === "--") { endOfFlags = true; continue; }
-    if (token === "-h") { flags.help = true; continue; }
-    if (token.startsWith("--")) {
-      const eqIdx = token.indexOf("=");
-      if (eqIdx > 2) {
-        const key = token.slice(2, eqIdx);
-        const val = token.slice(eqIdx + 1);
-        if (key === "inc-delegates" || key === "inc-aborted") {
-          flags[key] = (Number(flags[key]) || 0) + (Number(val) || 1);
-        } else {
-          assignValueFlag(key, val);
-        }
-      } else {
-        const key = token.slice(2);
-        const next = args[i + 1];
-        const nextIsFlag = typeof next === "string" && next.startsWith("--") && next.length > 2;
-        if (KNOWN_BOOLEAN_FLAGS.has(key)) {
-          flags[key] = true;
-        } else if (KNOWN_VALUE_FLAGS.has(key)) {
-          if (next !== undefined && !nextIsFlag) { assignValueFlag(key, next); i += 1; }
-          else assignValueFlag(key, true);
-        } else if (key === "inc-delegates" || key === "inc-aborted") {
-          if (next !== undefined && /^\d+$/.test(next)) {
-            flags[key] = (Number(flags[key]) || 0) + Number(next);
-            i += 1;
-          } else {
-            flags[key] = (Number(flags[key]) || 0) + 1;
-          }
-        } else if (next !== undefined && !nextIsFlag) {
-          assignValueFlag(key, next);
-          i += 1;
-        } else {
-          flags[key] = true;
-        }
-      }
-    } else {
-      positional.push(token);
-    }
-  }
-  return { flags, positional };
-}
-
 function usage() {
-  console.log(`zee-tool.mjs v5.3.0 — zee 核心确定性原语（宿主: ${detectActiveHarness()}）
+  console.log(`zee-tool.mjs v${ZEE_VERSION} — zee 核心确定性原语（宿主: ${detectActiveHarness()}）
 
 可用命令：
   init-run <repoRoot> <slug> [--mode night|standard] [--conversation-id <cid>] [--ensure-git]
-  update-state <busDir> [--status <s>] [--mode <m>] [--predicate <p>] [--resume-next <r>] [--conversation-id <cid>] [--budget '<json>'] [--unit-upsert '<json>'] [--units '<json-array>'] [--units-file <path|->] [--decision '<json>'] [--inc-delegates [N]] [--delegate-id <id>] [--inc-aborted [N]]
+  update-state <busDir> [--status <s>] [--mode <m>] [--predicate <p>] [--resume-next <r>] [--conversation-id <cid>] [--budget '<json>'] [--unit-upsert '<json>'] [--units '<json-array>'] [--units-file <path|->] [--decision '<json>'] [--inc-delegates [N]] [--delegate-id <id>] [--inc-aborted [N]] [--worktree <path>] [--receipt <text>] [--allow-incomplete] [--require-report]
   log-decision <busDir> --unit <id> --phase <p> --decision <d> [--why <w>] [--evidence <e>] [--result <r>]
-  list-runs [repoRoot | --repo <path> | --all] [--decisions] [--limit <N>]
-  recall --repo <path> [--topic <kw>] [--days <N>] [--limit <N>] [--transcripts-dir <dir>]
+  list-runs [repoRoot | --repo <path> | --all] [--decisions] [--limit <N>] [--hud]
+  recall --repo <path> [--topic <kw>] [--days <N>] [--limit <N>] [--transcripts-dir <dir>] [--include-superseded]
   finding <add|list|resolve> --repo <path> [--pattern <slug>] [--summary <text>] [--file <path>] [--severity P2|P1] [--note <text>] [--include-resolved]
-  worktree-create <repoRoot> <slug> <lane> <baseRef> [--branch <name>]
+  worktree-create <repoRoot> <slug> <lane> <baseRef> [--branch <name>] [--bus <busDir>] [--delegate-id <id>]
   cleanup-worktrees [repoRoot] [--base <ref>] [--prune-safe]
   sandbox-export --repo <repoRoot> [--sha <sha> | --working-tree] [--prefix rev|mut|probe|sim|retro|verify]
   sandbox-clean <sandboxDir>
   gate-tamper-diff --repo <repoRoot> [--base <ref>] [--head <ref> | --working-tree]
   recommend-models [--harness pi|t3|agy|codex|claude] [--budget large|medium|small] [--prefer-provider <id>] [--models '<json>'] [--models-file <path>]
-  resolve-model [--harness pi|t3|agy|codex|claude] [--surface delegate_task|invoke_subagent|swarm|zee_subagent] --role <role> [--author-family <fam>] [--config <path>] [--allow-standalone] [--ignore-cooldown]
+  resolve-model [--harness pi|t3|agy|codex|claude] [--surface delegate_task|invoke_subagent|swarm|zee_subagent] --role <role> [--author-family <fam>] [--config <path>] [--repo <path>] [--bus <busDir>] [--unit <id>] [--delegate-id <id>] [--dry] [--allow-standalone] [--ignore-cooldown]
   provider-health [--clear [modelKey] | --record <modelKey> [--provider <p>] [--kind rate_limit|transient_5xx] [--reason <r>] [--ttl-ms <ms>]]
-  doctor [--repo <path>] [--harness <h>]`);
+  doctor [--repo <path>] [--harness <h>] [--hud]`);
 }
 
 const TSV_HEADER = "ts\tunit\tphase\tdecision\twhy\tevidence\tresult\n";
 
 function cleanTsvField(val) {
-  const cleaned = stripAnsiAndControl(val ?? "").replace(/[\t\r\n]+/g, " ").trim();
+  const cleaned = redactSensitiveText(stripAnsiAndControl(val ?? "")).replace(/[\t\r\n]+/g, " ").trim();
   if (cleaned && cleaned !== "-" && /^[=+\-@]/.test(cleaned)) return `'${cleaned}`;
   return cleaned;
 }
 
 function appendDecisionRow(busDir, entry) {
   const tsvPath = path.join(busDir, "decisions.tsv");
-  return withFileLock(tsvPath, () => {
+  const out = withFileLock(tsvPath, () => {
     fs.mkdirSync(busDir, { recursive: true });
     if (!fs.existsSync(tsvPath)) fs.writeFileSync(tsvPath, TSV_HEADER, "utf8");
     const rowObj = {
@@ -222,6 +418,46 @@ function appendDecisionRow(busDir, entry) {
     fs.appendFileSync(tsvPath, row, "utf8");
     return { tsvPath, row: rowObj };
   });
+  appendBusEvent(busDir, {
+    type: "decision_logged",
+    unit: out.row.unit,
+    phase: out.row.phase,
+    decision: out.row.decision,
+    result: out.row.result,
+  });
+  return out;
+}
+
+function computeSkillsDigest() {
+  const hash = crypto.createHash("sha256");
+  for (const rel of ["SKILL.md", "principles.md"]) {
+    const p = path.join(SOURCE_SKILLS_DIR, "zee", rel);
+    if (fs.existsSync(p)) {
+      try {
+        hash.update(fs.readFileSync(p));
+      } catch {}
+    }
+  }
+  return hash.digest("hex").slice(0, 8);
+}
+
+function captureRepoDirtyFiles(absRepo) {
+  try {
+    const raw = execFileSync("git", ["-C", absRepo, "-c", "core.quotepath=false", "status", "--porcelain"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return raw
+      .split(/\r?\n/)
+      .map((l) => l.slice(3).trim())
+      .filter(Boolean)
+      .map((f) => {
+        const arrowIdx = f.indexOf(" -> ");
+        return (arrowIdx >= 0 ? f.slice(arrowIdx + 4) : f).replace(/^"|"$/g, "").replace(/\\/g, "/");
+      });
+  } catch {
+    return [];
+  }
 }
 
 function ensureGitBaseline(absRepo) {
@@ -270,54 +506,296 @@ function ensureGitBaseline(absRepo) {
   return { initializedGit, createdBaselineCommit };
 }
 
+function normalizeLanePath(rawPath) {
+  return String(rawPath || "")
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "")
+    .replace(/\/+\*\*$/, "")
+    .replace(/\/+\*$/, "")
+    .replace(/\/+$/, "");
+}
+
+function lanesOverlap(fileA, fileB) {
+  const a = normalizeLanePath(fileA);
+  const b = normalizeLanePath(fileB);
+  if (!a || !b) return false;
+  const cmpA = process.platform === "win32" ? a.toLowerCase() : a;
+  const cmpB = process.platform === "win32" ? b.toLowerCase() : b;
+  return cmpA === cmpB || cmpA.startsWith(`${cmpB}/`) || cmpB.startsWith(`${cmpA}/`);
+}
+
+const UNIT_DONE_STATUSES = new Set(["done", "completed", "passed", "skipped"]);
+const UNIT_ACTIVE_STATUSES = new Set(["in_progress", "running", "active"]);
+const UNIT_BLOCKED_STATUSES = new Set(["blocked", "failed", "error"]);
+
+function analyzeUnitGraph(rawUnits) {
+  const units = Array.isArray(rawUnits) ? rawUnits.filter((u) => u && typeof u === "object" && u.id) : [];
+  if (units.length === 0) {
+    return {
+      ok: true,
+      laneCollisions: [],
+      readyParallelBatch: [],
+      allRemainingBlocked: false,
+    };
+  }
+
+  const unitMap = new Map();
+  for (const u of units) {
+    unitMap.set(String(u.id), u);
+  }
+
+  const getDeps = (u) => {
+    if (!u || !u.dependsOn) return [];
+    const list = Array.isArray(u.dependsOn) ? u.dependsOn : [u.dependsOn];
+    return list.map((d) => String(d || "").trim()).filter(Boolean);
+  };
+
+  for (const u of units) {
+    const uid = String(u.id);
+    for (const depId of getDeps(u)) {
+      if (!unitMap.has(depId)) {
+        return {
+          ok: false,
+          code: "DANGLING_DEPENDENCY",
+          error: `单元 "${uid}" 的 dependsOn 引用了不存在的单元 "${depId}"`,
+        };
+      }
+      if (depId === uid) {
+        return {
+          ok: false,
+          code: "DEPENDENCY_CYCLE",
+          error: `检测到单元自依赖环：${uid} -> ${uid}`,
+        };
+      }
+    }
+  }
+
+  // 3-color DFS 环检测
+  const color = new Map();
+  const stack = [];
+  const dfsCycle = (uid) => {
+    color.set(uid, 1);
+    stack.push(uid);
+    const u = unitMap.get(uid);
+    for (const depId of getDeps(u)) {
+      const c = color.get(depId) || 0;
+      if (c === 1) {
+        const idx = stack.indexOf(depId);
+        const cyclePath = [...stack.slice(idx >= 0 ? idx : 0), depId];
+        return cyclePath;
+      }
+      if (c === 0) {
+        const found = dfsCycle(depId);
+        if (found) return found;
+      }
+    }
+    stack.pop();
+    color.set(uid, 2);
+    return null;
+  };
+
+  for (const u of units) {
+    const uid = String(u.id);
+    if (!color.has(uid)) {
+      const cyclePath = dfsCycle(uid);
+      if (cyclePath) {
+        return {
+          ok: false,
+          code: "DEPENDENCY_CYCLE",
+          error: `检测到单元依赖环：${cyclePath.join(" -> ")}`,
+        };
+      }
+    }
+  }
+
+  // 可达性缓存（用于判断两单元是否存在拓扑先后约束）
+  const reachMemo = new Map();
+  const getAncestors = (uid) => {
+    if (reachMemo.has(uid)) return reachMemo.get(uid);
+    const anc = new Set();
+    const u = unitMap.get(uid);
+    for (const depId of getDeps(u)) {
+      anc.add(depId);
+      for (const deeper of getAncestors(depId)) anc.add(deeper);
+    }
+    reachMemo.set(uid, anc);
+    return anc;
+  };
+
+  const getFiles = (u) => {
+    const raw = Array.isArray(u?.files) ? u.files : Array.isArray(u?.fileLane) ? u.fileLane : [];
+    return raw.map((f) => String(f || "").trim()).filter(Boolean);
+  };
+
+  // 同波次无拓扑依赖单元间的 files[] 重叠碰撞检测
+  const laneCollisions = [];
+  const activeOrPending = units.filter((u) => !UNIT_DONE_STATUSES.has(String(u.status || "pending").toLowerCase()));
+  for (let i = 0; i < activeOrPending.length; i++) {
+    for (let j = i + 1; j < activeOrPending.length; j++) {
+      const uA = activeOrPending[i];
+      const uB = activeOrPending[j];
+      const idA = String(uA.id);
+      const idB = String(uB.id);
+      if (getAncestors(idA).has(idB) || getAncestors(idB).has(idA)) continue;
+      if (uA.wave !== undefined && uB.wave !== undefined && String(uA.wave) !== String(uB.wave)) continue;
+
+      const filesA = getFiles(uA);
+      const filesB = getFiles(uB);
+      if (filesA.length === 0 || filesB.length === 0) continue;
+
+      const overlaps = [];
+      for (const fa of filesA) {
+        for (const fb of filesB) {
+          if (lanesOverlap(fa, fb)) {
+            const label = normalizeLanePath(fa).length >= normalizeLanePath(fb).length ? normalizeLanePath(fa) : normalizeLanePath(fb);
+            if (!overlaps.includes(label)) overlaps.push(label);
+          }
+        }
+      }
+      if (overlaps.length > 0) {
+        laneCollisions.push({ units: [idA, idB], files: overlaps });
+      }
+    }
+  }
+
+  // 计算可立即启动且文件车道互不冲突的并行批次 readyParallelBatch
+  const readyCandidates = [];
+  const activeUnits = [];
+  for (const u of units) {
+    const stLow = String(u.status || "pending").toLowerCase();
+    if (UNIT_ACTIVE_STATUSES.has(stLow)) {
+      activeUnits.push(u);
+      continue;
+    }
+    if (stLow !== "pending") continue;
+    const deps = getDeps(u);
+    const allDepsDone = deps.every((depId) => {
+      const depUnit = unitMap.get(depId);
+      return Boolean(depUnit && UNIT_DONE_STATUSES.has(String(depUnit.status || "").toLowerCase()));
+    });
+    if (allDepsDone) readyCandidates.push(u);
+  }
+
+  const occupiedFiles = [];
+  for (const act of activeUnits) {
+    occupiedFiles.push(...getFiles(act));
+  }
+  const readyParallelBatch = [];
+  for (const cand of readyCandidates) {
+    const cFiles = getFiles(cand);
+    const collidesWithBatch = cFiles.some((cf) => occupiedFiles.some((of) => lanesOverlap(cf, of)));
+    if (!collidesWithBatch) {
+      readyParallelBatch.push(String(cand.id));
+      occupiedFiles.push(...cFiles);
+    }
+  }
+
+  const unfinished = units.filter((u) => !UNIT_DONE_STATUSES.has(String(u.status || "pending").toLowerCase()));
+  const allRemainingBlocked =
+    unfinished.length > 0 && activeUnits.length === 0 && readyCandidates.length === 0;
+
+  return {
+    ok: true,
+    laneCollisions,
+    readyParallelBatch,
+    allRemainingBlocked,
+  };
+}
+
 function cmdInitRun(args) {
-  const { flags, positional } = parseFlags(args);
+  const { flags, positional } = parseCommandFlags("init-run", args);
   if (flags.help) { usage(); return; }
   const [repoPath, slug] = positional;
   if (!repoPath || !slug) {
-    console.error("用法：init-run <仓库路径> <任务名> [--mode night|standard] [--conversation-id <cid>] [--ensure-git]");
-    process.exit(1);
+    failInvalidArgs(
+      "init-run 缺少必填参数 <repoRoot> 或 <slug>",
+      "用法：init-run <仓库路径> <任务名> [--mode night|standard] [--conversation-id <cid>] [--ensure-git]",
+    );
   }
+  const mode = typeof flags.mode === "string" && flags.mode.trim() ? flags.mode.trim().toLowerCase() : "standard";
+  if (!VALID_RUN_MODES.has(mode)) {
+    failInvalidArgs(`非法 --mode "${flags.mode}"`, "可选值：standard | night");
+  }
+
   const absRepo = path.resolve(repoPath);
   let gitBootstrap = null;
   if (flags["ensure-git"]) {
     gitBootstrap = ensureGitBaseline(absRepo);
   }
-  const busDir = path.join(resolveRepoRunDir(RUNS_ROOT, absRepo), sanitizeSlug(slug));
+  const cleanSlug = sanitizeSlug(slug);
+  const busDir = path.join(resolveRepoRunDir(RUNS_ROOT, absRepo), cleanSlug);
   fs.mkdirSync(path.join(busDir, "artifacts"), { recursive: true });
   fs.mkdirSync(path.join(busDir, "screenshots"), { recursive: true });
 
+  const explicitCidRaw = typeof flags["conversation-id"] === "string" ? flags["conversation-id"].trim().toLowerCase() : "";
+  const explicitlyClearedCid = explicitCidRaw === "none" || explicitCidRaw === "null";
+  const resolvedCid = detectHostConversationId(flags["conversation-id"]);
+  const skillsDigest = computeSkillsDigest();
+  const activeHarness = detectActiveHarness();
+
   const statePath = path.join(busDir, "state.json");
   cleanStaleTempFiles(busDir);
+  let createdRunState = null;
   withFileLock(statePath, () => {
     if (!fs.existsSync(statePath)) {
-      atomicWriteJson(statePath, {
+      const nowIso = new Date().toISOString();
+      const initial = redactSensitiveValue({
         version: 1,
+        runId: crypto.randomUUID(),
+        zeeVersion: ZEE_VERSION,
+        skillsDigest,
         repoRoot: absRepo,
-        slug: sanitizeSlug(slug),
+        slug: cleanSlug,
         busDir,
-        activeHarness: detectActiveHarness(),
-        conversationId: typeof flags["conversation-id"] === "string" && flags["conversation-id"].trim() ? flags["conversation-id"].trim() : null,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-        mode: typeof flags.mode === "string" && flags.mode.trim() ? flags.mode.trim() : "standard",
-        level: null,
-        predicate: null,
+        activeHarness,
+        conversationId: resolvedCid,
+        ...(explicitlyClearedCid ? { conversationIdExplicitlyCleared: true } : {}),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        mode,
+        level: typeof flags.level === "string" ? flags.level : null,
+        predicate: typeof flags.predicate === "string" ? flags.predicate : null,
         resumeNext: null,
         units: [],
+        readyParallelBatch: [],
+        allRemainingBlocked: false,
+        laneCollisions: [],
         delegatesDispatched: 0,
+        usage: { costUsd: 0, inputTokens: 0, outputTokens: 0 },
         fallbacksUsed: [],
+        baselineDirtyFiles: captureRepoDirtyFiles(absRepo),
         status: "initialized",
       });
+      atomicWriteJson(statePath, initial);
+      createdRunState = initial;
+    } else {
+      try {
+        createdRunState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+      } catch {}
     }
   });
   const tsvPath = path.join(busDir, "decisions.tsv");
   withFileLock(tsvPath, () => {
     if (!fs.existsSync(tsvPath)) fs.writeFileSync(tsvPath, TSV_HEADER, "utf8");
   });
+  appendBusEvent(busDir, {
+    type: "init_run",
+    runId: createdRunState?.runId || null,
+    zeeVersion: ZEE_VERSION,
+    skillsDigest,
+    slug: cleanSlug,
+    mode,
+    activeHarness,
+    conversationId: createdRunState?.conversationId ?? resolvedCid,
+  });
   console.log(JSON.stringify({
     ok: true,
-    activeHarness: detectActiveHarness(),
+    activeHarness,
+    runId: createdRunState?.runId || null,
+    zeeVersion: ZEE_VERSION,
+    skillsDigest,
+    conversationId: createdRunState?.conversationId ?? resolvedCid,
     busDir,
     statePath,
     tsvPath,
@@ -326,16 +804,42 @@ function cmdInitRun(args) {
 }
 
 async function cmdUpdateState(args) {
-  const { flags, positional } = parseFlags(args);
+  const { flags, positional } = parseCommandFlags("update-state", args);
   if (flags.help) { usage(); return; }
   const busDir = flags.bus || positional[0];
   if (!busDir) {
-    console.error("用法：update-state <总线目录> [--status <s>] [--mode <m>] [--resume-next <r>] ...");
-    process.exit(1);
+    failInvalidArgs(
+      "update-state 缺少 <busDir>",
+      "用法：update-state <总线目录> [--status <s>] [--mode <m>] [--resume-next <r>] ...",
+    );
   }
+  if (typeof flags.status === "string") {
+    const rawStatus = flags.status.trim().toLowerCase();
+    if (rawStatus === "done") {
+      failInvalidArgs(
+        '非法状态 "--status done"（任务级状态不支持 done）',
+        '请改用 "--status completed"（合法状态枚举：initialized | planned | running | in_progress | completed | handoff | blocked | failed）',
+      );
+    }
+    if (!VALID_RUN_STATUSES.has(rawStatus)) {
+      failInvalidArgs(
+        `非法状态 "--status ${flags.status}"`,
+        `合法状态枚举：${[...VALID_RUN_STATUSES].join(" | ")}`,
+      );
+    }
+    flags.status = rawStatus;
+  }
+  if (typeof flags.mode === "string") {
+    const rawMode = flags.mode.trim().toLowerCase();
+    if (!VALID_RUN_MODES.has(rawMode)) {
+      failInvalidArgs(`非法 "--mode ${flags.mode}"`, "合法模式枚举：standard | night");
+    }
+    flags.mode = rawMode;
+  }
+
   const statePath = path.join(busDir, "state.json");
   if (!fs.existsSync(statePath)) {
-    console.error(`更新失败：未找到 ${statePath}，请先运行 init-run`);
+    console.error(JSON.stringify({ ok: false, code: "STATE_NOT_FOUND", error: `更新失败：未找到 ${statePath}，请先运行 init-run` }));
     process.exit(1);
   }
 
@@ -346,8 +850,7 @@ async function cmdUpdateState(args) {
     const rawUnitsText = fileArg === "-" ? await readStdinText() : fs.readFileSync(path.resolve(fileArg), "utf8");
     const parsedUnits = JSON.parse(String(rawUnitsText || "").replace(/^\uFEFF/, ""));
     if (!Array.isArray(parsedUnits)) {
-      console.error("--units-file 内容必须是 JSON 数组");
-      process.exit(1);
+      failInvalidArgs("--units-file 内容必须是 JSON 数组");
     }
     unitsFromFile = parsedUnits;
   }
@@ -356,16 +859,14 @@ async function cmdUpdateState(args) {
   if (typeof flags.budget === "string") {
     budgetObj = JSON.parse(flags.budget);
     if (!budgetObj || typeof budgetObj !== "object" || Array.isArray(budgetObj)) {
-      console.error("--budget 必须是 JSON 对象");
-      process.exit(1);
+      failInvalidArgs("--budget 必须是 JSON 对象");
     }
   }
 
   const parsedUnitsToUpsert = [];
   const validateUnit = (u) => {
     if (!u || typeof u !== "object" || Array.isArray(u) || !u.id) {
-      console.error("--unit-upsert / --units 对象必须包含 id 字段");
-      process.exit(1);
+      failInvalidArgs("--unit-upsert / --units 对象必须包含 id 字段");
     }
     parsedUnitsToUpsert.push(u);
   };
@@ -374,8 +875,7 @@ async function cmdUpdateState(args) {
   if (typeof flags.units === "string") {
     const arr = JSON.parse(flags.units);
     if (!Array.isArray(arr)) {
-      console.error("--units 必须是 JSON 数组");
-      process.exit(1);
+      failInvalidArgs("--units 必须是 JSON 数组");
     }
     arr.forEach(validateUnit);
   }
@@ -392,10 +892,12 @@ async function cmdUpdateState(args) {
   if (typeof flags.decision === "string") {
     parsedDecision = JSON.parse(flags.decision);
     if (!parsedDecision || typeof parsedDecision !== "object" || Array.isArray(parsedDecision) || !parsedDecision.decision) {
-      console.error("--decision 必须是包含 decision 字段的 JSON 对象");
-      process.exit(1);
+      failInvalidArgs("--decision 必须是包含 decision 字段的 JSON 对象");
     }
   }
+
+  const receiptWarnings = [];
+  let validationError = null;
 
   const st = withFileLock(statePath, () => {
     cleanStaleTempFiles(busDir);
@@ -404,8 +906,25 @@ async function cmdUpdateState(args) {
     if (typeof flags.mode === "string") next.mode = flags.mode;
     if (typeof flags.level === "string") next.level = flags.level;
     if (typeof flags.predicate === "string") next.predicate = flags.predicate;
-    if (typeof flags["conversation-id"] === "string" && flags["conversation-id"].trim()) next.conversationId = flags["conversation-id"].trim();
-    if (typeof flags["resume-next"] === "string") next.resumeNext = flags["resume-next"] === "null" ? null : flags["resume-next"];
+    if (typeof flags["stop-reason"] === "string") next.stopReason = flags["stop-reason"].trim() || null;
+
+    if (typeof flags["conversation-id"] === "string") {
+      const rawCidLow = flags["conversation-id"].trim().toLowerCase();
+      if (rawCidLow === "none" || rawCidLow === "null") {
+        next.conversationId = null;
+        next.conversationIdExplicitlyCleared = true;
+      } else {
+        next.conversationId = detectHostConversationId(flags["conversation-id"]);
+        delete next.conversationIdExplicitlyCleared;
+      }
+    } else if (!next.conversationId && !next.conversationIdExplicitlyCleared) {
+      const autoCid = detectHostConversationId(undefined);
+      if (autoCid) next.conversationId = autoCid;
+    }
+
+    if (typeof flags["resume-next"] === "string") {
+      next.resumeNext = flags["resume-next"] === "null" ? null : flags["resume-next"];
+    }
 
     const delegateId = typeof flags["delegate-id"] === "string" && flags["delegate-id"].trim() ? flags["delegate-id"].trim() : "";
     if (flags["inc-delegates"] || delegateId) {
@@ -432,31 +951,171 @@ async function cmdUpdateState(args) {
       }
     }
 
-    for (const unitObj of parsedUnitsToUpsert) {
+    const maxFailuresPerUnit = Math.max(1, Number(next?.budget?.maxFailuresPerUnit) || 2);
+
+    for (const rawUnitObj of parsedUnitsToUpsert) {
       if (!Array.isArray(next.units)) next.units = [];
-      const idx = next.units.findIndex((u) => u && u.id === unitObj.id);
-      if (idx >= 0) next.units[idx] = { ...next.units[idx], ...unitObj, updatedAt: new Date().toISOString() };
-      else next.units.push({ ...unitObj, updatedAt: new Date().toISOString() });
+      const idx = next.units.findIndex((u) => u && u.id === rawUnitObj.id);
+      const prevUnit = idx >= 0 ? next.units[idx] : null;
+      const unitObj = { ...rawUnitObj };
+
+      const inlineReceipt =
+        typeof unitObj.receipt === "string"
+          ? unitObj.receipt
+          : typeof unitObj.outputText === "string"
+            ? unitObj.outputText
+            : typeof flags.receipt === "string" && parsedUnitsToUpsert.length === 1
+              ? flags.receipt
+              : null;
+      const inlineWorktree =
+        typeof unitObj.worktree === "string"
+          ? unitObj.worktree
+          : typeof unitObj.worktreePath === "string"
+            ? unitObj.worktreePath
+            : typeof flags.worktree === "string" && parsedUnitsToUpsert.length === 1
+              ? flags.worktree
+              : null;
+      delete unitObj.outputText;
+
+      const merged = { ...(prevUnit || {}), ...unitObj, updatedAt: new Date().toISOString() };
+      const incomingStatusLow = String(unitObj.status ?? "").toLowerCase();
+      let failures = Number(prevUnit?.failures) || 0;
+      if (unitObj.failures !== undefined) {
+        failures = Math.max(0, Number(unitObj.failures) || 0);
+      } else if (incomingStatusLow === "failed") {
+        failures += 1;
+      }
+      merged.failures = failures;
+
+      const mergedStatusLow = String(merged.status || "pending").toLowerCase();
+      if (failures >= maxFailuresPerUnit && !UNIT_DONE_STATUSES.has(mergedStatusLow)) {
+        merged.status = "blocked";
+        if (!merged.blockedReason) merged.blockedReason = `unit_failures_exhausted(${failures}/${maxFailuresPerUnit})`;
+      }
+
+      if (inlineReceipt !== null || inlineWorktree !== null) {
+        const receiptCheck = verifyWorkerReceipt({
+          role: merged.role || "coder",
+          outputText: inlineReceipt || "",
+          worktreePath: inlineWorktree || undefined,
+        });
+        merged.lastReceipt = {
+          ok: receiptCheck.ok,
+          status: receiptCheck.status,
+          verdict: receiptCheck.verdict,
+          warningsCount: receiptCheck.warnings.length,
+        };
+        for (const w of receiptCheck.warnings) {
+          receiptWarnings.push(`[${merged.id}] ${w}`);
+        }
+      }
+
+      if (idx >= 0) next.units[idx] = merged;
+      else next.units.push(merged);
+    }
+
+    if (parsedUnitsToUpsert.length === 0 && (typeof flags.receipt === "string" || typeof flags.worktree === "string")) {
+      const receiptCheck = verifyWorkerReceipt({
+        role: "coder",
+        outputText: typeof flags.receipt === "string" ? flags.receipt : "",
+        worktreePath: typeof flags.worktree === "string" ? flags.worktree : undefined,
+      });
+      receiptWarnings.push(...receiptCheck.warnings);
+    }
+
+    // P1-2: 最小图确定性校验（悬空依赖、依赖环、车道碰撞、并行就绪集与全阻塞判定）
+    const graphAnalysis = analyzeUnitGraph(next.units);
+    if (!graphAnalysis.ok) {
+      validationError = { ok: false, code: graphAnalysis.code, error: graphAnalysis.error };
+      return null;
+    }
+    next.laneCollisions = graphAnalysis.laneCollisions;
+    next.readyParallelBatch = graphAnalysis.readyParallelBatch;
+    next.allRemainingBlocked = graphAnalysis.allRemainingBlocked;
+
+    // P0-1: 完成前置硬闸门
+    if (next.status === "completed" && !flags["allow-incomplete"]) {
+      const units = Array.isArray(next.units) ? next.units : [];
+      if (units.length > 0) {
+        const unfinished = units.filter((u) => {
+          const s = String(u?.status || "pending").toLowerCase();
+          return s === "pending" || UNIT_ACTIVE_STATUSES.has(s);
+        });
+        if (unfinished.length > 0) {
+          validationError = {
+            ok: false,
+            code: "INCOMPLETE_UNITS",
+            error: `拒绝标记 completed：尚有 ${unfinished.length} 个未完结单元 (${unfinished.map((u) => `${u.id}:${u.status}`).join(", ")})`,
+            hint: "请先完成所有单元或将其标记为 blocked 后转为 handoff（测试强行跳过可传 --allow-incomplete）",
+          };
+          return null;
+        }
+      }
+      if ((units.length > 0 && next.mode === "night") || flags["require-report"]) {
+        const reportPath = path.join(busDir, "morning-report.md");
+        let reportNonEmpty = false;
+        try {
+          reportNonEmpty = fs.existsSync(reportPath) && fs.readFileSync(reportPath, "utf8").trim().length > 0;
+        } catch {}
+        if (!reportNonEmpty) {
+          validationError = {
+            ok: false,
+            code: "MISSING_MORNING_REPORT",
+            error: `拒绝标记 night 任务为 completed：缺少非空晨报文件 ${reportPath}`,
+            hint: "请先在 <busDir>/morning-report.md 写出过夜总结与证据晨报，再将状态置为 completed",
+          };
+          return null;
+        }
+      }
     }
 
     next.updatedAt = new Date().toISOString();
-    atomicWriteJson(statePath, next);
-    return next;
+    const sanitizedState = redactSensitiveValue(next);
+    atomicWriteJson(statePath, sanitizedState);
+    return sanitizedState;
   });
 
-  if (parsedDecision) appendDecisionRow(busDir, parsedDecision);
+  if (validationError) {
+    console.error(JSON.stringify(validationError, null, 2));
+    process.exit(1);
+  }
 
-  console.log(JSON.stringify({ ok: true, statePath, state: st }, null, 2));
+  if (parsedDecision) appendDecisionRow(busDir, parsedDecision);
+  appendBusEvent(busDir, {
+    type: "update_state",
+    status: st.status,
+    mode: st.mode,
+    unitsCount: Array.isArray(st.units) ? st.units.length : 0,
+    readyParallelBatch: st.readyParallelBatch,
+    allRemainingBlocked: st.allRemainingBlocked,
+    ...(receiptWarnings.length > 0 ? { receiptWarnings } : {}),
+  });
+
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        statePath,
+        state: st,
+        receiptWarnings,
+        ...(st.laneCollisions?.length > 0 ? { laneCollisions: st.laneCollisions } : {}),
+      },
+      null,
+      2,
+    ),
+  );
 }
 
 function cmdLogDecision(args) {
-  const { flags, positional } = parseFlags(args);
+  const { flags, positional } = parseCommandFlags("log-decision", args);
   if (flags.help) { usage(); return; }
   const busDir = flags.bus || positional[0];
   const decision = typeof flags.decision === "string" ? flags.decision : positional[1];
   if (!busDir || !decision) {
-    console.error("用法：log-decision <总线目录> --unit <id> --phase <p> --decision <d> [--why <w>] [--evidence <e>] [--result <r>]");
-    process.exit(1);
+    failInvalidArgs(
+      "log-decision 缺少 <busDir> 或 --decision",
+      "用法：log-decision <总线目录> --unit <id> --phase <p> --decision <d> [--why <w>] [--evidence <e>] [--result <r>]",
+    );
   }
   const res = appendDecisionRow(busDir, {
     unit: flags.unit,
@@ -489,22 +1148,125 @@ function readDecisionsFromRun(runDir, slug) {
         result: cols[6] || "-",
       });
     }
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (String(r.phase || "").toLowerCase() !== "audit") continue;
+      const combined = `${r.decision} ${r.why} ${r.evidence} ${r.result}`;
+      if (!/\bsupersede/i.test(combined)) continue;
+      for (let j = 0; j < i; j++) {
+        const prev = rows[j];
+        if (String(prev.phase || "").toLowerCase() === "audit") continue;
+        const sameUnit = r.unit && r.unit !== "-" && prev.unit === r.unit;
+        const mentionsDecision = prev.decision && combined.toLowerCase().includes(String(prev.decision).toLowerCase());
+        if (sameUnit || mentionsDecision) {
+          prev.superseded = true;
+        }
+      }
+    }
     return rows;
   } catch {
     return [];
   }
 }
 
+function readEventsFromRun(runDir, maxEvents = 20) {
+  const eventsPath = path.join(runDir, "events.jsonl");
+  if (!fs.existsSync(eventsPath)) return [];
+  try {
+    const lines = fs.readFileSync(eventsPath, "utf8").split(/\r?\n/).filter((l) => l.trim());
+    const out = [];
+    for (const line of lines.slice(-maxEvents)) {
+      try {
+        out.push(JSON.parse(line));
+      } catch {}
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function findActiveRunsForRepo(repoPath, maxAgeMs = 24 * 60 * 60 * 1000) {
+  if (!repoPath || !fs.existsSync(RUNS_ROOT)) return [];
+  const resolved = path.resolve(repoPath);
+  const gitTop = resolveGitRoot(resolved);
+  const keySet = new Set(repoKeyCandidates(resolved));
+  if (gitTop) repoKeyCandidates(gitTop).forEach((k) => keySet.add(k));
+
+  const now = Date.now();
+  const active = [];
+  const seen = new Set();
+  const TERMINAL_STATUSES = new Set(["completed", "done", "failed"]);
+
+  for (const key of keySet) {
+    const rDir = path.join(RUNS_ROOT, key);
+    if (!fs.existsSync(rDir) || !fs.statSync(rDir).isDirectory()) continue;
+    for (const slug of fs.readdirSync(rDir)) {
+      const runDir = path.join(rDir, slug);
+      if (seen.has(runDir)) continue;
+      const sp = path.join(runDir, "state.json");
+      if (!fs.existsSync(sp)) continue;
+      seen.add(runDir);
+      try {
+        const st = JSON.parse(fs.readFileSync(sp, "utf8"));
+        const statusLow = String(st.status || "").toLowerCase();
+        if (TERMINAL_STATUSES.has(statusLow)) continue;
+        const tsMs = Date.parse(st.updatedAt || st.createdAt || "") || fs.statSync(sp).mtimeMs;
+        if (maxAgeMs > 0 && Number.isFinite(tsMs) && now - tsMs > maxAgeMs) continue;
+        active.push({ state: st, busDir: runDir, tsMs });
+      } catch {}
+    }
+  }
+  active.sort((a, b) => b.tsMs - a.tsMs);
+  return active;
+}
+
+function recordDispatchInState(busDir, delegateId) {
+  const statePath = path.join(busDir, "state.json");
+  if (!fs.existsSync(statePath)) return null;
+  return withFileLock(statePath, () => {
+    const st = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    if (!Array.isArray(st.countedDelegateIds)) st.countedDelegateIds = [];
+    const cleanId = typeof delegateId === "string" ? delegateId.trim() : "";
+    const alreadyCounted = Boolean(cleanId && st.countedDelegateIds.includes(cleanId));
+    if (!alreadyCounted) {
+      st.delegatesDispatched = (Number(st.delegatesDispatched) || 0) + 1;
+      if (cleanId) {
+        st.countedDelegateIds.push(cleanId);
+        if (st.countedDelegateIds.length > 200) st.countedDelegateIds = st.countedDelegateIds.slice(-200);
+      }
+      st.updatedAt = new Date().toISOString();
+      atomicWriteJson(statePath, st);
+    }
+    return { state: st, deduplicated: alreadyCounted };
+  });
+}
+
 function cmdListRuns(args) {
-  const { flags, positional } = parseFlags(args);
+  const { flags, positional } = parseCommandFlags("list-runs", args);
   if (flags.help) { usage(); return; }
   const includeAll = Boolean(flags.all);
   const rawRepo = typeof flags.repo === "string" && flags.repo.trim() ? flags.repo.trim() : positional[0];
   const includeDecisions = Boolean(flags.decisions);
+  const wantHud = Boolean(flags.hud);
+  const maxWidth = Math.max(36, Number(flags["max-width"]) || 88);
   const limit = Math.max(1, Math.min(200, Number(flags.limit) || 40));
 
   if (!fs.existsSync(RUNS_ROOT)) {
-    console.log(JSON.stringify({ ok: true, count: 0, runs: [], ...(includeDecisions ? { decisions: [] } : {}) }, null, 2));
+    const hudLines = wantHud ? renderCliHudSnapshot({ state: null, maxWidth }) : undefined;
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          count: 0,
+          runs: [],
+          ...(includeDecisions ? { decisions: [] } : {}),
+          ...(hudLines ? { hudLines, hud: hudLines.join("\n") } : {}),
+        },
+        null,
+        2,
+      ),
+    );
     return;
   }
 
@@ -520,6 +1282,7 @@ function cmdListRuns(args) {
   }
 
   const runs = [];
+  const stateByBus = new Map();
   const allDecisions = [];
   const seenBusDirs = new Set();
 
@@ -533,6 +1296,8 @@ function cmdListRuns(args) {
       seenBusDirs.add(runDir);
       try {
         const st = JSON.parse(fs.readFileSync(statePath, "utf8"));
+        const effectiveBus = st.busDir || runDir;
+        stateByBus.set(effectiveBus, { st, runDir });
         runs.push({
           slug: st.slug || slug,
           status: st.status || "unknown",
@@ -540,9 +1305,11 @@ function cmdListRuns(args) {
           level: st.level ?? null,
           predicate: st.predicate ?? null,
           repoRoot: st.repoRoot || null,
-          busDir: st.busDir || runDir,
+          busDir: effectiveBus,
           updatedAt: st.updatedAt || st.createdAt || null,
           resumeNext: st.resumeNext ?? null,
+          readyParallelBatch: Array.isArray(st.readyParallelBatch) ? st.readyParallelBatch : [],
+          allRemainingBlocked: Boolean(st.allRemainingBlocked),
           unitsCount: Array.isArray(st.units) ? st.units.length : 0,
         });
         if (includeDecisions) {
@@ -558,15 +1325,58 @@ function cmdListRuns(args) {
     allDecisions.sort((a, b) => String(b.ts || "").localeCompare(String(a.ts || "")));
     out.decisions = allDecisions.slice(0, limit);
   }
+  if (wantHud) {
+    const preferred =
+      runs.find((r) => ["running", "in_progress", "planned", "handoff", "blocked"].includes(String(r.status).toLowerCase())) ||
+      runs[0] ||
+      null;
+    const hit = preferred ? stateByBus.get(preferred.busDir) : null;
+    const hudDecisions = hit ? readDecisionsFromRun(hit.runDir, preferred.slug) : [];
+    const hudEvents = hit ? readEventsFromRun(hit.runDir, 10) : [];
+    const hudLines = renderCliHudSnapshot({
+      state: hit ? hit.st : null,
+      decisions: hudDecisions,
+      events: hudEvents,
+      maxWidth,
+    });
+    out.hudLines = hudLines;
+    out.hud = hudLines.join("\n");
+  }
   console.log(JSON.stringify(out, null, 2));
 }
 
 function redactSecretsForRecall(text) {
-  return stripAnsiAndControl(String(text || ""))
-    .replace(/<skill\b[^>]*>[\s\S]*?<\/skill>/gi, " ")
-    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{12,}|AIza[0-9A-Za-z_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g, (m) => `${m.slice(0, 3)}****${m.slice(-4)}`)
+  return redactSensitiveText(
+    stripAnsiAndControl(String(text || ""))
+      .replace(/<skill\b[^>]*>[\s\S]*?<\/skill>/gi, " ")
+      .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, " "),
+  )
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function tokenizeTopic(topic) {
+  return String(topic || "")
+    .toLowerCase()
+    .split(/[\s\-_./,;:]+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+}
+
+function scoreTopicMatch(haystack, topicLow, topicTokens) {
+  if (!topicLow) return 1;
+  const hay = String(haystack || "").toLowerCase();
+  if (!hay) return 0;
+  if (topicTokens.length === 0) {
+    return hay.includes(topicLow) ? 1 : 0;
+  }
+  let matched = 0;
+  for (const tok of topicTokens) {
+    if (hay.includes(tok)) matched += 1;
+  }
+  if (matched === 0) return 0;
+  const exactBonus = hay.includes(topicLow) ? 0.15 : 0;
+  return Number((matched / topicTokens.length + exactBonus).toFixed(4));
 }
 
 function parseAdrSummary(filePath) {
@@ -574,10 +1384,12 @@ function parseAdrSummary(filePath) {
     const raw = fs.readFileSync(filePath, "utf8");
     const statusMatch = raw.match(/^\s*status\s*:\s*(.+)$/im);
     const titleMatch = raw.match(/^#\s+(.+)$/m);
+    const status = statusMatch ? statusMatch[1].trim() : "accepted";
     return {
       file: path.basename(filePath),
-      status: statusMatch ? statusMatch[1].trim() : "accepted",
+      status,
       title: titleMatch ? titleMatch[1].trim() : path.basename(filePath, ".md"),
+      superseded: /\b(?:superseded|deprecated|obsolete)\b/i.test(status),
     };
   } catch {
     return null;
@@ -608,6 +1420,96 @@ function parseGlossaryTerms(glossaryPath) {
   }
 }
 
+const IGNORED_TRANSCRIPT_TYPES = new Set([
+  "SYSTEM_MESSAGE",
+  "GENERIC",
+  "TOOL_CALL",
+  "TOOL_RESULT",
+  "THOUGHT",
+  "THINKING",
+  "TOOL_EXECUTION_START",
+  "TOOL_EXECUTION_END",
+  "SESSION",
+  "MODEL_CHANGE",
+  "THINKING_LEVEL_CHANGE",
+]);
+
+function extractTranscriptRoleAndText(obj) {
+  if (!obj || typeof obj !== "object") return null;
+  const rawType = String(obj.type || "").trim();
+  const upperType = rawType.toUpperCase();
+  if (upperType && IGNORED_TRANSCRIPT_TYPES.has(upperType)) return null;
+
+  const rawRole = String(obj.role || obj.message?.role || "").trim().toLowerCase();
+  if (rawRole === "system" || rawRole === "tool" || rawRole === "toolresult" || rawRole === "tool_result") {
+    return null;
+  }
+
+  let normalizedRole = "";
+  if (upperType === "USER_INPUT") {
+    normalizedRole = "user";
+  } else if (upperType === "PLANNER_RESPONSE") {
+    normalizedRole = "assistant";
+  } else if (["user", "human"].includes(rawRole)) {
+    normalizedRole = "user";
+  } else if (["assistant", "model"].includes(rawRole)) {
+    normalizedRole = "assistant";
+  } else if (!upperType && String(obj.source || "").toUpperCase() === "USER") {
+    normalizedRole = "user";
+  } else if (!upperType && String(obj.source || "").toUpperCase() === "MODEL") {
+    normalizedRole = "assistant";
+  } else {
+    return null;
+  }
+
+  // 若整条记录只是纯工具调用无文本回答，则不混入对话记忆召回
+  const extractBlocksText = (arr) =>
+    arr
+      .map((b) => {
+        if (!b || typeof b !== "object") return typeof b === "string" ? b : "";
+        const bt = String(b.type || "").toLowerCase();
+        if (bt === "toolcall" || bt === "tool_use" || bt === "toolresult" || bt === "tool_result" || bt === "thinking") {
+          return "";
+        }
+        return typeof b.text === "string" ? b.text : typeof b.content === "string" ? b.content : "";
+      })
+      .filter(Boolean)
+      .join(" ");
+
+  let contentRaw = "";
+  if (typeof obj.content === "string") {
+    contentRaw = obj.content;
+  } else if (Array.isArray(obj.content)) {
+    contentRaw = extractBlocksText(obj.content);
+  } else if (typeof obj.text === "string") {
+    contentRaw = obj.text;
+  } else if (typeof obj.response === "string") {
+    contentRaw = obj.response;
+  } else if (typeof obj.user_input === "string") {
+    contentRaw = obj.user_input;
+  } else if (obj.user_input && typeof obj.user_input === "object") {
+    const ui = obj.user_input;
+    if (typeof ui.text === "string") contentRaw = ui.text;
+    else if (typeof ui.content === "string") contentRaw = ui.content;
+    else if (Array.isArray(ui.items)) contentRaw = extractBlocksText(ui.items);
+    else if (Array.isArray(ui.chunks)) contentRaw = extractBlocksText(ui.chunks);
+  } else if (typeof obj.planner_response === "string") {
+    contentRaw = obj.planner_response;
+  } else if (obj.planner_response && typeof obj.planner_response === "object") {
+    const pr = obj.planner_response;
+    if (typeof pr.response === "string") contentRaw = pr.response;
+    else if (typeof pr.text === "string") contentRaw = pr.text;
+    else if (typeof pr.content === "string") contentRaw = pr.content;
+    else if (typeof pr.message === "string") contentRaw = pr.message;
+  } else if (typeof obj.message?.content === "string") {
+    contentRaw = obj.message.content;
+  } else if (Array.isArray(obj.message?.content)) {
+    contentRaw = extractBlocksText(obj.message.content);
+  }
+
+  return { role: normalizedRole, contentRaw };
+}
+
 function scanScopedTranscripts(transcriptsDir, { topic, cutoffMs, limit }) {
   if (!transcriptsDir || !fs.existsSync(transcriptsDir)) return [];
   const entries = [];
@@ -633,6 +1535,8 @@ function scanScopedTranscripts(transcriptsDir, { topic, cutoffMs, limit }) {
 
   const hits = [];
   const topicLow = topic ? topic.toLowerCase() : "";
+  const topicTokens = tokenizeTopic(topic);
+
   for (const fileInfo of entries.slice(0, 20)) {
     let lines;
     try { lines = fs.readFileSync(fileInfo.full, "utf8").split(/\r?\n/); } catch { continue; }
@@ -641,36 +1545,29 @@ function scanScopedTranscripts(transcriptsDir, { topic, cutoffMs, limit }) {
       if (!raw) continue;
       let obj;
       try { obj = JSON.parse(raw); } catch { continue; }
-      const role = String(obj?.role || obj?.message?.role || obj?.type || "").toLowerCase();
-      if (role && !["user", "assistant", "human"].includes(role)) continue;
-      const contentRaw =
-        typeof obj?.content === "string"
-          ? obj.content
-          : typeof obj?.text === "string"
-            ? obj.text
-            : typeof obj?.message?.content === "string"
-              ? obj.message.content
-              : Array.isArray(obj?.message?.content)
-                ? obj.message.content.map((b) => (typeof b?.text === "string" ? b.text : "")).join(" ")
-                : "";
-      const cleaned = redactSecretsForRecall(contentRaw);
+      const extracted = extractTranscriptRoleAndText(obj);
+      if (!extracted) continue;
+      const cleaned = redactSecretsForRecall(extracted.contentRaw);
       if (!cleaned || cleaned.length < 4) continue;
-      if (topicLow && !cleaned.toLowerCase().includes(topicLow)) continue;
+      const score = scoreTopicMatch(cleaned, topicLow, topicTokens);
+      if (score <= 0) continue;
       hits.push({
         source: path.relative(transcriptsDir, fileInfo.full).replace(/\\/g, "/"),
         line: idx + 1,
-        role: role || "note",
+        role: extracted.role,
         mtime: new Date(fileInfo.mtimeMs).toISOString(),
+        score,
         excerpt: cleaned.slice(0, 220),
+        _mtimeMs: fileInfo.mtimeMs,
       });
-      if (hits.length >= limit) return hits;
     }
   }
-  return hits;
+  hits.sort((a, b) => b.score - a.score || b._mtimeMs - a._mtimeMs || a.line - b.line);
+  return hits.slice(0, limit).map(({ _mtimeMs, ...rest }) => rest);
 }
 
 function cmdRecall(args) {
-  const { flags, positional } = parseFlags(args);
+  const { flags, positional } = parseCommandFlags("recall", args);
   if (flags.help) { usage(); return; }
   const rawRepo = typeof flags.repo === "string" && flags.repo.trim() ? flags.repo.trim() : positional[0] || process.cwd();
   const repoRoot = path.resolve(rawRepo);
@@ -680,12 +1577,15 @@ function cmdRecall(args) {
   }
   const topic = typeof flags.topic === "string" ? flags.topic.trim() : "";
   const topicLow = topic.toLowerCase();
+  const topicTokens = tokenizeTopic(topic);
+  const includeSuperseded = Boolean(flags["include-superseded"]);
   const days = Number(flags.days) > 0 ? Number(flags.days) : 14;
   const limit = Number(flags.limit) > 0 ? Math.min(100, Number(flags.limit)) : 20;
   const cutoffMs = Date.now() - days * 24 * 60 * 60 * 1000;
 
   const runs = [];
   const decisions = [];
+  let supersededDecisionCount = 0;
   const seenBusDirs = new Set();
   for (const key of repoKeyCandidates(repoRoot)) {
     const rDir = path.join(RUNS_ROOT, key);
@@ -711,14 +1611,19 @@ function cmdRecall(args) {
         for (const d of readDecisionsFromRun(runDir, st.slug || slug)) {
           const dMs = Date.parse(d.ts || "");
           if (Number.isFinite(dMs) && dMs < cutoffMs) continue;
-          if (topicLow && !`${d.slug} ${d.unit} ${d.phase} ${d.decision} ${d.why} ${d.result}`.toLowerCase().includes(topicLow)) continue;
-          decisions.push(d);
+          const score = scoreTopicMatch(`${d.slug} ${d.unit} ${d.phase} ${d.decision} ${d.why} ${d.result}`, topicLow, topicTokens);
+          if (score <= 0) continue;
+          if (d.superseded) {
+            supersededDecisionCount += 1;
+            if (!includeSuperseded) continue;
+          }
+          decisions.push({ ...d, score });
         }
       } catch {}
     }
   }
   runs.sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
-  decisions.sort((a, b) => String(b.ts || "").localeCompare(String(a.ts || "")));
+  decisions.sort((a, b) => b.score - a.score || String(b.ts || "").localeCompare(String(a.ts || "")));
 
   const queuePath = path.join(repoRoot, ".agents", "gardening-queue.jsonl");
   const openFindings = [];
@@ -737,25 +1642,34 @@ function cmdRecall(args) {
     }
     for (const g of groups.values()) {
       if (g.openCount <= 0) continue;
-      if (topicLow && !`${g.pattern} ${g.lastSummary}`.toLowerCase().includes(topicLow)) continue;
-      openFindings.push({ ...g, systemic: g.openCount >= 3 });
+      const score = scoreTopicMatch(`${g.pattern} ${g.lastSummary}`, topicLow, topicTokens);
+      if (score <= 0) continue;
+      openFindings.push({ ...g, systemic: g.openCount >= 3, score });
     }
-    openFindings.sort((a, b) => Number(b.systemic) - Number(a.systemic) || b.openCount - a.openCount);
+    openFindings.sort((a, b) => b.score - a.score || Number(b.systemic) - Number(a.systemic) || b.openCount - a.openCount);
   }
 
   const adrDir = path.join(repoRoot, "docs", "adr");
   const adrs = [];
+  let supersededAdrCount = 0;
   if (fs.existsSync(adrDir)) {
     for (const f of fs.readdirSync(adrDir).filter((n) => n.endsWith(".md")).sort()) {
       const parsed = parseAdrSummary(path.join(adrDir, f));
       if (!parsed) continue;
-      if (topicLow && !`${parsed.file} ${parsed.title} ${parsed.status}`.toLowerCase().includes(topicLow)) continue;
-      adrs.push(parsed);
+      const score = scoreTopicMatch(`${parsed.file} ${parsed.title} ${parsed.status}`, topicLow, topicTokens);
+      if (score <= 0) continue;
+      if (parsed.superseded) {
+        supersededAdrCount += 1;
+        if (!includeSuperseded) continue;
+      }
+      const { superseded: _sup, ...adrClean } = parsed;
+      adrs.push({ ...adrClean, score });
     }
+    adrs.sort((a, b) => b.score - a.score || a.file.localeCompare(b.file));
   }
 
   const glossaryTerms = parseGlossaryTerms(path.join(repoRoot, "GLOSSARY.md")).filter(
-    (t) => !topicLow || `${t.term} ${t.avoid || ""}`.toLowerCase().includes(topicLow),
+    (t) => scoreTopicMatch(`${t.term} ${t.avoid || ""}`, topicLow, topicTokens) > 0,
   );
 
   const transcriptsDir = typeof flags["transcripts-dir"] === "string" && flags["transcripts-dir"].trim()
@@ -767,12 +1681,14 @@ function cmdRecall(args) {
     ok: true,
     repoRoot,
     topic: topic || null,
-    scope: { days, limit, transcriptsDir },
+    scope: { days, limit, transcriptsDir, includeSuperseded },
     capsule: {
       runs: runs.slice(0, 10),
       decisions: decisions.slice(0, limit),
+      supersededDecisionCount,
       openFindings: openFindings.slice(0, limit),
       adrs: adrs.slice(0, 20),
+      supersededAdrCount,
       glossaryTerms,
       transcriptHits,
     },
@@ -780,7 +1696,7 @@ function cmdRecall(args) {
 }
 
 function cmdFinding(args) {
-  const { flags, positional } = parseFlags(args);
+  const { flags, positional } = parseCommandFlags("finding", args);
   if (flags.help) { usage(); return; }
   const action = String(positional[0] || "list").trim().toLowerCase();
   const repoRoot = path.resolve(typeof flags.repo === "string" && flags.repo.trim() ? flags.repo.trim() : process.cwd());
@@ -802,10 +1718,12 @@ function cmdFinding(args) {
 
   if (action === "add") {
     const pattern = sanitizeSlug(flags.pattern || "");
-    const summary = stripAnsiAndControl(typeof flags.summary === "string" ? flags.summary : "").trim();
+    const summary = redactSensitiveText(stripAnsiAndControl(typeof flags.summary === "string" ? flags.summary : "")).trim();
     if (!flags.pattern || !summary) {
-      console.error("用法：finding add --repo <path> --pattern <slug> --summary <text> [--file <path>] [--severity P2|P1]");
-      process.exit(1);
+      failInvalidArgs(
+        "finding add 缺少 --pattern 或 --summary",
+        "用法：finding add --repo <path> --pattern <slug> --summary <text> [--file <path>] [--severity P2|P1]",
+      );
     }
     const entry = {
       type: "finding",
@@ -826,14 +1744,13 @@ function cmdFinding(args) {
   if (action === "resolve") {
     const pattern = sanitizeSlug(flags.pattern || "");
     if (!flags.pattern) {
-      console.error("用法：finding resolve --repo <path> --pattern <slug> [--note <text>]");
-      process.exit(1);
+      failInvalidArgs("finding resolve 缺少 --pattern", "用法：finding resolve --repo <path> --pattern <slug> [--note <text>]");
     }
     const entry = {
       type: "resolved",
       ts: new Date().toISOString(),
       pattern,
-      note: typeof flags.note === "string" ? stripAnsiAndControl(flags.note).trim().slice(0, 300) : "resolved",
+      note: typeof flags.note === "string" ? redactSensitiveText(stripAnsiAndControl(flags.note)).trim().slice(0, 300) : "resolved",
     };
     withFileLock(queuePath, () => {
       fs.mkdirSync(path.dirname(queuePath), { recursive: true });
@@ -881,8 +1798,7 @@ function cmdFinding(args) {
     return;
   }
 
-  console.error(`未知 finding 操作 "${action}"，支持：add | list | resolve`);
-  process.exit(1);
+  failInvalidArgs(`未知 finding 操作 "${action}"`, "支持的操作：add | list | resolve");
 }
 
 const DEFAULT_WORKTREE_LOCK_TTL_MS = 12 * 60 * 60 * 1000;
@@ -913,34 +1829,57 @@ function isWorktreeActiveLocked(wtPath) {
 }
 
 function cmdWorktreeCreate(args) {
-  const { flags, positional } = parseFlags(args);
+  const { flags, positional } = parseCommandFlags("worktree-create", args);
   if (flags.help) { usage(); return; }
   const [repoPath, slug, lane, baseRef] = positional;
   if (!repoPath || !slug || !lane || !baseRef) {
-    console.error("用法：worktree-create <仓库路径> <slug> <lane> <baseRef> [--branch <分支名>]");
-    process.exit(1);
+    failInvalidArgs(
+      "worktree-create 缺少必填位置参数",
+      "用法：worktree-create <仓库路径> <slug> <lane> <baseRef> [--branch <分支名>] [--bus <busDir>] [--delegate-id <id>]",
+    );
   }
   const absRepo = path.resolve(repoPath);
   try {
     execFileSync("git", ["-C", absRepo, "rev-parse", "--verify", "--quiet", baseRef], { stdio: ["ignore", "pipe", "pipe"] });
   } catch {
-    console.error(`创建 worktree 失败：基准引用 "${baseRef}" 不存在（0→1 空仓请先执行 init-run --ensure-git 或创建首次 git commit）`);
+    console.error(JSON.stringify({ ok: false, error: `创建 worktree 失败：基准引用 "${baseRef}" 不存在（0→1 空仓请先执行 init-run --ensure-git 或创建首次 git commit）` }));
     process.exit(1);
   }
 
-  const wtRoot = path.join(resolveRepoRunDir(RUNS_ROOT, absRepo), sanitizeSlug(slug), "worktrees");
-  const wtPath = path.join(wtRoot, sanitizeSlug(lane));
+  const cleanSlug = sanitizeSlug(slug);
+  const cleanLane = sanitizeSlug(lane);
+  const targetBusDir =
+    typeof flags.bus === "string" && flags.bus.trim()
+      ? path.resolve(flags.bus.trim())
+      : path.join(resolveRepoRunDir(RUNS_ROOT, absRepo), cleanSlug);
+  const delegateId =
+    typeof flags["delegate-id"] === "string" && flags["delegate-id"].trim()
+      ? flags["delegate-id"].trim()
+      : `wt:${cleanSlug}:${cleanLane}`;
+
+  let budgetCheck = null;
+  if (!flags["ignore-budget"] && fs.existsSync(path.join(targetBusDir, "state.json"))) {
+    budgetCheck = checkBudgetGate(targetBusDir, { delegateId });
+    if (!budgetCheck.allowed) {
+      appendBusEvent(targetBusDir, { type: "budget_blocked", source: "worktree-create", lane: cleanLane, delegateId, reason: budgetCheck.reason });
+      console.error(JSON.stringify({ ok: false, code: "BUDGET_EXHAUSTED", error: budgetCheck.reason, budget: budgetCheck.metrics }, null, 2));
+      process.exit(1);
+    }
+  }
+
+  const wtRoot = path.join(resolveRepoRunDir(RUNS_ROOT, absRepo), cleanSlug, "worktrees");
+  const wtPath = path.join(wtRoot, cleanLane);
   fs.mkdirSync(wtRoot, { recursive: true });
 
   if (fs.existsSync(wtPath)) {
     if (isWorktreeActiveLocked(wtPath)) {
-      console.error(`拒绝覆盖：目标 worktree 正被活跃子代理锁定：${wtPath}`);
+      console.error(JSON.stringify({ ok: false, error: `拒绝覆盖：目标 worktree 正被活跃子代理锁定：${wtPath}` }));
       process.exit(1);
     }
     let st = "";
     try { st = execFileSync("git", ["-C", wtPath, "status", "--porcelain"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch {}
     if (st) {
-      console.error(`拒绝覆盖：目标 worktree 存在未提交改动：${wtPath}`);
+      console.error(JSON.stringify({ ok: false, error: `拒绝覆盖：目标 worktree 存在未提交改动：${wtPath}` }));
       process.exit(1);
     }
     unmountNodeModulesLink(wtPath);
@@ -974,6 +1913,20 @@ function cmdWorktreeCreate(args) {
   execFileSync("git", gitArgs, { encoding: "utf8" });
   const mountedNodeModules = ensureNodeModulesMount(absRepo, wtPath);
   const head = execFileSync("git", ["-C", wtPath, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+
+  let postBudget = null;
+  if (!flags["ignore-budget"] && fs.existsSync(path.join(targetBusDir, "state.json"))) {
+    recordDispatchInState(targetBusDir, delegateId);
+    postBudget = checkBudgetGate(targetBusDir);
+    appendBusEvent(targetBusDir, {
+      type: "worktree_created",
+      lane: cleanLane,
+      branch: branch || "(detached)",
+      delegateId,
+      delegatesDispatched: postBudget.metrics.delegatesDispatched,
+    });
+  }
+
   console.log(JSON.stringify({
     ok: true,
     repoRoot: absRepo,
@@ -983,6 +1936,7 @@ function cmdWorktreeCreate(args) {
     flattened: Boolean(resolvedBranch?.flattened),
     mountedNodeModules,
     head,
+    ...(postBudget ? { budget: postBudget.metrics, ...(postBudget.warning ? { budgetWarning: postBudget.reason } : {}) } : {}),
   }, null, 2));
 }
 
@@ -1017,9 +1971,9 @@ function detectDefaultBaseRef(absRepo) {
 }
 
 function cmdCleanupWorktrees(args) {
-  const { flags, positional } = parseFlags(args);
+  const { flags, positional } = parseCommandFlags("cleanup-worktrees", args);
   if (flags.help) { usage(); return; }
-  const absRepo = path.resolve(positional[0] || process.cwd());
+  const absRepo = path.resolve(flags.repo || positional[0] || process.cwd());
   const pruneSafe = Boolean(flags["prune-safe"]);
   const explicitBase = typeof flags.base === "string" && flags.base.trim() ? flags.base.trim() : null;
   const defaultBase = detectDefaultBaseRef(absRepo);
@@ -1170,7 +2124,7 @@ function writeSandboxMarker(sandboxDir, repoRoot) {
 }
 
 function cmdSandboxExport(args) {
-  const { flags, positional } = parseFlags(args);
+  const { flags, positional } = parseCommandFlags("sandbox-export", args);
   if (flags.help) { usage(); return; }
   const repoRoot = path.resolve(flags.repo || positional[0] || process.cwd());
   if (!fs.existsSync(repoRoot)) {
@@ -1292,7 +2246,7 @@ function cmdSandboxExport(args) {
 }
 
 function cmdSandboxClean(args) {
-  const { flags, positional } = parseFlags(args);
+  const { flags, positional } = parseCommandFlags("sandbox-clean", args);
   if (flags.help) { usage(); return; }
   const rawDir = flags.dir || positional[0];
   if (!rawDir) {
@@ -1331,29 +2285,40 @@ function isPureTestFilePath(rawRelPath) {
   );
 }
 
-function isHardGateConfigPath(rawRelPath) {
-  const p = String(rawRelPath || "").replace(/\\/g, "/").replace(/^\.\//, "");
-  if (!p) return false;
-  if (/(?:^|\/)(?:__snapshots__|\.github\/workflows|verify-[^/]+)\//i.test(p)) return true;
-  if (/(?:^|\/)\.agents\/(?:verify-ctl[^/]*|zee\.project\.json)$/i.test(p)) return true;
-  const base = path.posix.basename(p);
-  return /^(?:\.eslintrc|eslint\.config\.|biome\.json$|tsconfig.*\.json$|ruff\.toml$|pyproject\.toml$|jest\.config\.|vitest\.config\.)/i.test(base);
-}
+const LOCKFILE_NAMES = new Set([
+  "package-lock.json",
+  "npm-shrinkwrap.json",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  "bun.lockb",
+  "bun.lock",
+]);
+
+const GATE_SCRIPT_KEYS = ["test", "lint", "typecheck", "type-check", "verify"];
 
 const SUPPRESSION_PATTERNS = [
   { name: "@ts-ignore", re: /@ts-ignore\b/ },
+  { name: "@ts-nocheck", re: /@ts-nocheck\b/ },
   { name: "@ts-expect-error", re: /@ts-expect-error\b/ },
   { name: "as any", re: /\bas\s+any\b/ },
   { name: "eslint-disable", re: /\beslint-disable(?:-next-line|-line)?\b/ },
+  { name: "biome-ignore", re: /\bbiome-ignore\b/ },
   { name: "# noqa", re: /#\s*noqa\b/i },
+  { name: "# type: ignore", re: /#\s*type:\s*ignore\b/i },
   { name: "#[allow(...)]", re: /#\[allow\(/ },
   { name: "//nolint", re: /\/\/\s*nolint\b/ },
+  { name: "test.only", re: /\b(?:describe|it|test)\.only\s*\(/, testGaming: true },
+  { name: "test.skip", re: /\b(?:describe|it|test)\.skip\s*\(/, testGaming: true },
+  { name: "xit", re: /\b(?:xit|xdescribe|xtest)\s*\(/, testGaming: true },
+  { name: "@pytest.mark.skip", re: /@pytest\.mark\.skip(?:if)?\b/, testGaming: true },
+  { name: "#[ignore]", re: /#\[ignore(?:\s*\([^)]*\))?\]/, testGaming: true },
+  { name: "t.Skip", re: /\bt\.Skip(?:Now|f)?\s*\(/, testGaming: true },
 ];
 
 const SECRET_PATTERNS = [
   { name: "private_key", re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
-  { name: "api_key_prefix", re: /\b(?:sk-[A-Za-z0-9_-]{16,}|gh[po]_[A-Za-z0-9]{16,}|xox[bp]-[A-Za-z0-9-]{12,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})\b/ },
-  { name: "hardcoded_secret_assign", re: /(?:password|secret|api_?key|access_?token)\s*[:=]\s*["'](?!<REDACTED>|changeme|dummy|placeholder|test|example|\*{3,})[^\s"']{10,}["']/i },
+  { name: "api_key_prefix", re: /\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{12,}|xox[baprs]-[A-Za-z0-9-]{12,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})\b/ },
+  { name: "hardcoded_secret_assign", re: /(?:password|secret|api_?key|access_?token|private_?key)\s*[:=]\s*["'](?!\[REDACTED\]|<REDACTED>|changeme|dummy|placeholder|test|example|\*{3,})[^\s"']{10,}["']/i },
 ];
 
 function unquoteGitDiffPath(raw) {
@@ -1395,8 +2360,41 @@ function walkNonGitFiles(rootDir, curDir = rootDir, out = []) {
   return out;
 }
 
+function readGitBlobJson(repoRoot, ref, relPath) {
+  if (!ref) return null;
+  try {
+    const raw = execFileSync("git", ["-C", repoRoot, "show", `${ref}:${relPath}`], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function readWorktreeJson(repoRoot, relPath) {
+  const abs = path.join(repoRoot, relPath);
+  if (!fs.existsSync(abs)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(abs, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function repoHasAnyLockfile(repoRoot, pkgDirRel) {
+  const dirsToCheck = pkgDirRel && pkgDirRel !== "." ? [path.join(repoRoot, pkgDirRel), repoRoot] : [repoRoot];
+  for (const d of dirsToCheck) {
+    for (const lf of LOCKFILE_NAMES) {
+      if (fs.existsSync(path.join(d, lf))) return true;
+    }
+  }
+  return false;
+}
+
 function cmdGateTamperDiff(args) {
-  const { flags, positional } = parseFlags(args);
+  const { flags, positional } = parseCommandFlags("gate-tamper-diff", args);
   if (flags.help) { usage(); return; }
   const repoRoot = path.resolve(flags.repo || positional[0] || process.cwd());
   if (!fs.existsSync(repoRoot)) {
@@ -1405,37 +2403,72 @@ function cmdGateTamperDiff(args) {
   }
 
   const suppressionsAdded = [];
+  const testGamingAdded = [];
   const secretsAdded = [];
   const encodingIssues = [];
+  const gateRuleHits = [];
+  const packageScriptsTouched = [];
+  const unlockedDependencies = [];
   const seenIssues = new Set();
+  const seenGateHits = new Set();
 
-  const scanAddedLine = (file, line) => {
+  const recordGateRuleHit = (file, ruleId) => {
+    const k = `${file}:${ruleId}`;
+    if (!seenGateHits.has(k)) {
+      seenGateHits.add(k);
+      gateRuleHits.push({ file, ruleId });
+    }
+  };
+
+  const scanAddedLine = (file, line, lineNumber = 1) => {
     const cleanFile = file.replace(/\\/g, "/");
     if (!/\.md$/i.test(cleanFile)) {
       for (const pat of SUPPRESSION_PATTERNS) {
         if (pat.re.test(line)) {
-          const k = `sup:${cleanFile}:${pat.name}:${line.trim().slice(0, 80)}`;
+          const k = `sup:${cleanFile}:${lineNumber}:${pat.name}:${line.trim().slice(0, 80)}`;
           if (!seenIssues.has(k)) {
             seenIssues.add(k);
-            suppressionsAdded.push({ file: cleanFile, pattern: pat.name, line: line.trim().slice(0, 200) });
+            const item = {
+              file: cleanFile,
+              lineNumber,
+              pattern: pat.name,
+              ruleId: pat.testGaming ? `test-gaming:${pat.name}` : `suppression:${pat.name}`,
+              line: line.trim().slice(0, 200),
+            };
+            suppressionsAdded.push(item);
+            if (pat.testGaming) testGamingAdded.push(item);
           }
         }
       }
     }
-    if (!/<REDACTED>/.test(line)) {
+    if (!/<REDACTED>|\[REDACTED\]/.test(line)) {
       for (const pat of SECRET_PATTERNS) {
         if (pat.re.test(line)) {
-          const k = `sec:${cleanFile}:${pat.name}:${secretsAdded.length}`;
-          seenIssues.add(k);
-          secretsAdded.push({ file: cleanFile, pattern: pat.name, line: "<REDACTED>" });
+          const k = `sec:${cleanFile}:${lineNumber}:${pat.name}`;
+          if (!seenIssues.has(k)) {
+            seenIssues.add(k);
+            secretsAdded.push({
+              file: cleanFile,
+              lineNumber,
+              pattern: pat.name,
+              ruleId: `secret:${pat.name}`,
+              line: "<REDACTED>",
+            });
+          }
         }
       }
     }
     if (line.includes("\uFFFD")) {
-      const k = `enc:${cleanFile}:${line.trim().slice(0, 80)}`;
+      const k = `enc:${cleanFile}:${lineNumber}:${line.trim().slice(0, 80)}`;
       if (!seenIssues.has(k)) {
         seenIssues.add(k);
-        encodingIssues.push({ file: cleanFile, pattern: "utf8_replacement_char", line: line.trim().slice(0, 200) });
+        encodingIssues.push({
+          file: cleanFile,
+          lineNumber,
+          pattern: "utf8_replacement_char",
+          ruleId: "encoding:utf8_replacement_char",
+          line: line.trim().slice(0, 200),
+        });
       }
     }
   };
@@ -1446,7 +2479,9 @@ function cmdGateTamperDiff(args) {
       const st = fs.statSync(absFile);
       if (st.isFile() && st.size <= 512 * 1024) {
         const text = fs.readFileSync(absFile, "utf8");
-        if (!text.includes("\0")) text.split(/\r?\n/).forEach((l) => scanAddedLine(rel, l));
+        if (!text.includes("\0")) {
+          text.split(/\r?\n/).forEach((l, idx) => scanAddedLine(rel, l, idx + 1));
+        }
       }
     } catch {}
   };
@@ -1461,23 +2496,38 @@ function cmdGateTamperDiff(args) {
     const gateFilesTouched = [];
     const testFilesAdded = [];
     for (const rel of walkNonGitFiles(repoRoot)) {
-      if (isHardGateConfigPath(rel)) gateFilesTouched.push(rel);
-      else if (isPureTestFilePath(rel)) testFilesAdded.push(rel);
+      const gateInfo = isProtectedGateOrRiskPath(rel, repoRoot);
+      if (gateInfo?.protected) {
+        gateFilesTouched.push(rel);
+        recordGateRuleHit(rel, gateInfo.ruleId);
+      } else if (isPureTestFilePath(rel)) {
+        testFilesAdded.push(rel);
+      }
       scanTextFile(rel);
     }
     gateFilesTouched.sort();
     testFilesAdded.sort();
+    const requiresCountersign =
+      gateFilesTouched.length > 0 ||
+      suppressionsAdded.length > 0 ||
+      testGamingAdded.length > 0 ||
+      secretsAdded.length > 0 ||
+      encodingIssues.length > 0;
     console.log(JSON.stringify({
       ok: true,
       nonGit: true,
       repoRoot,
       mode: "working-tree",
       gateFilesTouched,
+      gateRuleHits,
       testFilesAdded,
       suppressionsAdded,
+      testGamingAdded,
+      packageScriptsTouched,
+      unlockedDependencies,
       secretsAdded,
       encodingIssues,
-      requiresCountersign: gateFilesTouched.length > 0 || suppressionsAdded.length > 0 || secretsAdded.length > 0 || encodingIssues.length > 0,
+      requiresCountersign,
     }, null, 2));
     return;
   }
@@ -1488,17 +2538,22 @@ function cmdGateTamperDiff(args) {
 
   const gateFilesSet = new Set();
   const testAddedSet = new Set();
+  const changedFilesMap = new Map();
 
   const classifyFileStatus = (file, status) => {
     const norm = file.replace(/\\/g, "/");
-    if (isHardGateConfigPath(norm)) {
+    changedFilesMap.set(norm, status);
+    const gateInfo = isProtectedGateOrRiskPath(norm, repoRoot);
+    if (gateInfo?.protected) {
       gateFilesSet.add(norm);
+      recordGateRuleHit(norm, gateInfo.ruleId);
     } else if (isPureTestFilePath(norm)) {
       if (status === "A" || status === "?") {
         if (!gateFilesSet.has(norm)) testAddedSet.add(norm);
       } else {
         testAddedSet.delete(norm);
         gateFilesSet.add(norm);
+        recordGateRuleHit(norm, "gate:existing-test-modified");
       }
     }
   };
@@ -1506,6 +2561,7 @@ function cmdGateTamperDiff(args) {
   const scanDiffText = (diffText) => {
     let currentFile = null;
     let inHunk = false;
+    let newLineNum = 1;
     for (const line of String(diffText || "").split(/\r?\n/)) {
       if (line.startsWith("diff --git ")) { inHunk = false; continue; }
       if (line.startsWith("+++ ")) {
@@ -1515,16 +2571,33 @@ function cmdGateTamperDiff(args) {
         continue;
       }
       if (line.startsWith("--- ")) { inHunk = false; continue; }
-      if (line.startsWith("@@ ")) { inHunk = true; continue; }
-      if (inHunk && line.startsWith("+") && currentFile) scanAddedLine(currentFile, line.slice(1));
+      if (line.startsWith("@@ ")) {
+        inHunk = true;
+        const m = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+        newLineNum = m ? Number(m[1]) || 1 : 1;
+        continue;
+      }
+      if (!inHunk) continue;
+      if (line.startsWith("+") && !line.startsWith("+++")) {
+        if (currentFile) scanAddedLine(currentFile, line.slice(1), newLineNum);
+        newLineNum += 1;
+      } else if (line.startsWith("-") && !line.startsWith("---")) {
+        // 删除行不递增新文件行号
+      } else if (line.startsWith(" ")) {
+        newLineNum += 1;
+      }
     }
   };
+
+  let compareBaseRef = null;
+  let compareHeadRef = null;
 
   if (useWorkingTree) {
     let hasHeadCommit = false;
     try { execFileSync("git", ["-C", repoRoot, "rev-parse", "--verify", "HEAD"], { stdio: ["ignore", "pipe", "ignore"] }); hasHeadCommit = true; } catch {}
 
     if (hasHeadCommit) {
+      compareBaseRef = "HEAD";
       const statusOut = execFileSync("git", ["-C", repoRoot, "-c", "core.quotepath=false", "diff", "--name-status", "-z", "HEAD"], { encoding: "utf8" });
       for (const entry of parseNameStatusZ(statusOut)) classifyFileStatus(entry.file, entry.status);
       scanDiffText(execFileSync("git", ["-C", repoRoot, "-c", "core.quotepath=false", "diff", "-U0", "HEAD"], { encoding: "utf8", maxBuffer: 20 * 1024 * 1024 }));
@@ -1544,11 +2617,13 @@ function cmdGateTamperDiff(args) {
       scanTextFile(rel);
     }
   } else {
+    compareBaseRef = hasBase ? flags.base.trim() : `${flags.head.trim()}~1`;
+    compareHeadRef = hasHead ? flags.head.trim() : "HEAD";
     const range = hasBase && hasHead ? `${flags.base.trim()}..${flags.head.trim()}` : hasBase ? `${flags.base.trim()}..HEAD` : `${flags.head.trim()}~1..${flags.head.trim()}`;
     let useRootShow = false;
     if (!hasBase && hasHead) {
       try { execFileSync("git", ["-C", repoRoot, "rev-parse", "--verify", `${flags.head.trim()}~1`], { stdio: ["ignore", "pipe", "ignore"] }); }
-      catch { useRootShow = true; }
+      catch { useRootShow = true; compareBaseRef = null; }
     }
     const statusArgs = useRootShow
       ? ["-c", "core.quotepath=false", "show", "--format=", "--name-status", "-z", flags.head.trim()]
@@ -1562,18 +2637,100 @@ function cmdGateTamperDiff(args) {
     scanDiffText(execFileSync("git", ["-C", repoRoot, ...diffArgs], { encoding: "utf8", maxBuffer: 20 * 1024 * 1024 }));
   }
 
+  // 检测 package.json 测试/门禁脚本篡改与无锁新增依赖
+  const anyLockfileChanged = [...changedFilesMap.keys()].some((f) => LOCKFILE_NAMES.has(path.posix.basename(f)));
+  for (const [changedFile, stCode] of changedFilesMap.entries()) {
+    if (path.posix.basename(changedFile) !== "package.json" || stCode === "D") continue;
+    const oldPkg = compareBaseRef ? readGitBlobJson(repoRoot, compareBaseRef, changedFile) : null;
+    const newPkg = useWorkingTree ? readWorktreeJson(repoRoot, changedFile) : readGitBlobJson(repoRoot, compareHeadRef, changedFile);
+    if (!newPkg || typeof newPkg !== "object") continue;
+
+    const oldScripts = oldPkg?.scripts && typeof oldPkg.scripts === "object" ? oldPkg.scripts : {};
+    const newScripts = newPkg?.scripts && typeof newPkg.scripts === "object" ? newPkg.scripts : {};
+
+    if (oldPkg) {
+      for (const sk of GATE_SCRIPT_KEYS) {
+        const beforeVal = oldScripts[sk] ?? null;
+        const afterVal = newScripts[sk] ?? null;
+        if (beforeVal !== afterVal) {
+          gateFilesSet.add(changedFile);
+          recordGateRuleHit(changedFile, `gate:package-script:${sk}`);
+          packageScriptsTouched.push({
+            file: changedFile,
+            script: sk,
+            before: beforeVal,
+            after: afterVal,
+            ruleId: `gate:package-script:${sk}`,
+          });
+        }
+      }
+    } else {
+      for (const sk of GATE_SCRIPT_KEYS) {
+        const afterVal = typeof newScripts[sk] === "string" ? newScripts[sk].trim() : "";
+        if (afterVal && /^(?:true|exit\s+0|echo\b.*)$/i.test(afterVal)) {
+          gateFilesSet.add(changedFile);
+          recordGateRuleHit(changedFile, `gate:fake-package-script:${sk}`);
+          packageScriptsTouched.push({
+            file: changedFile,
+            script: sk,
+            before: null,
+            after: afterVal,
+            ruleId: `gate:fake-package-script:${sk}`,
+          });
+        }
+      }
+    }
+
+    const oldDeps = { ...(oldPkg?.dependencies || {}), ...(oldPkg?.devDependencies || {}), ...(oldPkg?.optionalDependencies || {}) };
+    const newDeps = { ...(newPkg?.dependencies || {}), ...(newPkg?.devDependencies || {}), ...(newPkg?.optionalDependencies || {}) };
+    const addedPkgs = Object.keys(newDeps).filter((dep) => !(dep in oldDeps));
+    if (addedPkgs.length > 0 && !anyLockfileChanged) {
+      const pkgDirRel = path.posix.dirname(changedFile);
+      if (oldPkg || repoHasAnyLockfile(repoRoot, pkgDirRel) || !useWorkingTree) {
+        unlockedDependencies.push({
+          file: changedFile,
+          packages: addedPkgs,
+          ruleId: "gate:unlocked-dependency",
+        });
+      }
+    }
+  }
+
   const gateFilesTouched = [...gateFilesSet].sort();
   const testFilesAdded = [...testAddedSet].sort();
+  const requiresCountersign =
+    gateFilesTouched.length > 0 ||
+    suppressionsAdded.length > 0 ||
+    testGamingAdded.length > 0 ||
+    packageScriptsTouched.length > 0 ||
+    unlockedDependencies.length > 0 ||
+    secretsAdded.length > 0 ||
+    encodingIssues.length > 0;
+
+  if (typeof flags.bus === "string" && flags.bus.trim()) {
+    appendBusEvent(flags.bus.trim(), {
+      type: "gate_tamper_diff",
+      mode: useWorkingTree ? "working-tree" : "range",
+      requiresCountersign,
+      gateFilesCount: gateFilesTouched.length,
+      suppressionsCount: suppressionsAdded.length,
+    });
+  }
+
   console.log(JSON.stringify({
     ok: true,
     repoRoot,
     mode: useWorkingTree ? "working-tree" : "range",
     gateFilesTouched,
+    gateRuleHits,
     testFilesAdded,
     suppressionsAdded,
+    testGamingAdded,
+    packageScriptsTouched,
+    unlockedDependencies,
     secretsAdded,
     encodingIssues,
-    requiresCountersign: gateFilesTouched.length > 0 || suppressionsAdded.length > 0 || secretsAdded.length > 0 || encodingIssues.length > 0,
+    requiresCountersign,
   }, null, 2));
 }
 
@@ -1712,7 +2869,8 @@ function extractSlotRawModel(pref) {
   return pref.model || pref.modelHint || pref.swarmModel || "";
 }
 
-function buildStandaloneResolved(harness, surface, role) {
+function buildStandaloneResolved(harness, surface, role, extra = {}) {
+  const isAdv = mapRoleToSlotName(role) === "adversary";
   return {
     harness,
     surface,
@@ -1720,8 +2878,10 @@ function buildStandaloneResolved(harness, surface, role) {
     effort: "medium",
     model: harness === "antigravity" ? "inherit" : null,
     standalone: true,
+    singleFamilyDegraded: isAdv,
     ...(harness === "pi" ? { subagentArgs: {} } : {}),
     ...(harness === "t3" ? { delegateTarget: null } : {}),
+    ...extra,
   };
 }
 
@@ -1736,8 +2896,35 @@ function enforceOptionsEffortFloor(rawOptions) {
   return out;
 }
 
+function prepareBriefForResolvedModel({ targetBusDir, role, repoRoot, unitId }) {
+  if (!targetBusDir || !fs.existsSync(targetBusDir)) return null;
+  let effectiveRepo = repoRoot;
+  let matchedUnit = null;
+  const sp = path.join(targetBusDir, "state.json");
+  if (fs.existsSync(sp)) {
+    try {
+      const st = JSON.parse(fs.readFileSync(sp, "utf8"));
+      if (!effectiveRepo && st.repoRoot) effectiveRepo = st.repoRoot;
+      if (unitId && Array.isArray(st.units)) {
+        matchedUnit = st.units.find((u) => u && String(u.id) === String(unitId)) || null;
+      }
+    } catch {}
+  }
+  const { text, expectedReturn } = assembleRoleBrief({
+    role,
+    repoRoot: effectiveRepo || undefined,
+    busDir: targetBusDir,
+    unit: matchedUnit,
+  });
+  const artDir = path.join(targetBusDir, "artifacts");
+  fs.mkdirSync(artDir, { recursive: true });
+  const briefFile = path.join(artDir, `role-brief-${sanitizeSlug(role)}.md`);
+  fs.writeFileSync(briefFile, `${text}\n`, "utf8");
+  return { briefFile, expectedReturn };
+}
+
 function cmdResolveModel(args) {
-  const { flags } = parseFlags(args);
+  const { flags } = parseCommandFlags("resolve-model", args);
   if (flags.help) { usage(); return; }
   const harness = normalizeHarnessName(flags.harness || detectActiveHarness());
   const defaultSurface =
@@ -1753,14 +2940,79 @@ function cmdResolveModel(args) {
   const configPath = typeof flags.config === "string" ? flags.config : process.env.ZEE_CONFIG_PATH?.trim() || DEFAULT_CONFIG;
   const allowStandalone = Boolean(flags["allow-standalone"]);
   const ignoreCooldown = Boolean(flags["ignore-cooldown"]);
+  const isDryRun = Boolean(flags.dry);
+  const ignoreBudget = Boolean(flags["ignore-budget"]);
+  const delegateId = typeof flags["delegate-id"] === "string" && flags["delegate-id"].trim() ? flags["delegate-id"].trim() : "";
+  const explicitRepo = typeof flags.repo === "string" && flags.repo.trim() ? path.resolve(flags.repo.trim()) : "";
+  const unitId = typeof flags.unit === "string" && flags.unit.trim() ? flags.unit.trim() : "";
+
+  let targetBusDir = null;
+  if (typeof flags.bus === "string" && flags.bus.trim()) {
+    targetBusDir = path.resolve(flags.bus.trim());
+  } else if (explicitRepo) {
+    const activeRuns = findActiveRunsForRepo(explicitRepo);
+    const hit =
+      activeRuns.find((r) => ["running", "in_progress"].includes(String(r.state?.status || "").toLowerCase())) ||
+      activeRuns[0] ||
+      null;
+    if (hit) targetBusDir = hit.busDir;
+  }
+
+  const hasBusState = Boolean(targetBusDir && fs.existsSync(path.join(targetBusDir, "state.json")));
+  if (hasBusState && !isDryRun && !ignoreBudget) {
+    const preBudget = checkBudgetGate(targetBusDir, { delegateId });
+    if (!preBudget.allowed) {
+      appendBusEvent(targetBusDir, {
+        type: "budget_blocked",
+        source: "resolve-model",
+        role,
+        harness,
+        delegateId: delegateId || null,
+        reason: preBudget.reason,
+      });
+      console.error(JSON.stringify({ ok: false, code: "BUDGET_EXHAUSTED", error: preBudget.reason, budget: preBudget.metrics }, null, 2));
+      process.exit(1);
+    }
+  }
+
+  const finalizeAndPrint = (payload, standalone = false) => {
+    const briefInfo = targetBusDir ? prepareBriefForResolvedModel({ targetBusDir, role, repoRoot: explicitRepo, unitId }) : null;
+    let postBudget = null;
+    if (hasBusState && !isDryRun && !ignoreBudget) {
+      recordDispatchInState(targetBusDir, delegateId);
+      postBudget = checkBudgetGate(targetBusDir);
+      appendBusEvent(targetBusDir, {
+        type: "resolve_model",
+        role,
+        harness,
+        surface,
+        standalone,
+        singleFamilyDegraded: Boolean(payload.resolved?.singleFamilyDegraded),
+        delegateId: delegateId || null,
+        delegatesDispatched: postBudget.metrics.delegatesDispatched,
+      });
+    }
+    if (briefInfo && payload.resolved) {
+      payload.resolved.briefFile = briefInfo.briefFile;
+      payload.resolved.expectedReturn = briefInfo.expectedReturn;
+    }
+    const out = {
+      ...payload,
+      ...(briefInfo ? { briefFile: briefInfo.briefFile, expectedReturn: briefInfo.expectedReturn } : {}),
+      ...(postBudget ? { budget: postBudget.metrics, ...(postBudget.warning ? { budgetWarning: postBudget.reason } : {}) } : {}),
+    };
+    console.log(JSON.stringify(out, null, 2));
+  };
+
   const authorFamilyRaw = typeof flags["author-family"] === "string" ? flags["author-family"].trim() : "";
-  const authorFam = authorFamilyRaw ? extractModelFamily(authorFamilyRaw) : "";
   const targetSlotName = mapRoleToSlotName(role);
-  const needsCrossFamily = Boolean(authorFam && targetSlotName === "adversary");
 
   if (!fs.existsSync(configPath)) {
     if (allowStandalone) {
-      console.log(JSON.stringify({ ok: true, standalone: true, configPath, resolved: buildStandaloneResolved(harness, surface, role) }, null, 2));
+      finalizeAndPrint(
+        { ok: true, standalone: true, configPath, resolved: buildStandaloneResolved(harness, surface, role) },
+        true,
+      );
       return;
     }
     console.log(JSON.stringify({ ok: false, error: `未找到配置文件：${configPath}`, configPath }, null, 2));
@@ -1774,13 +3026,16 @@ function cmdResolveModel(args) {
   const { slotName, slot, missingForHarness, source } = getSlotFromConfig(cfg, role, harness);
   if (!slot) {
     if (missingForHarness && allowStandalone) {
-      console.log(JSON.stringify({
-        ok: true,
-        standalone: true,
-        configPath,
-        reason: `配置中未定义当前宿主 (${harness}) 的模型绑定，已降级为单兵模式`,
-        resolved: buildStandaloneResolved(harness, surface, role),
-      }, null, 2));
+      finalizeAndPrint(
+        {
+          ok: true,
+          standalone: true,
+          configPath,
+          reason: `配置中未定义当前宿主 (${harness}) 的模型绑定，已降级为单兵模式`,
+          resolved: buildStandaloneResolved(harness, surface, role),
+        },
+        true,
+      );
       return;
     }
     if (missingForHarness) {
@@ -1797,6 +3052,27 @@ function cmdResolveModel(args) {
     process.exit(1);
   }
 
+  // P0-3: adversary 槽位缺省 --author-family 时自动推导默认作者家族
+  const getCandidateFamily = (spec, bind) =>
+    source === "harnesses"
+      ? bind?.family || spec?.family || extractModelFamily(bind?.model || spec?.swarmModel || spec?.modelHint || "")
+      : bind?.family || extractModelFamily(bind?.model || "") || spec?.family || extractModelFamily(spec?.modelHint || "");
+
+  let workhorsePreferFamily = "";
+  const whInfo = getSlotFromConfig(cfg, "workhorse", harness);
+  if (whInfo?.slot) {
+    const whSpec = whInfo.slot.prefer || whInfo.slot;
+    const whBind = extractBindingPair(whSpec, harness) || extractBindingPair(whInfo.slot, harness)?.prefer || extractBindingPair(whInfo.slot, harness);
+    workhorsePreferFamily = getCandidateFamily(whSpec, whBind) || "";
+  }
+
+  let authorFam = authorFamilyRaw ? extractModelFamily(authorFamilyRaw) : "";
+  if (!authorFam && targetSlotName === "adversary") {
+    const piEnvModel = typeof process.env.PI_MODEL === "string" && process.env.PI_MODEL.trim() ? extractModelFamily(process.env.PI_MODEL) : "";
+    authorFam = piEnvModel || (harness === "antigravity" ? "gemini" : workhorsePreferFamily);
+  }
+  const needsCrossFamily = Boolean(authorFam && targetSlotName === "adversary");
+
   let activeSpec = slot?.prefer || slot;
   let activeBinding = extractBindingPair(activeSpec, harness) || extractBindingPair(slot, harness)?.prefer || extractBindingPair(slot, harness);
   let cooldownFallback = null;
@@ -1805,11 +3081,6 @@ function cmdResolveModel(args) {
 
   const hsForSingle = getHarnessSection(cfg, harness);
   const allowSingleFamily = Boolean(hsForSingle?.section?.singleFamily || cfg?.singleFamily || harness === "antigravity");
-
-  const getCandidateFamily = (spec, bind) =>
-    source === "harnesses"
-      ? bind?.family || spec?.family || extractModelFamily(bind?.model || spec?.swarmModel || spec?.modelHint || "")
-      : bind?.family || extractModelFamily(bind?.model || "") || spec?.family || extractModelFamily(spec?.modelHint || "");
 
   const initialModelRef = activeBinding?.model || activeSpec?.modelHint || activeSpec?.model || activeSpec?.swarmModel || "";
   const initialFam = getCandidateFamily(activeSpec, activeBinding);
@@ -1895,6 +3166,7 @@ function cmdResolveModel(args) {
   const effectiveRawModel = activeBinding?.model || activeSpec?.model || activeSpec?.modelHint || "";
   const hasExplicitSwarmModel = Boolean(harness === "antigravity" && (activeBinding?.swarmModel || activeSpec?.swarmModel));
   if (isParentAlias(effectiveRawModel) && !hasExplicitSwarmModel) {
+    const aliasSingleDegraded = targetSlotName === "adversary";
     let resolvedAlias;
     if (harness === "antigravity") {
       resolvedAlias = {
@@ -1907,6 +3179,7 @@ function cmdResolveModel(args) {
         effectiveEffort: effort,
         binding: null,
         fallbackOn429: "inherit",
+        singleFamilyDegraded: aliasSingleDegraded,
       };
     } else if (harness === "t3") {
       resolvedAlias = {
@@ -1920,6 +3193,7 @@ function cmdResolveModel(args) {
         binding: null,
         delegateTarget: null,
         backup: slot?.backup || null,
+        singleFamilyDegraded: aliasSingleDegraded,
       };
     } else {
       resolvedAlias = {
@@ -1933,9 +3207,10 @@ function cmdResolveModel(args) {
         binding: null,
         ...(harness === "pi" ? { subagentArgs: { thinkingLevel: effort } } : {}),
         backup: slot?.backup || null,
+        singleFamilyDegraded: aliasSingleDegraded,
       };
     }
-    console.log(JSON.stringify({ ok: true, resolved: resolvedAlias }, null, 2));
+    finalizeAndPrint({ ok: true, resolved: resolvedAlias }, false);
     return;
   }
 
@@ -1943,6 +3218,11 @@ function cmdResolveModel(args) {
     source === "harnesses"
       ? activeBinding?.family || activeSpec?.family || extractModelFamily(activeBinding?.model || activeSpec?.swarmModel || activeSpec?.modelHint || "")
       : activeBinding?.family || extractModelFamily(activeBinding?.model || "") || activeSpec?.family || extractModelFamily(activeSpec?.modelHint || "");
+
+  const singleFamilyDegraded = Boolean(
+    targetSlotName === "adversary" &&
+      (allowSingleFamily && (!resolvedFamily || (authorFam && resolvedFamily === authorFam))),
+  );
 
   let resolved;
   if (harness === "antigravity") {
@@ -1957,6 +3237,8 @@ function cmdResolveModel(args) {
       effectiveEffort: effort,
       binding: activeBinding,
       fallbackOn429: "inherit",
+      singleFamilyDegraded,
+      ...(authorFam && targetSlotName === "adversary" ? { effectiveAuthorFamily: authorFam } : {}),
       ...(cooldownFallback ? { cooldownFallback } : {}),
       ...(crossFamilyFallback ? { crossFamilyFallback } : {}),
       ...(cooldownWarning ? { cooldownWarning } : {}),
@@ -1979,6 +3261,8 @@ function cmdResolveModel(args) {
       binding: activeBinding,
       delegateTarget,
       backup: slot?.backup || null,
+      singleFamilyDegraded,
+      ...(authorFam && targetSlotName === "adversary" ? { effectiveAuthorFamily: authorFam } : {}),
       ...(cooldownFallback ? { cooldownFallback } : {}),
       ...(crossFamilyFallback ? { crossFamilyFallback } : {}),
       ...(cooldownWarning ? { cooldownWarning } : {}),
@@ -2004,23 +3288,27 @@ function cmdResolveModel(args) {
           }
         : {}),
       backup: slot?.backup || null,
+      singleFamilyDegraded,
+      ...(authorFam && targetSlotName === "adversary" ? { effectiveAuthorFamily: authorFam } : {}),
       ...(cooldownFallback ? { cooldownFallback } : {}),
       ...(crossFamilyFallback ? { crossFamilyFallback } : {}),
       ...(cooldownWarning ? { cooldownWarning } : {}),
     };
   }
 
-  console.log(JSON.stringify({ ok: true, resolved }, null, 2));
+  finalizeAndPrint({ ok: true, resolved }, false);
 }
 
 function cmdProviderHealth(args) {
-  const { flags, positional } = parseFlags(args);
+  const { flags, positional } = parseCommandFlags("provider-health", args);
   if (flags.help) { usage(); return; }
   if (flags.record !== undefined && flags.record !== false) {
     const rawTarget = typeof flags.record === "string" && flags.record.trim() ? flags.record.trim() : String(positional[0] || "").trim();
     if (!rawTarget) {
-      console.error("用法：provider-health --record <provider/model> [--provider <p>] [--kind rate_limit|transient_5xx] [--reason <r>] [--ttl-ms <ms>]");
-      process.exit(1);
+      failInvalidArgs(
+        "provider-health --record 缺少目标模型标识",
+        "用法：provider-health --record <provider/model> [--provider <p>] [--kind rate_limit|transient_5xx] [--reason <r>] [--ttl-ms <ms>]",
+      );
     }
     let provider = typeof flags.provider === "string" && flags.provider.trim() ? flags.provider.trim() : undefined;
     let model = rawTarget;
@@ -2037,6 +3325,7 @@ function cmdProviderHealth(args) {
     const rec = recordModelCooldown(provider, model, {
       kind,
       ...(typeof flags.reason === "string" && flags.reason.trim() ? { reason: flags.reason.trim() } : {}),
+      ...(typeof flags["error-snippet"] === "string" ? { errorSnippet: flags["error-snippet"] } : {}),
       ...(Number.isFinite(ttlMs) && ttlMs > 0 ? { ttlMs } : {}),
     });
     console.log(JSON.stringify({ ok: Boolean(rec), recorded: rec }, null, 2));
@@ -2252,7 +3541,7 @@ function formatRecommendedEntry(entry, roleSlot, harness, targetEffort, ladder) 
 }
 
 async function cmdRecommendModels(args) {
-  const { flags } = parseFlags(args);
+  const { flags } = parseCommandFlags("recommend-models", args);
   if (flags.help) { usage(); return; }
   const harness = normalizeHarnessName(flags.harness || detectActiveHarness());
   const catalog = loadModelsCatalog();
@@ -2670,13 +3959,49 @@ function detectFormalChecks(targetRepo, canDiff) {
   return checks;
 }
 
+function collectSystemicFindingsForRepo(repoRoot, maxCount = 5) {
+  const queuePath = path.join(repoRoot, ".agents", "gardening-queue.jsonl");
+  if (!fs.existsSync(queuePath)) return [];
+  try {
+    const groups = new Map();
+    for (const line of fs.readFileSync(queuePath, "utf8").split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      try {
+        const item = JSON.parse(line);
+        if (!item?.pattern) continue;
+        if (!groups.has(item.pattern)) {
+          groups.set(item.pattern, { pattern: item.pattern, openCount: 0, lastSummary: "", severity: "P2" });
+        }
+        const g = groups.get(item.pattern);
+        if (item.type === "resolved") {
+          g.openCount = 0;
+        } else {
+          g.openCount += 1;
+          g.lastSummary = item.summary || "";
+          if (item.severity === "P1") g.severity = "P1";
+        }
+      } catch {}
+    }
+    return [...groups.values()]
+      .filter((g) => g.openCount >= 3)
+      .map((g) => ({ ...g, systemic: true }))
+      .sort((a, b) => b.openCount - a.openCount || a.pattern.localeCompare(b.pattern))
+      .slice(0, maxCount);
+  } catch {
+    return [];
+  }
+}
+
 function cmdDoctor(args) {
-  const { flags } = parseFlags(args);
+  const { flags, positional } = parseCommandFlags("doctor", args);
   if (flags.help) { usage(); return; }
   const activeHarness = normalizeHarnessName(flags.harness || detectActiveHarness());
   const runtimeProvider = detectRuntimeProvider();
   const configPath = typeof flags.config === "string" ? flags.config : process.env.ZEE_CONFIG_PATH?.trim() || DEFAULT_CONFIG;
-  const targetRepo = typeof flags.repo === "string" && flags.repo.trim() ? path.resolve(flags.repo.trim()) : null;
+  const rawRepo = typeof flags.repo === "string" && flags.repo.trim() ? flags.repo.trim() : positional[0];
+  const targetRepo = rawRepo ? path.resolve(rawRepo) : null;
+  const wantHud = Boolean(flags.hud);
+  const maxWidth = Math.max(36, Number(flags["max-width"]) || 88);
 
   const errors = [];
   const warnings = [];
@@ -2800,6 +4125,29 @@ function cmdDoctor(args) {
           `项目请求 trustLevel=${projectProfile.configuredTrust}，但可验证性护栏未齐，已强制降级为 effectiveTrust=${projectProfile.effectiveTrust}（缺口：${projectProfile.trustGateGaps.join("；")}）。`,
         );
       }
+      const rawActiveRuns = findActiveRunsForRepo(targetRepo, 24 * 60 * 60 * 1000);
+      const activeRuns = rawActiveRuns.slice(0, 3).map(({ state: st, busDir }) => ({
+        slug: st.slug || path.basename(busDir),
+        status: st.status || "unknown",
+        mode: st.mode || "standard",
+        busDir,
+        updatedAt: st.updatedAt || st.createdAt || null,
+        resumeNext: st.resumeNext ?? null,
+        readyParallelBatch: Array.isArray(st.readyParallelBatch) ? st.readyParallelBatch : [],
+        allRemainingBlocked: Boolean(st.allRemainingBlocked),
+        unitsCount: Array.isArray(st.units) ? st.units.length : 0,
+      }));
+      const systemicFindings = collectSystemicFindingsForRepo(targetRepo, 5);
+      const hudSourceRun = rawActiveRuns[0] || null;
+      const hudLines = wantHud
+        ? renderCliHudSnapshot({
+            state: hudSourceRun ? hudSourceRun.state : null,
+            decisions: hudSourceRun ? readDecisionsFromRun(hudSourceRun.busDir, hudSourceRun.state?.slug || "run") : [],
+            events: hudSourceRun ? readEventsFromRun(hudSourceRun.busDir, 10) : [],
+            maxWidth,
+          })
+        : null;
+
       repoStatus = {
         repoRoot: targetRepo,
         isGitRepo: projectProfile.isGitRepo,
@@ -2810,14 +4158,26 @@ function cmdDoctor(args) {
         verifyFeaturesMap: projectProfile.verifyFeaturesMap,
         hasHeadCommit: projectProfile.hasHeadCommit,
         dirtyFilesCount: projectProfile.dirtyFilesCount,
+        activeRuns,
+        systemicFindings,
       };
+      if (hudLines) {
+        repoStatus.hudLines = hudLines;
+      }
     }
   }
 
   const cooldowns = listActiveCooldowns();
   const ok = errors.length === 0 && busWritable;
+  const topActiveRuns = repoStatus?.activeRuns || [];
+  const topSystemicFindings = repoStatus?.systemicFindings || [];
+  let topHudLines = repoStatus?.hudLines || null;
+  if (wantHud && !topHudLines) {
+    topHudLines = renderCliHudSnapshot({ state: null, maxWidth });
+  }
   console.log(JSON.stringify({
     ok,
+    zeeVersion: ZEE_VERSION,
     activeHarness,
     runtimeProvider,
     configPath,
@@ -2830,40 +4190,57 @@ function cmdDoctor(args) {
     warnings,
     repoStatus,
     projectProfile,
+    ...(targetRepo ? { activeRuns: topActiveRuns, systemicFindings: topSystemicFindings } : {}),
+    ...(topHudLines ? { hudLines: topHudLines, hud: topHudLines.join("\n") } : {}),
     providerHealth: { activeCount: cooldowns.length, cooldowns },
   }, null, 2));
   process.exit(ok ? 0 : 1);
 }
 
-try {
-  const [, , cmd, ...rest] = process.argv;
-  switch (cmd) {
-    case "init-run": cmdInitRun(rest); break;
-    case "update-state": await cmdUpdateState(rest); break;
-    case "log-decision": cmdLogDecision(rest); break;
-    case "list-runs": cmdListRuns(rest); break;
-    case "recall": cmdRecall(rest); break;
-    case "finding": cmdFinding(rest); break;
-    case "worktree-create": cmdWorktreeCreate(rest); break;
-    case "cleanup-worktrees": cmdCleanupWorktrees(rest); break;
-    case "sandbox-export": cmdSandboxExport(rest); break;
-    case "sandbox-clean": cmdSandboxClean(rest); break;
-    case "gate-tamper-diff": cmdGateTamperDiff(rest); break;
-    case "recommend-models": await cmdRecommendModels(rest); break;
-    case "resolve-model": cmdResolveModel(rest); break;
-    case "provider-health": cmdProviderHealth(rest); break;
-    case "doctor": cmdDoctor(rest); break;
-    case "--help":
-    case "-h":
-    case "help":
-    case undefined:
-      usage();
-      process.exit(0);
-    default:
-      usage();
-      process.exit(1);
+const isMainCliEntry = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    const selfPath = fs.realpathSync(fileURLToPath(import.meta.url));
+    const argPath = fs.realpathSync(path.resolve(process.argv[1]));
+    return selfPath === argPath;
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
   }
-} catch (err) {
-  console.error(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
-  process.exit(1);
+})();
+
+if (isMainCliEntry) {
+  try {
+    const [, , cmd, ...rest] = process.argv;
+    switch (cmd) {
+      case "init-run": cmdInitRun(rest); break;
+      case "update-state": await cmdUpdateState(rest); break;
+      case "log-decision": cmdLogDecision(rest); break;
+      case "list-runs": cmdListRuns(rest); break;
+      case "recall": cmdRecall(rest); break;
+      case "finding": cmdFinding(rest); break;
+      case "worktree-create": cmdWorktreeCreate(rest); break;
+      case "cleanup-worktrees": cmdCleanupWorktrees(rest); break;
+      case "sandbox-export": cmdSandboxExport(rest); break;
+      case "sandbox-clean": cmdSandboxClean(rest); break;
+      case "gate-tamper-diff": cmdGateTamperDiff(rest); break;
+      case "recommend-models": await cmdRecommendModels(rest); break;
+      case "resolve-model": cmdResolveModel(rest); break;
+      case "provider-health": cmdProviderHealth(rest); break;
+      case "doctor": cmdDoctor(rest); break;
+      case "--help":
+      case "-h":
+      case "help":
+      case undefined:
+        usage();
+        process.exit(0);
+      default:
+        failInvalidArgs(
+          `未知子命令 "${cmd}"`,
+          `支持的 15 个子命令：${Object.keys(SUBCOMMAND_SCHEMAS).join(", ")}`,
+        );
+    }
+  } catch (err) {
+    console.error(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+    process.exit(1);
+  }
 }

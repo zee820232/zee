@@ -159,7 +159,9 @@ test("v5.2.0 Stop Hook 四大边界：严防 null 跨会话劫持、多轮续命
   try {
     // 1. conversationId=null 的夜跑记录，绝不能跨会话劫持带 conversationId 的无关窗口
     const noCid = JSON.parse(
-      execFileSync(process.execPath, [ZEE_TOOL, "init-run", repo, "night-no-cid", "--mode", "night"], { encoding: "utf8" }),
+      execFileSync(process.execPath, [ZEE_TOOL, "init-run", repo, "night-no-cid", "--mode", "night", "--conversation-id", "none"], {
+        encoding: "utf8",
+      }),
     );
     repoRunsParent = path.dirname(noCid.busDir);
     execFileSync(process.execPath, [ZEE_TOOL, "update-state", noCid.busDir, "--status", "running", "--mode", "night"], { encoding: "utf8" });
@@ -271,6 +273,131 @@ test("v5.2.0 Stop Hook 四大边界：严防 null 跨会话劫持、多轮续命
     );
   } finally {
     if (repoRunsParent) fs.rmSync(repoRunsParent, { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("v5.4.0 Stop Hook：ANTIGRAVITY_CONVERSATION_ID 自动绑定、纯日志单次豁免、上限/全阻塞转 handoff 与 planned/门禁单次收口提醒", () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "zee-agy-v54-"));
+  execFileSync("git", ["init", "-q"], { cwd: repo });
+  execFileSync("git", ["config", "user.email", "z@e.c"], { cwd: repo });
+  execFileSync("git", ["config", "user.name", "z"], { cwd: repo });
+  fs.mkdirSync(path.join(repo, ".agents"), { recursive: true });
+  fs.writeFileSync(
+    path.join(repo, ".agents", "zee.project.json"),
+    JSON.stringify({ denyCommands: ["npm publish"], riskPaths: ["src/core-risk.js"] }),
+    "utf8",
+  );
+  fs.mkdirSync(path.join(repo, "src"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "src", "core-risk.js"), "export const v = 1;\n", "utf8");
+  execFileSync("git", ["add", "."], { cwd: repo });
+  execFileSync("git", ["commit", "-qm", "init"], { cwd: repo });
+
+  const autoCid = `agy-auto-${Date.now()}`;
+  let runsParent = "";
+  try {
+    // 1. 未显式传 --conversation-id 时，优先按 ANTIGRAVITY_CONVERSATION_ID（高于 T3CODE_THREAD_ID）自动绑定并唤醒 Stop
+    const initNight = JSON.parse(
+      execFileSync(process.execPath, [ZEE_TOOL, "init-run", repo, "night-auto-cid", "--mode", "night"], {
+        encoding: "utf8",
+        env: { ...process.env, ANTIGRAVITY_CONVERSATION_ID: autoCid, T3CODE_THREAD_ID: "t3-other-thread" },
+      }),
+    );
+    runsParent = path.dirname(initNight.busDir);
+    assert.equal(initNight.conversationId, autoCid);
+
+    execFileSync(
+      process.execPath,
+      [ZEE_TOOL, "update-state", initNight.busDir, "--status", "running", "--unit-upsert", JSON.stringify({ id: "U1", status: "pending" })],
+      { encoding: "utf8", env: { ...process.env, ANTIGRAVITY_CONVERSATION_ID: autoCid } },
+    );
+
+    const stop1 = runHook({
+      hookEventName: "Stop",
+      cwd: repo,
+      conversationId: autoCid,
+      executionNum: 0,
+      fullyIdle: true,
+      continuationActive: false,
+      terminationReason: "NO_TOOL_CALL",
+    });
+    assert.equal(stop1.decision, "continue");
+
+    // 2. 达到 maxContinuations 时原子将 state.json 置为 handoff 并写 events.jsonl，后续 executionNum=0 不再幽灵劫持
+    const stopMax = runHook(
+      {
+        hookEventName: "Stop",
+        cwd: repo,
+        conversationId: autoCid,
+        executionNum: 3,
+        fullyIdle: true,
+        continuationActive: true,
+        terminationReason: "NO_TOOL_CALL",
+      },
+      { env: { ZEE_MAX_NIGHT_CONTINUATIONS: "3" } },
+    );
+    assert.deepEqual(stopMax, {});
+    const afterMaxState = JSON.parse(fs.readFileSync(path.join(initNight.busDir, "state.json"), "utf8"));
+    assert.equal(afterMaxState.status, "handoff");
+    assert.equal(afterMaxState.stopReason, "max_continuations_reached");
+    assert.equal(fs.existsSync(path.join(initNight.busDir, "events.jsonl")), true);
+
+    const afterHandoffTurn = runHook({
+      hookEventName: "Stop",
+      cwd: repo,
+      conversationId: autoCid,
+      executionNum: 0,
+      fullyIdle: true,
+      continuationActive: false,
+      terminationReason: "NO_TOOL_CALL",
+    });
+    assert.deepEqual(afterHandoffTurn, {}, "转入 handoff 后新普通对话回合不得再被幽灵 running 劫持");
+
+    // 3. planned 只读态出现越权脏文件时单次提醒（!continuationActive），同一脏集第二次不再死循环
+    const planCid = `agy-plan-${Date.now()}`;
+    const planInit = JSON.parse(
+      execFileSync(process.execPath, [ZEE_TOOL, "init-run", repo, "plan-guard", "--conversation-id", planCid], { encoding: "utf8" }),
+    );
+    execFileSync(process.execPath, [ZEE_TOOL, "update-state", planInit.busDir, "--status", "planned"], { encoding: "utf8" });
+    fs.writeFileSync(path.join(repo, "src", "illegal-in-plan.js"), "export const bad = true;\n", "utf8");
+
+    const planWarn1 = runHook({
+      hookEventName: "Stop",
+      cwd: repo,
+      conversationId: planCid,
+      fullyIdle: true,
+      continuationActive: false,
+      terminationReason: "NO_TOOL_CALL",
+    });
+    assert.equal(planWarn1.decision, "continue");
+    assert.match(planWarn1.reason, /planned.*illegal-in-plan\.js/);
+
+    const planWarn2 = runHook({
+      hookEventName: "Stop",
+      cwd: repo,
+      conversationId: planCid,
+      fullyIdle: true,
+      continuationActive: false,
+      terminationReason: "NO_TOOL_CALL",
+    });
+    assert.deepEqual(planWarn2, {}, "同一越权脏集仅单次提醒，避免卡死退出");
+    fs.rmSync(path.join(repo, "src", "illegal-in-plan.js"), { force: true });
+
+    // 4. running/completed 收口时检出未会签 riskPaths 或测试聚焦标记单次提醒
+    execFileSync(process.execPath, [ZEE_TOOL, "update-state", planInit.busDir, "--status", "running"], { encoding: "utf8" });
+    fs.writeFileSync(path.join(repo, "src", "core-risk.js"), "export const v = 2;\n", "utf8");
+    const riskWarn = runHook({
+      hookEventName: "Stop",
+      cwd: repo,
+      conversationId: planCid,
+      fullyIdle: true,
+      continuationActive: false,
+      terminationReason: "NO_TOOL_CALL",
+    });
+    assert.equal(riskWarn.decision, "continue");
+    assert.match(riskWarn.reason, /riskPath:src\/core-risk\.js/);
+  } finally {
+    if (runsParent) fs.rmSync(runsParent, { recursive: true, force: true });
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });

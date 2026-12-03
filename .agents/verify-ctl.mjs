@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ZEE_TOOL = path.join(REPO_ROOT, "skills", "zee", "scripts", "zee-tool.mjs");
 const INSTALL_SCRIPT = path.join(REPO_ROOT, "scripts", "install.mjs");
+const BLIND_EVAL_SCRIPT = path.join(REPO_ROOT, "tests", "eval", "blind-eval.mjs");
 const TMP_PREFIX = "zee-verifyctl-";
 
 function collectSourceFiles(dirs, exts) {
@@ -128,6 +129,7 @@ function cmdDoctor(asJson) {
 function cmdRun(asJson) {
   const checks = [
     runSyntaxChecks(),
+    runCmd("eval-calibration", process.execPath, [BLIND_EVAL_SCRIPT, "--self-check"]),
     runCmd("unit-tests", process.execPath, ["--test", "tests/agy-hook.test.mjs", "tests/guard-core.test.mjs", "tests/manifest-and-skills.test.mjs", "tests/pi-extension.test.mjs", "tests/zee-tool.test.mjs"]),
     runCmd("zee-doctor", process.execPath, [ZEE_TOOL, "doctor", "--repo", REPO_ROOT]),
     runCmd("install-dry-run", process.execPath, [INSTALL_SCRIPT, "--target", "skills", "--dry-run"]),

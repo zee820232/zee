@@ -1,6 +1,6 @@
 ---
 name: zee-night
-description: Zee 过夜无人值守循环：校验项目可验证性与基线、多单元自动推进、两败停损与中文晨报汇总
+description: Zee 过夜无人值守循环：校验项目可验证性与基线、多单元自动推进、两败停损与中文晨报汇总。仅在用户显式调用 /zee-night 时激活。
 disable-model-invocation: true
 ---
 

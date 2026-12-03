@@ -17,6 +17,12 @@ import {
   stripHeredocBodies,
   tokenizeShell,
 } from "../skills/zee/scripts/lib/guard-core.mjs";
+import {
+  repoKeyCandidates,
+  repoKeyFor,
+  resolveGitRoot,
+  resolveRealPath,
+} from "../skills/zee/scripts/lib/repo-utils.mjs";
 
 function makeTempRepo() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "zee-guard-test-"));
@@ -50,6 +56,9 @@ test("isWriteAllowedUnderGate 与 isReadOnlyRoleWriteAllowed 精准守卫规划/
     assert.equal(isWriteAllowedUnderGate(path.join(repo, "plan.md"), subDir, "plan"), true);
     assert.equal(isWriteAllowedUnderGate(path.join(repo, ".agents", "gardening-queue.jsonl"), subDir, "review"), true);
     assert.equal(isWriteAllowedUnderGate(path.join(subDir, "src", "index.ts"), subDir, "plan"), false);
+    // 即使仓库本身位于 os.tmpdir()/zee-*，从子目录写仓根越权源码也绝不能被误放行为临时目录
+    assert.equal(isAllowedZeeTmpPath(path.join(repo, "src", "evil.ts"), subDir), false);
+    assert.equal(isWriteAllowedUnderGate(path.join(repo, "src", "evil.ts"), subDir, "plan"), false);
 
     const busFile = path.join(RUNS_ROOT, "sample-run", "artifacts", "report.md");
     assert.equal(isReadOnlyRoleWriteAllowed(busFile, repo), true);
@@ -183,4 +192,54 @@ test("extractModelFamily 与 enforcePiRoleTools 行为准确", () => {
   assert.deepEqual(enforcePiRoleTools("reviewer", ["read", "write", "edit", "grep"]), ["read", "write", "grep"]);
   assert.deepEqual(enforcePiRoleTools("reviewer", ["edit"]), ["read", "grep", "find", "ls", "bash", "write"]);
   assert.deepEqual(enforcePiRoleTools("coder", ["read", "write", "edit", "bash"]), ["read", "write", "edit", "bash"]);
+});
+
+test("软链路径归一化：repoKeyFor / resolveGitRoot / isWriteAllowedUnderGate 在符号链接工作区下保持一致", () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "zee-symlink-test-"));
+  const realRepo = path.join(base, "real-app");
+  const linkRepo = path.join(base, "alias-link");
+  try {
+    const subDir = path.join(realRepo, "packages", "web");
+    fs.mkdirSync(subDir, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: realRepo });
+    fs.symlinkSync(realRepo, linkRepo, process.platform === "win32" ? "junction" : "dir");
+
+    const linkSubDir = path.join(linkRepo, "packages", "web");
+    assert.equal(resolveRealPath(linkRepo), resolveRealPath(realRepo));
+    assert.equal(
+      resolveRealPath(path.join(linkRepo, "docs", "plans", "not-created-yet.md")),
+      path.join(resolveRealPath(realRepo), "docs", "plans", "not-created-yet.md"),
+    );
+
+    // 软链仓根与子目录 resolveGitRoot 的 repoKey 严格一致，避免总线哈希分裂
+    const gitRootFromLinkSub = resolveGitRoot(linkSubDir);
+    assert.equal(gitRootFromLinkSub, resolveRealPath(realRepo));
+    assert.equal(repoKeyFor(linkRepo), repoKeyFor(realRepo));
+    assert.equal(repoKeyFor(linkRepo), repoKeyFor(gitRootFromLinkSub));
+    // 候选 key 保留逻辑路径 legacy key 作为历史总线兼容兜底
+    const candidates = repoKeyCandidates(linkRepo);
+    assert.equal(candidates[0], repoKeyFor(realRepo));
+    assert.ok(candidates.length >= 2, "软链路径候选集应保留逻辑路径兜底 key");
+
+    // 通过软链路径执行 plan/review 白名单校验，含尚待新建的目标文件
+    assert.equal(isWriteAllowedUnderGate("docs/plans/arch.md", linkRepo, "plan"), true);
+    assert.equal(isWriteAllowedUnderGate("plan.md", linkRepo, "plan"), true);
+    assert.equal(isWriteAllowedUnderGate(".agents/gardening-queue.jsonl", linkRepo, "review"), true);
+    assert.equal(isWriteAllowedUnderGate("src/index.ts", linkRepo, "plan"), false);
+    assert.equal(isWriteAllowedUnderGate(path.join(linkRepo, "src", "evil.ts"), linkSubDir, "plan"), false);
+
+    // 白名单文件名若本身是指向非白名单源码的符号链接，应按真实目标拒绝逃逸
+    fs.mkdirSync(path.join(realRepo, "src"), { recursive: true });
+    const secretSrc = path.join(realRepo, "src", "secret.ts");
+    fs.writeFileSync(secretSrc, "export const x = 1;\n", "utf8");
+    const fakePlanLink = path.join(realRepo, "plan.md");
+    try {
+      fs.symlinkSync(secretSrc, fakePlanLink);
+      assert.equal(isWriteAllowedUnderGate("plan.md", linkRepo, "plan"), false);
+    } catch (err) {
+      if (process.platform !== "win32" || !["EPERM", "EACCES"].includes(err?.code)) throw err;
+    }
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
 });

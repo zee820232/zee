@@ -13,7 +13,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { resolveGitRoot } from "./repo-utils.mjs";
+import { resolveGitRoot, resolveRealPath } from "./repo-utils.mjs";
 
 export const RUNS_ROOT = path.join(os.homedir(), ".local", "state", "zee", "runs");
 
@@ -83,7 +83,7 @@ function looksLikeWindowsPathPrefix(str) {
 }
 
 function normalizeForPathCompare(targetPath) {
-  const resolved = path.resolve(targetPath);
+  const resolved = resolveRealPath(targetPath);
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
@@ -125,7 +125,11 @@ export function isWithinDir(targetPath, parentDir) {
 export function isAllowedZeeTmpPath(targetPath, repoCwd = "") {
   if (!targetPath) return false;
   const resolved = path.resolve(targetPath);
-  if (repoCwd && isWithinDir(resolved, repoCwd)) return false;
+  if (repoCwd) {
+    if (isWithinDir(resolved, repoCwd)) return false;
+    const repoRoot = resolveGitRoot(repoCwd);
+    if (repoRoot && isWithinDir(resolved, repoRoot)) return false;
+  }
 
   const tmpRoots = new Set([
     "/tmp",
@@ -168,13 +172,13 @@ export function isReadOnlyRoleWriteAllowed(rawPath, cwd, extraAllowedDirs = []) 
 export function isWriteAllowedUnderGate(rawPath, cwd, gateMode, extraAllowedDirs = []) {
   if (!rawPath) return false;
   const effectiveCwd = cwd || process.cwd();
-  const target = normalizeToolPath(rawPath, effectiveCwd);
+  const target = resolveRealPath(normalizeToolPath(rawPath, effectiveCwd));
 
   if (isWithinDir(target, RUNS_ROOT)) return true;
   if (isAllowedZeeTmpPath(target, effectiveCwd)) return true;
   if (extraAllowedDirs.some((dir) => Boolean(dir && isWithinDir(target, dir)))) return true;
 
-  const repoRoot = resolveGitRoot(effectiveCwd) || path.resolve(effectiveCwd);
+  const repoRoot = resolveGitRoot(effectiveCwd) || resolveRealPath(effectiveCwd);
   const docsDir = path.join(repoRoot, "docs");
 
   if ((gateMode === "plan" || gateMode === "review") && pathsEqual(target, path.join(repoRoot, ".agents", "gardening-queue.jsonl"))) {

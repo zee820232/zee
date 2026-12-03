@@ -37,33 +37,63 @@ export function sanitizeSlug(s) {
   return cleaned;
 }
 
-export function normalizeRepoPathForKey(repoPath) {
-  const absRepo = path.resolve(repoPath);
-  if (process.platform === "win32") {
-    return absRepo.toLowerCase();
+export function resolveRealPath(targetPath) {
+  const abs = path.resolve(String(targetPath || ""));
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    // 目标叶子尚未创建时，向上定位最近已存在祖先解析符号链接后再拼回尾部
+    const tail = [];
+    let cur = abs;
+    while (true) {
+      const parent = path.dirname(cur);
+      if (parent === cur) return abs;
+      tail.push(path.basename(cur));
+      cur = parent;
+      try {
+        const realAncestor = fs.realpathSync(cur);
+        return path.join(realAncestor, ...tail.reverse());
+      } catch {}
+    }
   }
-  return absRepo;
+}
+
+export function normalizeRepoPathForKey(repoPath) {
+  const realRepo = resolveRealPath(repoPath);
+  if (process.platform === "win32") {
+    return realRepo.toLowerCase();
+  }
+  return realRepo;
 }
 
 export function repoKeyFor(repoPath) {
-  const absRepo = path.resolve(repoPath);
-  const canonical = normalizeRepoPathForKey(absRepo);
+  const realRepo = resolveRealPath(repoPath);
+  const canonical = normalizeRepoPathForKey(realRepo);
   const hash = crypto.createHash("sha256").update(canonical).digest("hex").slice(0, 8);
-  return `${sanitizeSlug(path.basename(absRepo))}-${hash}`;
+  return `${sanitizeSlug(path.basename(realRepo))}-${hash}`;
 }
 
 export function repoKeyCandidates(repoPath) {
   const absRepo = path.resolve(repoPath);
-  const canonicalKey = repoKeyFor(absRepo);
+  const realRepo = resolveRealPath(absRepo);
+  const canonicalKey = repoKeyFor(realRepo);
   const keys = [canonicalKey];
+  if (absRepo !== realRepo) {
+    const logicalNorm = process.platform === "win32" ? absRepo.toLowerCase() : absRepo;
+    const logicalHash = crypto.createHash("sha256").update(logicalNorm).digest("hex").slice(0, 8);
+    const logicalKey = `${sanitizeSlug(path.basename(absRepo))}-${logicalHash}`;
+    if (!keys.includes(logicalKey)) keys.push(logicalKey);
+  }
   if (process.platform === "win32") {
-    const legacyHash = crypto.createHash("sha256").update(absRepo).digest("hex").slice(0, 8);
-    const legacyKey = `${sanitizeSlug(path.basename(absRepo))}-${legacyHash}`;
-    if (!keys.includes(legacyKey)) keys.push(legacyKey);
-    const upperDrive = absRepo.replace(/^[a-z]:/, (m) => m.toUpperCase());
-    const upperHash = crypto.createHash("sha256").update(upperDrive).digest("hex").slice(0, 8);
-    const upperKey = `${sanitizeSlug(path.basename(absRepo))}-${upperHash}`;
-    if (!keys.includes(upperKey)) keys.push(upperKey);
+    for (const candidate of new Set([realRepo, absRepo])) {
+      const legacyHash = crypto.createHash("sha256").update(candidate).digest("hex").slice(0, 8);
+      const legacyKey = `${sanitizeSlug(path.basename(candidate))}-${legacyHash}`;
+      if (!keys.includes(legacyKey)) keys.push(legacyKey);
+      const upperDrive = candidate.replace(/^[a-z]:/, (m) => m.toUpperCase());
+      const upperHash = crypto.createHash("sha256").update(upperDrive).digest("hex").slice(0, 8);
+      const upperKey = `${sanitizeSlug(path.basename(candidate))}-${upperHash}`;
+      if (!keys.includes(upperKey)) keys.push(upperKey);
+    }
   }
   return keys;
 }
@@ -92,10 +122,10 @@ export function resolveGitRoot(dirPath) {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
-    if (top) return path.resolve(top);
+    if (top) return resolveRealPath(top);
   } catch {}
   for (let i = 0; i < 32; i++) {
-    if (fs.existsSync(path.join(cur, ".git"))) return cur;
+    if (fs.existsSync(path.join(cur, ".git"))) return resolveRealPath(cur);
     const parent = path.dirname(cur);
     if (parent === cur) break;
     cur = parent;

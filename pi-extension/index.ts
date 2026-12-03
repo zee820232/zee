@@ -1,13 +1,12 @@
 /**
- * zee Pi Extension v5.3.0 — 个人主厨自动驾驶编排器 + zee_subagent 并行引擎
+ * zee Pi Extension v5.4.0 — 个人主厨自动驾驶编排器 + zee_subagent 并行引擎
  *
- * 保留硬核能力并修复全层审计边界：
+ * 保留硬核能力并对齐官方指南双端同效升级：
  * 1. 16 个干净命令（/zee、/zee-plan、/zee-verify、/zee-review、/zee-interrogate、/zee-arena、/zee-prove、/zee-why、/zee-catchup、/zee-night、/zee-retro、/zee-setup、/zee-reframe、/zee-unslop、/zee-mode、/zee-hud），默认 auto 开箱即用
  * 2. 1 行状态栏徽章（setStatus("zee-mode") 实时展示模式/锁、运行中子代理数 sub:N 与当前单元进度 U?(done/total)，绝不调用 setFooter()，静默支持 Print/JSON/ZEE_WORKER=1；非交互 pi -p 主会话仍注入路由）
- *    + 编辑器上方多行 HUD（setWidget("zee-hud")，渲染见 hud.ts）：单元/预算/子代理在途任务与工具/最近决策，/zee-hud auto|on|off|status
- * 3. 工具级安全守卫：项目 denyCommands + 跨平台破坏性命令 + plan/review 写路径锁与空仓兼容的增量脏树告警
- * 4. zee_subagent：-ne -e worker-guard.ts、429/5xx 跨会话熔断 0ms 切备免扣预算、10s 心跳、Windows 进程树强杀 + 孙进程管道防挂死、
- *    声明式原子 worktree（含活锁检查与安全 junction 卸载）、>2KB 抢救落盘、70% 截断、只读事后脏区回滚与全量 adversary 跨家族硬拦截
+ *    + 编辑器上方多行 HUD（setWidget("zee-hud")，渲染见 hud.ts）：单元/并发批次/全阻塞/预算/成本/子代理在途任务与工具/最近决策
+ * 3. 工具级安全守卫与会话生命周期：项目 denyCommands + 跨平台破坏性命令 + plan/review 写路径锁与 agent_before_settle 脏树回查 + /zee-night 自动续命与 sessionId 隔离 + session_compact 紧凑总线胶囊 + 技能去重防遮蔽
+ * 4. zee_subagent：严格 Schema + ctx.model 作者家族兜底、自动装配角色契约与回执验真、自动绑总线与 100% 硬预算断路、构建/测试命令连败与 6 步乒乓死循环早停、已提交 worktree 保留保护、写前脱敏与 events.jsonl 遥测
  */
 
 import { execFileSync, spawn } from "node:child_process";
@@ -19,21 +18,27 @@ import { fileURLToPath } from "node:url";
 import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
+	type AgentBeforeSettleEvent,
 	type BeforeAgentStartEvent,
 	type ExtensionAPI,
 	type ExtensionContext,
 	type JsonAgentSessionEvent,
+	type Skill,
 	isToolCallEventType,
 	truncateHead,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
 	RUNS_ROOT,
+	assembleRoleBrief,
+	checkBudgetGate,
 	checkProjectDenyCommands,
 	enforcePiRoleTools,
 	evaluateDestructiveCommand,
+	evaluateNightContinuation,
 	extractModelFamily,
 	isWriteAllowedUnderGate as sharedIsWriteAllowedUnderGate,
+	verifyWorkerReceipt,
 } from "../skills/zee/scripts/lib/guard-core.mjs";
 import {
 	classifyTransientProviderFailure,
@@ -47,8 +52,10 @@ import {
 } from "../skills/zee/scripts/lib/provider-health.mjs";
 import { atomicWriteJson, withFileLock } from "../skills/zee/scripts/lib/fs-atomic.mjs";
 import {
+	appendBusEvent,
 	ensureNodeModulesMount,
 	killProcessTree,
+	redactSensitiveText,
 	repoKeyCandidates,
 	resolveGitRoot,
 	resolveRepoRunDir,
@@ -61,7 +68,7 @@ import {
 import { buildHudRun, createZeeHud, describeToolArgs, summarizeSubagentTask, type HudHostContext, type HudMode, type HudRun, type HudSubagentStatus } from "./hud.ts";
 
 export { resolveSafeWorktreeBranch };
-export { renderZeeHud, summarizeSubagentTask } from "./hud.ts";
+export { renderHudLines, renderZeeHud, summarizeSubagentTask } from "./hud.ts";
 export type ZeeMode = "off" | "auto" | "strict";
 export type GateMode = "none" | "plan" | "review";
 
@@ -90,10 +97,90 @@ const EXIT_CLOSE_GRACE_MS = 2_000;
 const MAX_STDERR_CHARS = 65_536;
 const DEFAULT_MAX_REPEAT_ERRORS = 4;
 const READ_ONLY_AUDIT_ROLES = new Set(["scout", "architect", "judge", "verifier", "reviewer"]);
+const BUILTIN_WORKER_ROLES = new Set(["scout", "architect", "ui", "coder", "verifier", "reviewer", "judge", "adversary"]);
 const MIN_ROLE_TIMEOUT_FLOOR_MS = 120_000;
 const SAFE_TIMEOUT_ROLES = new Set(["scout", "judge", "verifier", "reviewer", "coder", "ui", "architect"]);
 const DEFAULT_NIGHT_STALE_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_WORKTREE_LOCK_TTL_MS = 12 * 60 * 60 * 1000;
+const DEFAULT_COMMAND_FAILURE_LIMIT = 3;
+
+const STATIC_ZEE_SKILL_NAMES = [
+	"zee",
+	"zee-plan",
+	"zee-verify",
+	"zee-review",
+	"zee-night",
+	"zee-retro",
+	"zee-setup",
+	"zee-interrogate",
+	"zee-arena",
+	"zee-prove",
+	"zee-why",
+	"zee-catchup",
+	"zee-reframe",
+	"zee-unslop",
+];
+const AUTO_WAKE_SKILL_NAMES = ["zee", "zee-why", "zee-catchup"] as const;
+
+function collectBundledZeeSkillNames(): Set<string> {
+	const set = new Set<string>(STATIC_ZEE_SKILL_NAMES);
+	try {
+		if (fs.existsSync(SKILLS_ROOT)) {
+			for (const ent of fs.readdirSync(SKILLS_ROOT, { withFileTypes: true })) {
+				if (ent.isDirectory()) set.add(ent.name.toLowerCase());
+			}
+		}
+	} catch {}
+	return set;
+}
+const BUNDLED_ZEE_SKILL_NAMES = collectBundledZeeSkillNames();
+
+function parseSimpleFrontmatter(raw: string): Record<string, string> {
+	const out: Record<string, string> = {};
+	const match = raw.match(/^(?:\ufeff)?---\r?\n([\s\S]*?)\r?\n---/);
+	if (!match) return out;
+	for (const line of match[1].split(/\r?\n/)) {
+		const idx = line.indexOf(":");
+		if (idx <= 0) continue;
+		const key = line.slice(0, idx).trim();
+		let val = line.slice(idx + 1).trim();
+		if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+			val = val.slice(1, -1);
+		}
+		if (key) out[key] = val;
+	}
+	return out;
+}
+
+export function loadBundledAutoSkills(): Skill[] {
+	const skills: Skill[] = [];
+	for (const skillName of AUTO_WAKE_SKILL_NAMES) {
+		const baseDir = path.join(SKILLS_ROOT, skillName);
+		const filePath = path.join(baseDir, "SKILL.md");
+		if (!fs.existsSync(filePath)) continue;
+		try {
+			const raw = fs.readFileSync(filePath, "utf8");
+			const fm = parseSimpleFrontmatter(raw);
+			const description = (fm.description || "").trim();
+			if (!description) continue;
+			skills.push({
+				name: (fm.name || skillName).trim(),
+				description,
+				filePath,
+				baseDir,
+				sourceInfo: {
+					path: filePath,
+					source: "zee-bundled",
+					scope: "user",
+					origin: "package",
+					baseDir,
+				},
+				disableModelInvocation: fm["disable-model-invocation"] === "true",
+			});
+		} catch {}
+	}
+	return skills;
+}
 
 export function resolveEffectiveSubagentTimeout(role: string, requestedMs?: number): number {
 	const r = String(role || "").trim().toLowerCase();
@@ -130,9 +217,9 @@ function extractMessageText(content: unknown): string {
 		.join("\n");
 }
 
-function isSubagentContext(event: BeforeAgentStartEvent, ctx: ExtensionContext): boolean {
+function isSubagentSession(ctx: ExtensionContext, promptText?: string): boolean {
 	if (process.env.ZEE_WORKER === "1") return true;
-	if (event.messageType === "user" && containsWorkerSentinel(event.prompt)) return true;
+	if (promptText && containsWorkerSentinel(promptText)) return true;
 	const branch = ctx.sessionManager?.getBranch?.() || [];
 	for (const entry of branch) {
 		if (entry.type === "message" && entry.message && entry.message.role === "user") {
@@ -141,6 +228,10 @@ function isSubagentContext(event: BeforeAgentStartEvent, ctx: ExtensionContext):
 		}
 	}
 	return false;
+}
+
+function isSubagentContext(event: BeforeAgentStartEvent, ctx: ExtensionContext): boolean {
+	return isSubagentSession(ctx, event.messageType === "user" ? event.prompt : undefined);
 }
 
 export function isWriteAllowedUnderGate(rawPath: string, cwd: string, gateMode: Exclude<GateMode, "none">): boolean {
@@ -256,6 +347,7 @@ export function recordSubagentBudgetAndCutoff(
 	busDir: string,
 	isAborted: boolean,
 	delegateId?: string,
+	usageDelta?: { cost?: number; input?: number; output?: number; cacheRead?: number; cacheWrite?: number; turns?: number },
 ): { dispatched: number; maxDelegates: number; cutoffAt: number; cutoffTriggered: boolean; deduplicated: boolean } | null {
 	if (!busDir) return null;
 	const statePath = path.join(busDir, "state.json");
@@ -276,6 +368,26 @@ export function recordSubagentBudgetAndCutoff(
 				st.delegatesDispatched = dispatched;
 				if (isAborted) st.abortedDelegates = (Number(st.abortedDelegates) || 0) + 1;
 				if (cleanId) st.countedDelegateIds = [...countedIds, cleanId].slice(-200);
+				if (usageDelta) {
+					const prevUsage = (st.usage && typeof st.usage === "object" ? st.usage : {}) as Record<string, unknown>;
+					const addCost = Number(usageDelta.cost) || 0;
+					const addIn = Number(usageDelta.input) || 0;
+					const addOut = Number(usageDelta.output) || 0;
+					const addCacheRead = Number(usageDelta.cacheRead) || 0;
+					const addCacheWrite = Number(usageDelta.cacheWrite) || 0;
+					const addTurns = Number(usageDelta.turns) || 0;
+					const addTokens = addIn + addOut + addCacheRead + addCacheWrite;
+					st.usage = {
+						...prevUsage,
+						costUsd: Math.round(((Number(prevUsage.costUsd) || 0) + addCost) * 1e6) / 1e6,
+						inputTokens: (Number(prevUsage.inputTokens) || 0) + addIn,
+						outputTokens: (Number(prevUsage.outputTokens) || 0) + addOut,
+						cacheReadTokens: (Number(prevUsage.cacheReadTokens) || 0) + addCacheRead,
+						cacheWriteTokens: (Number(prevUsage.cacheWriteTokens) || 0) + addCacheWrite,
+						totalTokens: (Number(prevUsage.totalTokens) || 0) + addTokens,
+						turns: (Number(prevUsage.turns) || 0) + addTurns,
+					};
+				}
 				st.updatedAt = new Date().toISOString();
 				atomicWriteJson(statePath, st);
 			}
@@ -290,14 +402,15 @@ export function recordSubagentBudgetAndCutoff(
 	}
 }
 
-function persistPartialSalvage(busDir: string, role: string, rescuedText: string): string | undefined {
+export function persistPartialSalvage(busDir: string, role: string, rescuedText: string): string | undefined {
 	if (!busDir || !rescuedText || rescuedText.length < 2048) return undefined;
 	try {
 		const artDir = path.join(busDir, "artifacts");
 		fs.mkdirSync(artDir, { recursive: true });
 		const rand = Math.random().toString(36).slice(2, 8);
 		const filePath = path.join(artDir, `partial-${sanitizeSlug(role)}-${Date.now()}-${rand}.md`);
-		fs.writeFileSync(filePath, rescuedText + "\n", "utf8");
+		const redacted = redactSensitiveText(rescuedText);
+		fs.writeFileSync(filePath, `${redacted}\n`, "utf8");
 		return filePath;
 	} catch {
 		return undefined;
@@ -327,8 +440,12 @@ function isWorktreeActiveLocked(wtPath: string): boolean {
 function prepareAtomicWorktree(spec: { repoRoot: string; slug: string; lane: string; baseRef: string; branch?: string }) {
 	const absRepo = path.resolve(spec.repoRoot);
 	if (!fs.existsSync(absRepo)) throw new Error(`主仓库不存在：${absRepo}`);
+	let baseSha = "";
 	try {
-		execFileSync("git", ["-C", absRepo, "rev-parse", "--verify", "--quiet", spec.baseRef], { stdio: ["ignore", "pipe", "pipe"] });
+		baseSha = execFileSync("git", ["-C", absRepo, "rev-parse", "--verify", "--quiet", `${spec.baseRef}^{commit}`], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		}).trim();
 	} catch {
 		throw new Error(`无法创建 worktree：基准引用 "${spec.baseRef}" 不存在（0→1 空仓请先执行 init-run --ensure-git 或创建首次提交）。`);
 	}
@@ -365,7 +482,7 @@ function prepareAtomicWorktree(spec: { repoRoot: string; slug: string; lane: str
 	}
 	execFileSync("git", gitArgs, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 	const mountedNodeModules = ensureNodeModulesMount(absRepo, wtPath);
-	return { wtPath, branch, mountedNodeModules };
+	return { wtPath, branch, mountedNodeModules, baseSha };
 }
 
 function writeWorktreeActiveLock(wtPath: string, role: string): string {
@@ -437,15 +554,61 @@ function isBenignReadOnlySearchCommand(toolName: string, rawArgsObj: unknown): b
 	return /^(?:rg|grep|egrep|fgrep|diff|findstr|select-string|sls|git\s+(?:diff|grep|status|log))\b/i.test(cmd);
 }
 
+const BUILD_OR_TEST_CMD_RE =
+	/\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|build|typecheck|lint|check|verify)\b|\bnpx\s+(?:tsc|vitest|jest|playwright|mocha|eslint|biome)\b|\bnode\s+(?:--test\b|--check\b|[^\s]*verify-ctl\.mjs\b|[^\s]*blind-eval\.mjs\b)|\b(?:pytest|cargo\s+(?:test|build|check|clippy)|go\s+(?:test|build|vet)|tsc|vitest|jest|mocha|ruff|mypy|gradle\s+(?:test|build)|mvn\s+(?:test|compile|package)|make\s+(?:test|build|check))\b/i;
+
+export function normalizeBuildOrTestCommand(toolName: string, rawArgsObj: unknown): string | null {
+	if (toolName !== "bash" && toolName !== "powershell") return null;
+	if (isBenignReadOnlySearchCommand(toolName, rawArgsObj)) return null;
+	const raw =
+		rawArgsObj && typeof rawArgsObj === "object" && "command" in rawArgsObj
+			? String((rawArgsObj as { command?: unknown }).command ?? "")
+			: "";
+	if (!raw.trim()) return null;
+	let norm = raw
+		.trim()
+		.replace(/\s+/g, " ")
+		.replace(/^(?:cd\s+[^&;|]+\s*(?:&&|;)\s*)+/i, "")
+		.replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]+)\s+)+/, "")
+		.replace(/\s*(?:2>&1|\|\s*(?:head|tail)\b.*)$/i, "")
+		.trim();
+	if (!norm || !BUILD_OR_TEST_CMD_RE.test(norm)) return null;
+	return norm.toLowerCase();
+}
+
+function summarizeStepTarget(toolName: string, rawArgsObj: unknown): string {
+	if (!rawArgsObj || typeof rawArgsObj !== "object") return toolName;
+	const a = rawArgsObj as Record<string, unknown>;
+	if (typeof a.path === "string" && a.path.trim()) return `${toolName}:${a.path.trim()}`;
+	if (typeof a.file === "string" && a.file.trim()) return `${toolName}:${a.file.trim()}`;
+	if (typeof a.command === "string" && a.command.trim()) {
+		const cmd = a.command.trim().replace(/\s+/g, " ").slice(0, 120);
+		return `${toolName}:${cmd}`;
+	}
+	if (typeof a.pattern === "string" && a.pattern.trim()) return `${toolName}:${a.pattern.trim()}`;
+	return toolName;
+}
+
+export function isAlternatingSixStepCycle(history: string[], requireAtLeastOneError = false): boolean {
+	if (history.length < 6) return false;
+	const tail = history.slice(-6);
+	const [a, b, a2, b2, a3, b3] = tail;
+	if (!a || !b || a === b) return false;
+	if (a !== a2 || a !== a3 || b !== b2 || b !== b3) return false;
+	if (requireAtLeastOneError && !a.endsWith(":ERR") && !b.endsWith(":ERR")) return false;
+	return true;
+}
+
 function getNightStaleMs(): number {
 	const n = Number(process.env.ZEE_NIGHT_STALE_MS);
 	return Number.isFinite(n) && n > 0 ? n : DEFAULT_NIGHT_STALE_MS;
 }
 
-function findUnfinishedNightRun(cwd: string): { slug: string; resumeNext: string | null } | null {
+export function findUnfinishedNightRun(cwd: string, sessionId?: string): { slug: string; resumeNext: string | null } | null {
 	if (!cwd || !fs.existsSync(RUNS_ROOT)) return null;
 	const maxAgeMs = getNightStaleMs();
 	const now = Date.now();
+	const cleanSid = typeof sessionId === "string" ? sessionId.trim() : "";
 	let latest: { slug: string; resumeNext: string | null; tsMs: number; hasReport: boolean } | null = null;
 	try {
 		const gitRoot = resolveGitRoot(cwd);
@@ -460,8 +623,18 @@ function findUnfinishedNightRun(cwd: string): { slug: string; resumeNext: string
 				const sp = path.join(runDir, "state.json");
 				if (!fs.existsSync(sp)) continue;
 				try {
-					const st = JSON.parse(fs.readFileSync(sp, "utf8")) as { mode?: string; status?: string; slug?: string; resumeNext?: string | null; updatedAt?: string; createdAt?: string };
+					const st = JSON.parse(fs.readFileSync(sp, "utf8")) as {
+						mode?: string;
+						status?: string;
+						slug?: string;
+						conversationId?: string | null;
+						resumeNext?: string | null;
+						updatedAt?: string;
+						createdAt?: string;
+					};
 					if (st.mode !== "night" || st.status !== "running") continue;
+					const stateCid = typeof st.conversationId === "string" ? st.conversationId.trim() : "";
+					if (cleanSid && stateCid && stateCid !== cleanSid) continue;
 					const tsMs = Date.parse(st.updatedAt || st.createdAt || "") || fs.statSync(sp).mtimeMs;
 					if (Number.isFinite(tsMs) && now - tsMs > maxAgeMs) continue;
 					if (!latest || tsMs > latest.tsMs) {
@@ -479,6 +652,19 @@ function findUnfinishedNightRun(cwd: string): { slug: string; resumeNext: string
 		return null;
 	}
 	return latest && !latest.hasReport ? { slug: latest.slug, resumeNext: latest.resumeNext } : null;
+}
+
+function findActiveNightRunForSession(
+	cwd: string,
+	sessionId: string,
+): { st: Record<string, unknown>; runDir: string; slug: string } | null {
+	const cleanSid = String(sessionId || "").trim();
+	return findLatestActiveRun(cwd, (st) => {
+		if (st.mode !== "night" || String(st.status || "").toLowerCase() !== "running") return false;
+		const stateCid = typeof st.conversationId === "string" ? st.conversationId.trim() : "";
+		if (stateCid && stateCid !== cleanSid) return false;
+		return true;
+	});
 }
 
 export interface ActiveUnitProgress {
@@ -579,15 +765,77 @@ export function formatZeeStatusBadge({
 	return parts.join(" ");
 }
 
+function readRecentDecisionLines(busDir: string, limit = 3): string[] {
+	const tsvPath = path.join(busDir, "decisions.tsv");
+	if (!fs.existsSync(tsvPath)) return [];
+	try {
+		const raw = fs.readFileSync(tsvPath, "utf8");
+		const rows = raw
+			.split(/\r?\n/)
+			.filter((l) => l.trim() && !l.startsWith("ts\t"))
+			.slice(-limit);
+		return rows.map((row) => {
+			const cols = row.split("\t");
+			const unit = cols[1] || "-";
+			const phase = cols[2] || "-";
+			const dec = (cols[3] || "").slice(0, 72);
+			const res = (cols[6] || "").slice(0, 32);
+			return `decision: ${unit}·${phase} ${dec}${res ? ` -> ${res}` : ""}`;
+		});
+	} catch {
+		return [];
+	}
+}
+
+export function buildCompactPickupCapsule(busDir: string, st: Record<string, unknown>, writeGate: GateMode): string {
+	const slug = String(st.slug || path.basename(busDir));
+	const mode = String(st.mode || "standard");
+	const status = String(st.status || "running");
+	const units = Array.isArray(st.units) ? (st.units as Array<Record<string, unknown>>) : [];
+	const doneCount = units.filter((u) => {
+		const s = String(u?.status || "").toLowerCase();
+		return s === "done" || s === "completed" || s === "passed";
+	}).length;
+	const activeIds = units
+		.filter((u) => {
+			const s = String(u?.status || "").toLowerCase();
+			return s === "in_progress" || s === "running";
+		})
+		.map((u) => String(u.id || ""))
+		.filter(Boolean);
+	const readyBatch = Array.isArray(st.readyParallelBatch)
+		? st.readyParallelBatch.filter((x): x is string => typeof x === "string" && x.length > 0)
+		: [];
+	const blockedNote = st.allRemainingBlocked === true ? " | BLOCKED:allRemainingBlocked=true" : "";
+	const batchNote = readyBatch.length > 0 ? ` | readyBatch=[${readyBatch.join(",")}]` : "";
+	const activeNote = activeIds.length > 0 ? ` (active:${activeIds.join(",")})` : "";
+
+	const budget = (st.budget && typeof st.budget === "object" ? st.budget : {}) as Record<string, unknown>;
+	const dispatched = Number(st.delegatesDispatched) || 0;
+	const maxDelegates = Math.max(1, Number(budget.maxDelegates ?? budget.maxSubagents) || (mode === "night" ? 12 : 40));
+	const usage = (st.usage && typeof st.usage === "object" ? st.usage : {}) as Record<string, unknown>;
+	const costUsd = Number(usage.costUsd) || 0;
+	const costNote = costUsd > 0 ? ` | cost=$${costUsd.toFixed(3)}` : "";
+	const predNote = typeof st.predicate === "string" && st.predicate.trim() ? ` | predicate=${st.predicate.trim().slice(0, 60)}` : "";
+	const resumeNote = typeof st.resumeNext === "string" && st.resumeNext.trim() ? ` | resumeNext=${st.resumeNext.trim()}` : "";
+
+	const lines: string[] = [
+		`[zee-compact-pickup] 活跃运行总线上下文胶囊`,
+		`busDir: ${busDir} | slug: ${slug} | mode: ${mode} | status: ${status} | writeGate: ${writeGate}`,
+		`units: ${doneCount}/${units.length} done${activeNote}${batchNote}${blockedNote}`,
+		`budget: delegates=${dispatched}/${maxDelegates}${costNote}${predNote}${resumeNote}`,
+		...readRecentDecisionLines(busDir, 3),
+	];
+	return redactSensitiveText(lines.slice(0, 8).join("\n"));
+}
+
 function buildZeeSection(mode: Exclude<ZeeMode, "off">, gate: GateMode): string {
 	const lines = [
 		"## zee 个人主厨自动驾驶路由",
 		mode === "strict"
 			? `- Mode: **STRICT**（非闲聊工程任务须先加载 \`${ZEE_SKILL_DIR}/SKILL.md\` 并全自动交付）`
 			: `- Mode: **AUTO**（纯问答直答；创建项目/新增需求/修改设计/Bug修复/性能迭代自动加载 \`${ZEE_SKILL_DIR}/SKILL.md\` 零干扰推进到底）`,
-		`- **Skills Root**: \`${SKILLS_ROOT}\`（14 个核心技能：\`zee\`, \`zee-plan\`, \`zee-verify\`, \`zee-review\`, \`zee-interrogate\`, \`zee-arena\`, \`zee-prove\`, \`zee-why\`, \`zee-catchup\`, \`zee-night\`, \`zee-retro\`, \`zee-setup\`, \`zee-reframe\`, \`zee-unslop\`）`,
-		`- **自动唤醒（只读）**: 问“为什么这样写/为什么选 X/这个值哪来的/什么时候开始坏的”先读 \`${path.join(SKILLS_ROOT, "zee-why", "SKILL.md")}\`；用户回来问“现在什么情况/进度/等我处理什么”或说“没看懂/说人话”先读 \`${path.join(SKILLS_ROOT, "zee-catchup", "SKILL.md")}\`。其余专项技能仅在用户输入对应 /命令时加载。`,
-		"- **Subagents**: 并发/隔离工作树派发统一调用 `zee_subagent`（传递 `role`, `provider`, `model`, `thinkingLevel`, `worktree`, `authorFamily`）。",
+		"- **Skills & Subagents**: 自动唤醒技能（`zee` / `zee-why` / `zee-catchup`）已通过 `<available_skills>` 去重注入，其余显式单刀仅在用户输入 `/zee-*` 命令时激活；并发/隔离派发统一调用 `zee_subagent`（传递 `role`, `provider`, `model`, `thinkingLevel`, `worktree`, `authorFamily`）。",
 	];
 	if (gate === "plan") lines.push("- **ACTIVE WRITE LOCK (`plan`)**: 禁止写业务源码，仅允许写计划/设计文档、总线或沙盒。");
 	else if (gate === "review") lines.push("- **ACTIVE WRITE LOCK (`review`)**: 只读审查/验收期禁止修改仓库文件。");
@@ -617,43 +865,52 @@ function truncateSubagentOutput(output: string): string {
 	return `${initial.content}\n\n[输出已截断：省略 ${initial.totalBytes - initial.outputBytes} 字节，完整内容请通过总线文件传递]`;
 }
 
-const ZeeSubagentParams = Type.Object({
-	task: Type.String({ description: "完整子代理任务提示词（建议以 [zee-worker] 和 worker.md 契约开头）" }),
-	role: Type.Optional(Type.String({ description: "角色标识（scout / architect / ui / coder / verifier / reviewer / judge）" })),
-	provider: Type.Optional(Type.String({ description: "模型提供方 ID（必须与 model 同传，切勿传路径前缀如 vm/devin/codex）" })),
-	model: Type.Optional(Type.String({ description: "目标模型 ID 或 provider/model" })),
-	authorFamily: Type.Optional(Type.String({ description: "当 role='reviewer'/'judge'/'adversary' 时传入作者家族（claude/openai/gemini/deepseek 等），拦截同家族自审" })),
-	thinkingLevel: Type.Optional(
-		Type.Union(
-			[Type.Literal("off"), Type.Literal("minimal"), Type.Literal("low"), Type.Literal("medium"), Type.Literal("high"), Type.Literal("xhigh"), Type.Literal("max")],
-			{ description: "思考强度" },
+const ZeeWorktreeSpecSchema = Type.Object(
+	{
+		repoRoot: Type.String(),
+		slug: Type.String(),
+		lane: Type.String(),
+		baseRef: Type.String(),
+		branch: Type.Optional(Type.String()),
+		autoCleanup: Type.Optional(Type.Boolean()),
+	},
+	{ additionalProperties: false },
+);
+
+const ZeeSubagentParams = Type.Object(
+	{
+		task: Type.String({ description: "完整子代理任务提示词（内置角色将自动前置角色契约与项目门禁）" }),
+		role: Type.Optional(Type.String({ description: "角色标识（scout / architect / ui / coder / verifier / reviewer / judge）" })),
+		provider: Type.Optional(Type.String({ description: "模型提供方 ID（必须与 model 同传，切勿传路径前缀如 vm/devin/codex）" })),
+		model: Type.Optional(Type.String({ description: "目标模型 ID 或 provider/model" })),
+		authorFamily: Type.Optional(Type.String({ description: "当 role='reviewer'/'judge'/'adversary' 时传入作者家族（省略时自动以父会话模型家族兜底），拦截同家族自审" })),
+		thinkingLevel: Type.Optional(
+			Type.Union(
+				[Type.Literal("off"), Type.Literal("minimal"), Type.Literal("low"), Type.Literal("medium"), Type.Literal("high"), Type.Literal("xhigh"), Type.Literal("max")],
+				{ description: "思考强度" },
+			),
 		),
-	),
-	tools: Type.Optional(Type.Array(Type.String(), { description: "最小权限工具白名单（按 role 硬兜底裁剪）" })),
-	cwd: Type.Optional(Type.String({ description: "可选工作目录" })),
-	busDir: Type.Optional(Type.String({ description: "运行总线绝对路径（用于预算计数、70% 截断及 >2KB 抢救落盘）" })),
-	worktree: Type.Optional(
-		Type.Object({
-			repoRoot: Type.String(),
-			slug: Type.String(),
-			lane: Type.String(),
-			baseRef: Type.String(),
-			branch: Type.Optional(Type.String()),
-			autoCleanup: Type.Optional(Type.Boolean()),
-		}),
-	),
-	timeoutMs: Type.Optional(
-		Type.Number({
-			minimum: 5000,
-			maximum: MAX_SUBAGENT_TIMEOUT_MS,
-			description: "墙钟超时(ms)；推荐省略以使用角色默认值（scout/judge 240s, verifier 300s, reviewer 480s, coder/ui/architect 600s），勿传低于 120000",
-		}),
-	),
-	idleTimeoutMs: Type.Optional(Type.Number({ minimum: 15000, maximum: 600000 })),
-	maxRepeatToolErrors: Type.Optional(Type.Number({ minimum: 2, maximum: 10 })),
-	includeSkills: Type.Optional(Type.Boolean()),
-	bypassCooldown: Type.Optional(Type.Boolean()),
-});
+		tools: Type.Optional(Type.Array(Type.String(), { description: "最小权限工具白名单（按 role 硬兜底裁剪）" })),
+		cwd: Type.Optional(Type.String({ description: "可选工作目录" })),
+		busDir: Type.Optional(Type.String({ description: "运行总线绝对路径（缺省时自动绑定当前活跃运行总线）" })),
+		worktree: Type.Optional(ZeeWorktreeSpecSchema),
+		timeoutMs: Type.Optional(
+			Type.Number({
+				minimum: 5000,
+				maximum: MAX_SUBAGENT_TIMEOUT_MS,
+				description: "墙钟超时(ms)；推荐省略以使用角色默认值（scout/judge 240s, verifier 300s, reviewer 480s, coder/ui/architect 600s），勿传低于 120000",
+			}),
+		),
+		idleTimeoutMs: Type.Optional(Type.Number({ minimum: 15000, maximum: 600000 })),
+		maxRepeatToolErrors: Type.Optional(Type.Number({ minimum: 2, maximum: 10 })),
+		includeSkills: Type.Optional(Type.Boolean()),
+		bypassCooldown: Type.Optional(Type.Boolean()),
+	},
+	{ additionalProperties: false },
+);
+
+const ALLOWED_SUBAGENT_PARAM_KEYS = new Set(Object.keys((ZeeSubagentParams as { properties?: Record<string, unknown> }).properties ?? {}));
+const ALLOWED_WORKTREE_PARAM_KEYS = new Set(Object.keys((ZeeWorktreeSpecSchema as { properties?: Record<string, unknown> }).properties ?? {}));
 
 interface SubagentDetails {
 	role: string;
@@ -665,10 +922,13 @@ interface SubagentDetails {
 	worktreePath?: string;
 	branch?: string;
 	worktreeCleaned?: boolean;
+	worktreePreservedReason?: string;
 	mountedNodeModules?: boolean;
 	partialArtifactPath?: string;
 	budgetCutoffTriggered?: boolean;
+	budgetExhausted?: boolean;
 	cooldownSwitchedFrom?: string;
+	receipt?: unknown;
 	status: "running" | "completed" | "failed" | "aborted" | "timeout" | "idle_timeout" | "stagnancy_loop";
 	exitCode: number | null;
 	stopReason?: string;
@@ -688,6 +948,8 @@ export default function zeeExtension(pi: ExtensionAPI) {
 	})();
 	let writeGate: GateMode = "none";
 	let gatePreSnapshot: Set<string> | null = null;
+	let gateDirtyWarnedThisRun = false;
+	let nightContinuationCount = 0;
 	let activeSubagents = 0;
 	let hudMode: HudMode = "auto";
 	const hud = createZeeHud({
@@ -768,52 +1030,128 @@ export default function zeeExtension(pi: ExtensionAPI) {
 		hudMode = nextHud;
 		hud.setMode(nextHud);
 		gatePreSnapshot = nextGate !== "none" ? captureGateSnapshot(ctx.cwd) : null;
+		gateDirtyWarnedThisRun = false;
+		nightContinuationCount = 0;
 		updateStatusBar(ctx);
+	};
+
+	const checkAndAdvanceGateDirtySnapshot = (ctx: ExtensionContext): string | null => {
+		if (writeGate === "none" || !gatePreSnapshot) return null;
+		const postSnap = readGitSnapshot(ctx.cwd);
+		if (!postSnap.isGit) return null;
+		const newlyDirtyLines = postSnap.statusLines.filter((line) => !gatePreSnapshot!.has(line));
+		const unexpectedPaths: string[] = [];
+		for (const line of newlyDirtyLines) {
+			const trimmed = line.trim();
+			if (trimmed === "?? node_modules" || trimmed === "?? node_modules/") continue;
+			for (const rel of parsePorcelainPaths(line)) {
+				const targets =
+					(writeGate === "plan" || writeGate === "review") && line.startsWith("?? ") && rel.endsWith("/") && rel !== "node_modules/"
+						? expandUntrackedDirPaths(ctx.cwd, rel.replace(/\/+$/, ""))
+						: [rel];
+				for (const t of targets) {
+					if (!sharedIsWriteAllowedUnderGate(t, ctx.cwd, writeGate)) unexpectedPaths.push(t);
+				}
+			}
+		}
+		gatePreSnapshot = new Set(postSnap.statusLines);
+		if (unexpectedPaths.length === 0) return null;
+		const unique = [...new Set(unexpectedPaths)];
+		const preview = unique.slice(0, 5).join(", ") + (unique.length > 5 ? ` (+${unique.length - 5})` : "");
+		return `[zee-${writeGate}🔒] 检测到保护锁期间新增非白名单仓库改动（可能由终端命令写入）：${preview}。请确认是否需要回滚。`;
 	};
 
 	pi.registerFlag("zee-mode", { type: "string", description: "启动时启用 zee 自动路由模式：auto（默认） | strict | off" });
 	pi.on("session_start", (_e, ctx) => restoreState(ctx));
 	pi.on("session_tree", (_e, ctx) => restoreState(ctx));
+	pi.on("session_compact", (_e, ctx) => {
+		if (isSubagentSession(ctx)) return;
+		const sid = String(ctx.sessionManager?.getSessionId?.() || "").trim();
+		const active = findLatestActiveRun(ctx.cwd, (st) => {
+			const stateCid = typeof st.conversationId === "string" ? st.conversationId.trim() : "";
+			return !stateCid || !sid || stateCid === sid;
+		});
+		if (!active) return;
+		const capsule = buildCompactPickupCapsule(active.runDir, active.st, writeGate);
+		pi.sendMessage?.(
+			{
+				customType: "zee-compact-pickup",
+				content: capsule,
+				display: false,
+			},
+			{ triggerTurn: false, deliverAs: "nextTurn" },
+		);
+	});
 	pi.on("session_shutdown", (_e, ctx) => {
 		hud.dispose();
 		if (!isSilentSession(ctx)) ctx.ui.setStatus("zee-mode", undefined);
 	});
 
+	pi.on("agent_before_settle", async (event: AgentBeforeSettleEvent, ctx) => {
+		if (isSubagentSession(ctx) || event.outcome !== "completed") return undefined;
+
+		if (writeGate !== "none") {
+			const warningMsg = checkAndAdvanceGateDirtySnapshot(ctx);
+			if (warningMsg && !gateDirtyWarnedThisRun) {
+				gateDirtyWarnedThisRun = true;
+				if (isSilentSession(ctx)) {
+					return {
+						entries: [
+							{
+								type: "custom_message",
+								customType: "zee-gate-dirty",
+								content: warningMsg,
+								display: true,
+							},
+						],
+						continue: true,
+					};
+				}
+				ctx.ui.notify(warningMsg, "warning");
+			}
+			return undefined;
+		}
+
+		const sid = String(ctx.sessionManager?.getSessionId?.() || "").trim();
+		const nightRun = findActiveNightRunForSession(ctx.cwd, sid);
+		if (!nightRun) return undefined;
+
+		const res = evaluateNightContinuation({
+			busDir: nightRun.runDir,
+			state: nightRun.st,
+			cwd: ctx.cwd,
+			executionNum: nightContinuationCount,
+		});
+		if (res?.shouldContinue === true) {
+			nightContinuationCount += 1;
+			return {
+				entries: [
+					{
+						type: "custom_message",
+						customType: "zee-night-continue",
+						content: res.reason,
+						display: true,
+					},
+				],
+				continue: true,
+			};
+		}
+		return undefined;
+	});
+
 	pi.on("agent_settled", (_e, ctx) => {
-		if (writeGate !== "none" && gatePreSnapshot) {
-			const postSnap = readGitSnapshot(ctx.cwd);
-			if (postSnap.isGit) {
-				const newlyDirtyLines = postSnap.statusLines.filter((line) => !gatePreSnapshot!.has(line));
-				const unexpectedPaths: string[] = [];
-				for (const line of newlyDirtyLines) {
-					const trimmed = line.trim();
-					if (trimmed === "?? node_modules" || trimmed === "?? node_modules/") continue;
-					for (const rel of parsePorcelainPaths(line)) {
-						const targets =
-							(writeGate === "plan" || writeGate === "review") && line.startsWith("?? ") && rel.endsWith("/") && rel !== "node_modules/"
-								? expandUntrackedDirPaths(ctx.cwd, rel.replace(/\/+$/, ""))
-								: [rel];
-						for (const t of targets) {
-							if (!sharedIsWriteAllowedUnderGate(t, ctx.cwd, writeGate)) unexpectedPaths.push(t);
-						}
-					}
-				}
-				if (unexpectedPaths.length > 0 && !isSilentSession(ctx)) {
-					const unique = [...new Set(unexpectedPaths)];
-					const preview = unique.slice(0, 5).join(", ") + (unique.length > 5 ? ` (+${unique.length - 5})` : "");
-					ctx.ui.notify(
-						`[zee-${writeGate}🔒] 检测到保护锁期间新增非白名单仓库改动（可能由终端命令写入）：${preview}。请确认是否需要回滚。`,
-						"warning",
-					);
-				}
-				gatePreSnapshot = new Set(postSnap.statusLines);
+		if (writeGate !== "none") {
+			const warningMsg = checkAndAdvanceGateDirtySnapshot(ctx);
+			if (warningMsg && !isSilentSession(ctx)) {
+				ctx.ui.notify(warningMsg, "warning");
 			}
 		}
 
 		if (writeGate === "review") setGate("none", ctx);
 		if (isSilentSession(ctx)) return;
 
-		const unfinishedNight = findUnfinishedNightRun(ctx.cwd);
+		const sid = String(ctx.sessionManager?.getSessionId?.() || "").trim();
+		const unfinishedNight = findUnfinishedNightRun(ctx.cwd, sid);
 		if (unfinishedNight && writeGate === "none") {
 			updateStatusBar(ctx, true);
 			ctx.ui.notify(
@@ -830,8 +1168,10 @@ export default function zeeExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("before_agent_start", (event, ctx) => {
-		const promptTrimmed = (event.prompt || "").trim();
+		const promptTrimmed = (event.messageType === "user" ? event.prompt || "" : "").trim();
 		if (event.messageType === "user") {
+			nightContinuationCount = 0;
+			gateDirtyWarnedThisRun = false;
 			const skillMatch = promptTrimmed.match(/^<skill\s+name="(zee(?:-[a-z-]+)?)"(?=[\s>])[\s\S]*?\n<\/skill>([\s\S]*)$/i);
 			if (skillMatch) {
 				const sName = skillMatch[1].toLowerCase();
@@ -858,10 +1198,20 @@ export default function zeeExtension(pi: ExtensionAPI) {
 			}
 		}
 
+		const subagentCtx = isSubagentContext(event, ctx);
+		if (event?.systemPromptOptions && Array.isArray(event.systemPromptOptions.skills)) {
+			const skillsList = event.systemPromptOptions.skills;
+			const filtered = skillsList.filter((s) => !s || !BUNDLED_ZEE_SKILL_NAMES.has(String(s.name || "").trim().toLowerCase()));
+			if (!subagentCtx && routingMode !== "off") {
+				filtered.push(...loadBundledAutoSkills());
+			}
+			skillsList.splice(0, skillsList.length, ...filtered);
+		}
+
 		const sections = event.systemPromptOptions?.sections;
 		if (!sections) return undefined;
 
-		if (isSubagentContext(event, ctx)) {
+		if (subagentCtx) {
 			delete sections.zee;
 			return undefined;
 		}
@@ -1030,20 +1380,62 @@ export default function zeeExtension(pi: ExtensionAPI) {
 		parameters: ZeeSubagentParams,
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			if (process.env.ZEE_WORKER === "1") throw new Error("禁止递归派发：当前进程已是 zee 子代理（ZEE_WORKER=1）。");
+			if (!params || typeof params !== "object" || Array.isArray(params)) {
+				throw new Error("参数错误：zee_subagent 参数必须是对象。");
+			}
+			for (const key of Object.keys(params as Record<string, unknown>)) {
+				if (!ALLOWED_SUBAGENT_PARAM_KEYS.has(key)) {
+					throw new Error(`参数错误：zee_subagent 不支持未知字段 "${key}"（请检查是否将 authorFamily 等字段名拼错）。`);
+				}
+			}
+			if (params.worktree && typeof params.worktree === "object") {
+				for (const wk of Object.keys(params.worktree as Record<string, unknown>)) {
+					if (!ALLOWED_WORKTREE_PARAM_KEYS.has(wk)) {
+						throw new Error(`参数错误：zee_subagent.worktree 不支持未知字段 "${wk}"。`);
+					}
+				}
+			}
 			if (params.provider && !params.model) throw new Error("参数错误：指定 provider 时必须同时提供 model。");
 
 			const resolvedTarget = resolvePiProviderModel(params.provider, params.model);
 			let effectiveProvider = resolvedTarget.provider;
 			let effectiveModel = resolvedTarget.model;
 			const role = (params.role?.trim() || "worker").toLowerCase();
+			const baseRole = role.split(".")[0] || role;
 			const isAdversaryRole = mapRoleToSlotName(role) === "adversary";
+			const effectiveAuthorFamily =
+				params.authorFamily?.trim() || extractModelFamily(String(ctx?.model?.id || ctx?.model?.provider || ""));
+			const singleFamilyMode = isPiSingleFamilyConfig();
+
+			let singleFamilyBanner = "";
+			if (isAdversaryRole && !effectiveModel) {
+				const autoRouted = findHealthyPiFallback({
+					role,
+					authorFamily: effectiveAuthorFamily || undefined,
+				});
+				if (autoRouted) {
+					effectiveProvider = autoRouted.provider;
+					effectiveModel = autoRouted.model;
+				} else if (singleFamilyMode) {
+					singleFamilyBanner = `[单家族降级] 当前 Pi 配置启用 singleFamily: true，允许同家族 (${effectiveAuthorFamily || "default"}) 独立只读审查。\n`;
+				} else if (effectiveAuthorFamily) {
+					throw new Error(
+						`[zee_subagent:${role}] 跨家族拦截：未指定异构 model 且无健康异构 adversary 槽位，禁止默认继承同家族 ("${effectiveAuthorFamily}") 自审！`,
+					);
+				}
+			}
 
 			let cooldownNoticeBanner = "";
 			let cooldownSwitchedFrom: string | undefined;
 			if (!params.bypassCooldown && effectiveModel) {
 				const cd = getModelCooldown(effectiveProvider, effectiveModel);
 				if (cd.active) {
-					const alt = findHealthyPiFallback({ role, failedProvider: effectiveProvider, failedModel: effectiveModel, authorFamily: params.authorFamily });
+					const alt = findHealthyPiFallback({
+						role,
+						failedProvider: effectiveProvider,
+						failedModel: effectiveModel,
+						authorFamily: effectiveAuthorFamily || undefined,
+					});
 					if (alt) {
 						cooldownSwitchedFrom = cd.key;
 						cooldownNoticeBanner = `[zee_subagent] 命中 429/5xx 冷却（${cd.key}，余 ${cd.remainingSec}s），0ms 切备至 ${alt.provider}/${alt.model}。\n`;
@@ -1055,33 +1447,78 @@ export default function zeeExtension(pi: ExtensionAPI) {
 				}
 			}
 
-			let singleFamilyBanner = "";
-			if (isAdversaryRole && params.authorFamily && effectiveModel) {
-				const authorFam = extractModelFamily(params.authorFamily);
+			if (isAdversaryRole && effectiveModel) {
+				const authorFam = extractModelFamily(effectiveAuthorFamily);
 				const reviewerFam = extractModelFamily(effectiveModel);
 				if (authorFam && reviewerFam && authorFam === reviewerFam) {
-					if (isPiSingleFamilyConfig()) {
+					if (singleFamilyMode) {
 						singleFamilyBanner = `[单家族降级] 当前 Pi 配置启用 singleFamily: true，允许同家族 (${reviewerFam}) 独立只读审查。\n`;
 					} else {
 						throw new Error(`[zee_subagent:${role}] 跨家族拦截：审查/裁决模型 "${effectiveModel}" (${reviewerFam}) 与作者家族 "${authorFam}" 相同！`);
 					}
+				} else if (singleFamilyMode && !singleFamilyBanner) {
+					singleFamilyBanner = `[单家族降级] 当前 Pi 配置启用 singleFamily: true，允许单家族独立只读审查。\n`;
 				}
+			} else if (isAdversaryRole && singleFamilyMode && !singleFamilyBanner) {
+				singleFamilyBanner = `[单家族降级] 当前 Pi 配置启用 singleFamily: true，允许单家族独立只读审查。\n`;
 			}
 			if (signal?.aborted) throw new Error(`[zee_subagent:${role}] 启动前已被取消。`);
 
 			let createdWorktreePath: string | undefined;
 			let resolvedWorktreeBranch: string | undefined;
+			let worktreeBaseSha: string | undefined;
 			let mountedNodeModules = false;
 			let activeLockPath: string | undefined;
 			let effectiveCwd = path.resolve(ctx.cwd, params.cwd ?? ".");
+			const sessionSid = String(ctx?.sessionManager?.getSessionId?.() || "").trim();
 			const effectiveBusDir =
 				params.busDir?.trim() ||
-				(params.worktree ? path.join(resolveRepoRunDir(RUNS_ROOT, params.worktree.repoRoot), sanitizeSlug(params.worktree.slug)) : "");
+				(params.worktree
+					? path.join(resolveRepoRunDir(RUNS_ROOT, params.worktree.repoRoot), sanitizeSlug(params.worktree.slug))
+					: findLatestActiveRun(effectiveCwd, (st) => {
+							const stateCid = typeof st.conversationId === "string" ? st.conversationId.trim() : "";
+							return !stateCid || !sessionSid || stateCid === sessionSid;
+						})?.runDir || "");
+
+			if (effectiveBusDir) {
+				const budgetGate = checkBudgetGate(effectiveBusDir, { delegateId: toolCallId });
+				if (budgetGate && budgetGate.allowed === false) {
+					const reasonText =
+						budgetGate.reason ||
+						"[BUDGET_EXHAUSTED] 运行总线预算已达 100% 硬上限，停止派发新子代理，请立即合流交付。";
+					appendBusEvent(effectiveBusDir, {
+						type: "subagent_budget_blocked",
+						host: "pi",
+						delegateId: toolCallId,
+						role,
+						reason: reasonText,
+					});
+					return {
+						content: [{ type: "text", text: reasonText }],
+						details: {
+							role,
+							provider: effectiveProvider,
+							model: effectiveModel,
+							thinkingLevel: params.thinkingLevel,
+							cwd: effectiveCwd,
+							budgetExhausted: true,
+							status: "failed",
+							exitCode: null,
+							stopReason: "budget_exhausted",
+							errorMessage: reasonText,
+							lastActions: [],
+							usage: { turns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0 },
+						},
+						isError: true,
+					};
+				}
+			}
 
 			if (params.worktree) {
 				const wtInfo = prepareAtomicWorktree(params.worktree);
 				createdWorktreePath = wtInfo.wtPath;
 				resolvedWorktreeBranch = wtInfo.branch;
+				worktreeBaseSha = wtInfo.baseSha;
 				mountedNodeModules = wtInfo.mountedNodeModules;
 				activeLockPath = writeWorktreeActiveLock(createdWorktreePath, role);
 				effectiveCwd = createdWorktreePath;
@@ -1097,6 +1534,40 @@ export default function zeeExtension(pi: ExtensionAPI) {
 			const maxRepeatErrors = Math.min(10, Math.max(2, params.maxRepeatToolErrors ?? DEFAULT_MAX_REPEAT_ERRORS));
 			const effectiveTools = enforcePiRoleTools(role, params.tools);
 
+			let matchedUnit: Record<string, unknown> | undefined;
+			if (effectiveBusDir && params.worktree?.lane) {
+				const stPath = path.join(effectiveBusDir, "state.json");
+				if (fs.existsSync(stPath)) {
+					try {
+						const stObj = JSON.parse(fs.readFileSync(stPath, "utf8")) as { units?: Array<Record<string, unknown>> };
+						if (Array.isArray(stObj.units)) {
+							matchedUnit = stObj.units.find((u) => String(u?.id || "") === params.worktree!.lane);
+						}
+					} catch {}
+				}
+			}
+
+			let assembledTask = params.task;
+			if (BUILTIN_WORKER_ROLES.has(baseRole) && !/#\s*角色卡[:：]|##\s*结构化回执必填契约/i.test(params.task)) {
+				const repoForBrief = params.worktree?.repoRoot
+					? path.resolve(params.worktree.repoRoot)
+					: resolveGitRoot(effectiveCwd) || effectiveCwd;
+				const brief = assembleRoleBrief({
+					role: baseRole,
+					repoRoot: repoForBrief,
+					busDir: effectiveBusDir || undefined,
+					unit: matchedUnit,
+				});
+				if (brief?.text) {
+					const strippedTask = params.task.replace(/^\s*\[zee-worker\]\s*/i, "");
+					const prefix = containsWorkerSentinel(brief.text) ? brief.text.trim() : `[zee-worker]\n${brief.text.trim()}`;
+					assembledTask = `${prefix}\n\n---\n${strippedTask}`;
+				}
+			}
+			if (!containsWorkerSentinel(assembledTask)) {
+				assembledTask = `[zee-worker]\n${assembledTask}`;
+			}
+
 			const cliArgs: string[] = ["--mode", "json", "-p", "--no-session", "-ne"];
 			if (fs.existsSync(WORKER_GUARD_PATH)) cliArgs.push("-e", WORKER_GUARD_PATH);
 			cliArgs.push("--no-mcp");
@@ -1107,9 +1578,14 @@ export default function zeeExtension(pi: ExtensionAPI) {
 			}
 			if (params.thinkingLevel) cliArgs.push("--thinking", params.thinkingLevel);
 			if (effectiveTools?.length) cliArgs.push("--tools", effectiveTools.join(","));
-			cliArgs.push("--", containsWorkerSentinel(params.task) ? params.task : `[zee-worker]\n${params.task}`);
+			cliArgs.push("--", assembledTask);
 
-			const preSnapshot = READ_ONLY_AUDIT_ROLES.has(role) ? readGitSnapshot(effectiveCwd) : null;
+			const isReadOnlyRole = READ_ONLY_AUDIT_ROLES.has(baseRole) || READ_ONLY_AUDIT_ROLES.has(role);
+			const preSnapshot = isReadOnlyRole ? readGitSnapshot(effectiveCwd) : null;
+			const writerPreDirtyCount =
+				!createdWorktreePath && (baseRole === "coder" || baseRole === "ui")
+					? readGitSnapshot(effectiveCwd).statusLines.length
+					: -1;
 			const startedAt = Date.now();
 			const details: SubagentDetails = {
 				role,
@@ -1140,9 +1616,15 @@ export default function zeeExtension(pi: ExtensionAPI) {
 			let lastToolSig = "";
 			let repeatSigCount = 0;
 			let consecutiveToolErrors = 0;
+			const commandFailureCounts = new Map<string, number>();
+			const exactCallHistory: string[] = [];
+			const stepOutcomeHistory: string[] = [];
 			let lastToolLabel = "init";
 			let toolSeq = 0;
-			const inFlightTools = new Map<string, { name: string; startedAt: number; benignSearch: boolean }>();
+			const inFlightTools = new Map<
+				string,
+				{ name: string; startedAt: number; benignSearch: boolean; normBuildTestCmd: string | null; targetKey: string }
+			>();
 			let thinkingStreamStartedAt = 0;
 			const inFlightDetails = new Map<string, string>();
 			// HUD 只消费内存快照，不参与子进程控制流
@@ -1269,17 +1751,29 @@ export default function zeeExtension(pi: ExtensionAPI) {
 							const callKey = String(evt.toolCallId ?? `${tName}#${++toolSeq}`);
 							const rawArgs = evt.args !== undefined ? JSON.stringify(evt.args) : "";
 							const shortArg = rawArgs.length > 80 ? `${rawArgs.slice(0, 77)}...` : rawArgs;
-							inFlightTools.set(callKey, { name: tName, startedAt: Date.now(), benignSearch: isBenignReadOnlySearchCommand(tName, evt.args) });
+							inFlightTools.set(callKey, {
+								name: tName,
+								startedAt: Date.now(),
+								benignSearch: isBenignReadOnlySearchCommand(tName, evt.args),
+								normBuildTestCmd: normalizeBuildOrTestCommand(tName, evt.args),
+								targetKey: summarizeStepTarget(tName, evt.args),
+							});
 							inFlightDetails.set(callKey, describeToolArgs(evt.args));
 							recordAction(`${tName}(${shortArg})`);
 							resetIdleTimer(toolIdleTimeoutMs);
 							const sig = `${tName}:${crypto.createHash("sha1").update(rawArgs).digest("hex").slice(0, 12)}`;
 							repeatSigCount = sig === lastToolSig ? repeatSigCount + 1 : 1;
 							lastToolSig = sig;
+							exactCallHistory.push(sig);
+							if (exactCallHistory.length > 6) exactCallHistory.shift();
 							emitProgress();
 							if (repeatSigCount >= maxRepeatErrors) {
 								stagnancyTripped = true;
 								stagnancyDetail = `连续 ${repeatSigCount} 次重复相同调用 ${tName}(${shortArg})`;
+								terminateChild();
+							} else if (!stagnancyTripped && isAlternatingSixStepCycle(exactCallHistory, false)) {
+								stagnancyTripped = true;
+								stagnancyDetail = `最近 6 步出现 [A,B,A,B,A,B] 交替死循环（最近：${tName}）`;
 								terminateChild();
 							}
 							return;
@@ -1287,7 +1781,9 @@ export default function zeeExtension(pi: ExtensionAPI) {
 
 						if (evt.type === "tool_execution_end") {
 							const tName = String(evt.toolName ?? "tool");
-							let finishedEntry: { name: string; startedAt: number; benignSearch: boolean } | undefined;
+							let finishedEntry:
+								| { name: string; startedAt: number; benignSearch: boolean; normBuildTestCmd: string | null; targetKey: string }
+								| undefined;
 							if (evt.toolCallId !== undefined && inFlightTools.has(String(evt.toolCallId))) {
 								finishedEntry = inFlightTools.get(String(evt.toolCallId));
 								inFlightTools.delete(String(evt.toolCallId));
@@ -1298,15 +1794,43 @@ export default function zeeExtension(pi: ExtensionAPI) {
 								}
 							}
 							resetIdleTimer(inFlightTools.size > 0 ? toolIdleTimeoutMs : idleTimeoutMs);
-							if (Boolean(evt.isError) && !finishedEntry?.benignSearch) {
+							const isErr = Boolean(evt.isError);
+							const stepKey = `${finishedEntry?.targetKey || tName}:${isErr ? "ERR" : "OK"}`;
+							stepOutcomeHistory.push(stepKey);
+							if (stepOutcomeHistory.length > 6) stepOutcomeHistory.shift();
+
+							const normCmd = finishedEntry?.normBuildTestCmd || null;
+							if (normCmd) {
+								if (isErr) {
+									const cmdFailures = (commandFailureCounts.get(normCmd) || 0) + 1;
+									commandFailureCounts.set(normCmd, cmdFailures);
+									if (cmdFailures >= DEFAULT_COMMAND_FAILURE_LIMIT && !stagnancyTripped) {
+										stagnancyTripped = true;
+										stagnancyDetail = `构建/测试命令 "${normCmd}" 累计失败 ${cmdFailures} 次（乒乓修复未收敛）`;
+										terminateChild();
+									}
+								} else {
+									commandFailureCounts.delete(normCmd);
+								}
+							}
+
+							if (isErr && !finishedEntry?.benignSearch) {
 								consecutiveToolErrors += 1;
 								recordAction(`${tName}:ERROR#${consecutiveToolErrors}`);
-								if (consecutiveToolErrors >= maxRepeatErrors) {
+								if (consecutiveToolErrors >= maxRepeatErrors && !stagnancyTripped) {
 									stagnancyTripped = true;
 									stagnancyDetail = `连续 ${consecutiveToolErrors} 次工具调用报错（最近：${tName}）`;
 									terminateChild();
 								}
-							} else consecutiveToolErrors = 0;
+							} else {
+								consecutiveToolErrors = 0;
+							}
+
+							if (!stagnancyTripped && isAlternatingSixStepCycle(stepOutcomeHistory, true)) {
+								stagnancyTripped = true;
+								stagnancyDetail = `最近 6 步出现 [A,B,A,B,A,B] 交替报错死循环（${stepOutcomeHistory.slice(-2).join(" ↔ ")}）`;
+								terminateChild();
+							}
 							emitProgress();
 							return;
 						}
@@ -1504,15 +2028,43 @@ export default function zeeExtension(pi: ExtensionAPI) {
 				}
 			}
 
+			const isPartialOutcome = aborted || timedOut || idleTimedOut || stagnancyTripped;
+			const hasProducedText = Boolean(latestAssistantText.trim() || streamingAssistantText.trim());
+			const isRunError = !outcome.spawnError && !isPartialOutcome && (outcome.code !== 0 || details.stopReason === "error" || Boolean(outcome.termSignal));
+
+			let handoffWarningBanner = "";
+			if (!outcome.spawnError && !isPartialOutcome && !isRunError && BUILTIN_WORKER_ROLES.has(baseRole)) {
+				const rawOutText = stripAnsiAndControl(latestAssistantText.trim() || streamingAssistantText.trim());
+				const receiptWorktree = createdWorktreePath || (writerPreDirtyCount === 0 ? effectiveCwd : undefined);
+				const receipt = verifyWorkerReceipt({
+					role: baseRole,
+					outputText: rawOutText,
+					worktreePath: receiptWorktree,
+				});
+				details.receipt = receipt;
+				const warnings = Array.isArray(receipt?.warnings) ? receipt.warnings.filter(Boolean) : [];
+				if (warnings.length > 0) {
+					handoffWarningBanner = `[HANDOFF_CONTRACT_WARNING] ${warnings.join("；")}\n`;
+				}
+			}
+
 			if (createdWorktreePath && params.worktree) {
-				const shouldCleanup = params.worktree.autoCleanup ?? !params.worktree.branch;
 				const curSnap = readGitSnapshot(createdWorktreePath);
-				if (shouldCleanup && (!curSnap.isGit || curSnap.statusLines.length === 0)) {
-					unmountNodeModulesLink(createdWorktreePath);
-					try {
-						execFileSync("git", ["-C", path.resolve(params.worktree.repoRoot), "worktree", "remove", "--force", createdWorktreePath], { stdio: "ignore" });
-						details.worktreeCleaned = true;
-					} catch { details.worktreeCleaned = false; }
+				const headMoved = Boolean(worktreeBaseSha && curSnap.head && curSnap.head !== worktreeBaseSha);
+				if (headMoved && params.worktree.autoCleanup !== true) {
+					details.worktreeCleaned = false;
+					details.worktreePreservedReason = "commits_present";
+				} else {
+					const shouldCleanup = params.worktree.autoCleanup ?? !params.worktree.branch;
+					if (shouldCleanup && (!curSnap.isGit || curSnap.statusLines.length === 0)) {
+						unmountNodeModulesLink(createdWorktreePath);
+						try {
+							execFileSync("git", ["-C", path.resolve(params.worktree.repoRoot), "worktree", "remove", "--force", createdWorktreePath], { stdio: "ignore" });
+							details.worktreeCleaned = true;
+						} catch { details.worktreeCleaned = false; }
+					} else {
+						details.worktreeCleaned = false;
+					}
 				}
 			}
 
@@ -1520,10 +2072,6 @@ export default function zeeExtension(pi: ExtensionAPI) {
 				details.status = "failed";
 				throw new Error(`[zee_subagent:${role}] 启动 Pi 子进程失败：${outcome.spawnError.message}`);
 			}
-
-			const isPartialOutcome = aborted || timedOut || idleTimedOut || stagnancyTripped;
-			const hasProducedText = Boolean(latestAssistantText.trim() || streamingAssistantText.trim());
-			const isRunError = !isPartialOutcome && (outcome.code !== 0 || details.stopReason === "error" || Boolean(outcome.termSignal));
 
 			if (isRunError) {
 				details.status = "failed";
@@ -1557,7 +2105,23 @@ export default function zeeExtension(pi: ExtensionAPI) {
 					].filter(Boolean);
 					throw new Error(`[zee_subagent:${role}] 上游故障未执行：${reasonParts.join(" | ")}`);
 				}
-				recordSubagentBudgetAndCutoff(effectiveBusDir, false, toolCallId);
+				recordSubagentBudgetAndCutoff(effectiveBusDir, false, toolCallId, details.usage);
+				if (effectiveBusDir) {
+					appendBusEvent(effectiveBusDir, {
+						type: "subagent_end",
+						host: "pi",
+						delegateId: toolCallId,
+						role,
+						model: details.model || effectiveModel || "default",
+						status: "failed",
+						stopReason: details.stopReason || "error",
+						durationMs: Date.now() - startedAt,
+						turns: details.usage.turns,
+						costUsd: details.usage.cost,
+						tokens: details.usage.input + details.usage.output + details.usage.cacheRead + details.usage.cacheWrite,
+						roleViolation: Boolean(details.roleViolation),
+					});
+				}
 				const reasonParts = [
 					details.errorMessage,
 					outcome.termSignal ? `信号 ${outcome.termSignal}` : "",
@@ -1573,7 +2137,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 				if (hk) clearModelCooldown(hk);
 			}
 
-			const budgetTick = recordSubagentBudgetAndCutoff(effectiveBusDir, isPartialOutcome, toolCallId);
+			const budgetTick = recordSubagentBudgetAndCutoff(effectiveBusDir, isPartialOutcome, toolCallId, details.usage);
 			let budgetCutoffBanner = "";
 			if (budgetTick?.cutoffTriggered) {
 				details.budgetCutoffTriggered = true;
@@ -1601,6 +2165,23 @@ export default function zeeExtension(pi: ExtensionAPI) {
 				const partialArtifactPath = persistPartialSalvage(effectiveBusDir, role, rescuedText);
 				if (partialArtifactPath) details.partialArtifactPath = partialArtifactPath;
 
+				if (effectiveBusDir) {
+					appendBusEvent(effectiveBusDir, {
+						type: "subagent_end",
+						host: "pi",
+						delegateId: toolCallId,
+						role,
+						model: details.model || effectiveModel || "default",
+						status: details.status,
+						stopReason: details.stopReason,
+						durationMs: Date.now() - startedAt,
+						turns: details.usage.turns,
+						costUsd: details.usage.cost,
+						tokens: details.usage.input + details.usage.output + details.usage.cacheRead + details.usage.cacheWrite,
+						roleViolation: Boolean(details.roleViolation),
+					});
+				}
+
 				const cleanStderr = stripAnsiAndControl(stderrText).trim();
 				const partialParts = [
 					cooldownNoticeBanner.trim(), singleFamilyBanner.trim(), normNoticeBanner.trim(), branchNote.trim(),
@@ -1615,9 +2196,26 @@ export default function zeeExtension(pi: ExtensionAPI) {
 			}
 
 			details.status = "completed";
+			if (effectiveBusDir) {
+				appendBusEvent(effectiveBusDir, {
+					type: "subagent_end",
+					host: "pi",
+					delegateId: toolCallId,
+					role,
+					model: details.model || effectiveModel || "default",
+					status: "completed",
+					stopReason: details.stopReason || "completed",
+					durationMs: Date.now() - startedAt,
+					turns: details.usage.turns,
+					costUsd: details.usage.cost,
+					tokens: details.usage.input + details.usage.output + details.usage.cacheRead + details.usage.cacheWrite,
+					roleViolation: Boolean(details.roleViolation),
+					receiptOk: Boolean((details.receipt as { ok?: boolean } | undefined)?.ok ?? true),
+				});
+			}
 			const body = truncateSubagentOutput(stripAnsiAndControl(latestAssistantText.trim() || streamingAssistantText.trim()) || "(子代理未返回文本输出)");
 			return {
-				content: [{ type: "text", text: `${cooldownNoticeBanner}${singleFamilyBanner}${normNoticeBanner}${branchNote}${violationBanner}${budgetCutoffBanner}${body}${metaLine.replace("status=running", "status=completed")}` }],
+				content: [{ type: "text", text: `${cooldownNoticeBanner}${singleFamilyBanner}${normNoticeBanner}${branchNote}${handoffWarningBanner}${violationBanner}${budgetCutoffBanner}${body}${metaLine.replace("status=running", "status=completed")}` }],
 				details,
 			};
 		},

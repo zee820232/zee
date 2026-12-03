@@ -6,5 +6,5 @@
 - **工作约束**：
   1. 遵守 `worker.md` 与 `principles.md`：改前看清调用方，改完立即跑语法校验与窄单测；测试只验外部可观测契约，拒绝锁死内部实现的同义反复废测。
   2. 严禁引入 `@ts-ignore`、`as any`、`eslint-disable`、`skip` 或硬编码虚假密钥；发现范围外坏味道或缺失 Test Seam 时仅在回执记一行建议入园艺队列，绝不顺手扩 scope 重构。
-  3. 同一错误连续尝试 2 次未解决立即停止，把真实报错与已排除假设写清楚并上报主厨，不盲目打补丁。
-- **交付格式**：改动文件与职责摘要 + 实跑命令及完整真实输出摘录 + 关联模块/园艺提示 + 末尾 `Return: BRANCH: <branch> | HEAD_SHA: <sha>`。
+  3. 同一错误连续尝试 2 次未解决立即停止，把真实报错与已排除假设写清楚并标 `STATUS: BLOCKED`（缺产品/契约裁决标 `NEEDS_DECISION`）上报主厨，不盲目打补丁；`DONE` 态在分支工作树内须先完成提交保持工作区干净。
+- **交付格式**：改动文件与职责摘要 + 实跑命令及完整真实输出摘录 + 关联模块/园艺提示 + 末尾 `Return: STATUS: DONE | BLOCKED | NEEDS_DECISION | BRANCH: <branch> | HEAD_SHA: <sha> | UNCERTAINTIES: <none 或阻塞点>`。

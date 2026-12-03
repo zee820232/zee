@@ -63,6 +63,10 @@ export interface HudRun {
 	cutoffAt: number;
 	resumeNext?: string | null;
 	lastDecision?: HudDecision | null;
+	readyParallelBatch?: string[];
+	allRemainingBlocked?: boolean;
+	costUsd?: number;
+	usage?: { costUsd?: number; totalTokens?: number };
 }
 
 export interface HudModel {
@@ -263,6 +267,13 @@ export function buildHudRun(st: Record<string, unknown>, runDir: string, fallbac
 		: [];
 	const { maxDelegates, cutoffAt } = deriveDelegateBudget(st);
 	const createdAtMs = Date.parse(String(st.createdAt ?? ""));
+	const readyParallelBatch = Array.isArray(st.readyParallelBatch)
+		? st.readyParallelBatch.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+		: undefined;
+	const allRemainingBlocked = st.allRemainingBlocked === true ? true : undefined;
+	const rawUsage = st.usage && typeof st.usage === "object" ? (st.usage as Record<string, unknown>) : null;
+	const costUsd = rawUsage ? Number(rawUsage.costUsd) || 0 : 0;
+	const totalTokens = rawUsage ? Number(rawUsage.totalTokens) || 0 : 0;
 	return {
 		slug: String(st.slug || fallbackSlug),
 		status: String(st.status || "unknown"),
@@ -275,6 +286,10 @@ export function buildHudRun(st: Record<string, unknown>, runDir: string, fallbac
 		cutoffAt,
 		resumeNext: typeof st.resumeNext === "string" ? st.resumeNext : null,
 		lastDecision: readLastDecision(runDir),
+		...(readyParallelBatch ? { readyParallelBatch } : {}),
+		...(allRemainingBlocked ? { allRemainingBlocked } : {}),
+		...(costUsd > 0 ? { costUsd } : {}),
+		...(rawUsage ? { usage: { costUsd, totalTokens } } : {}),
 	};
 }
 
@@ -384,21 +399,32 @@ export function renderZeeHud(model: HudModel, width: number, theme: HudTheme = P
 			segs.push(seg(` ${done}/${total}`, "text", true));
 			if (failed) segs.push(seg(` ✗${failed}`, "error"));
 			const cur = active[0] ?? run.units.find((u) => !UNIT_DONE.has(u.status) && !UNIT_FAILED.has(u.status) && u.status !== "skipped");
-			if (cur) {
+			if (run.allRemainingBlocked) {
+				segs.push(seg("  ⚠ 剩余单元全部阻塞", "error", true));
+			} else if (cur) {
 				const meta = [cur.role, cur.wave !== undefined ? `W${cur.wave}` : ""].filter(Boolean).join("·");
 				segs.push(seg("  ▸ ", "accent"), seg(cur.id, "accent", true));
 				if (cur.title) segs.push(seg(` ${cur.title}`, "text"));
 				if (meta) segs.push(seg(` [${meta}]`, "dim"));
 				if (active.length > 1) segs.push(seg(` +${active.length - 1} 并行`, "accent"));
+				if (run.readyParallelBatch && run.readyParallelBatch.length > 0) {
+					segs.push(seg(` ⚡可并发[${run.readyParallelBatch.join(",")}]`, "accent"));
+				}
 			} else if (done === total) segs.push(seg("  全部完成", "success"));
 			row(segs);
+		} else if (run.allRemainingBlocked) {
+			row([seg("单元 ", "muted"), seg("⚠ 剩余单元全部阻塞", "error", true)]);
+		} else if (run.readyParallelBatch && run.readyParallelBatch.length > 0) {
+			row([seg("单元 ", "muted"), seg(`⚡可并发[${run.readyParallelBatch.join(",")}]`, "accent")]);
 		}
 
 		// 预算带：派发 / 上限，接近 70% 截断线变黄、越线变红
 		const ratio = run.delegatesDispatched / run.cutoffAt;
 		const budgetColor = ratio >= 1 ? "error" : ratio >= 0.8 ? "warning" : "success";
+		const runCostUsd = Number(run.usage?.costUsd ?? run.costUsd) || 0;
 		const bSegs: Seg[] = [seg("预算 ", "muted"), ...bar(run.delegatesDispatched, run.maxDelegates, 10, budgetColor)];
 		bSegs.push(seg(` 派发 ${run.delegatesDispatched}/${run.maxDelegates}`, budgetColor), seg(` · 截断线 ${run.cutoffAt}`, "dim"));
+		if (runCostUsd > 0) bSegs.push(seg(` · $${runCostUsd.toFixed(3)}`, "dim"));
 		if (run.abortedDelegates) bSegs.push(seg(` · 中止 ${run.abortedDelegates}`, "warning"));
 		if (ratio >= 1) bSegs.push(seg(" · 已越线：停止新切片并合流", "error"));
 		if (run.resumeNext && run.resumeNext !== "none") bSegs.push(seg(` · 接棒→${run.resumeNext}`, "accent"));
@@ -467,6 +493,8 @@ export function renderZeeHud(model: HudModel, width: number, theme: HudTheme = P
 	lines.push(fitSegments([seg("╰─", "borderMuted"), seg(hint, "dim"), seg("─".repeat(Math.max(0, W - 2 - textWidth(hint))), "borderMuted")], W, theme));
 	return lines;
 }
+
+export const renderHudLines = renderZeeHud;
 
 // ---------- 控制器：挂载 widget、节流读总线、1s 时钟重绘 ----------
 

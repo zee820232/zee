@@ -1,6 +1,6 @@
 ---
 name: zee-prove
-description: Zee 形式化验证（移植自 pstack create/maintain-formal-verification-skill）：为项目里“坏了会伤用户、测试又很难碰到”的承诺（不重复扣款、状态不回退、并发不丢数据等）建一个能穷举检查的项目内校验技能，并在代码变更后保鲜。`/zee-prove [目标]` 新建，`/zee-prove maintain` 复核。触发词：形式化验证、模型检查、穷举验证、证明不会重复扣款、TLA+、prove
+description: Zee 形式化验证（移植自 pstack create/maintain-formal-verification-skill）：为项目里“坏了会伤用户、测试又很难碰到”的承诺（不重复扣款、状态不回退、并发不丢数据等）建立可穷举检查的项目内校验技能并在代码变更后保鲜。仅在用户显式调用 /zee-prove 时激活。
 disable-model-invocation: true
 ---
 

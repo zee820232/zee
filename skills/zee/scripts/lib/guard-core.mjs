@@ -1,19 +1,31 @@
 /**
- * zee 共享零依赖安全与守卫核心（v5.2.0）
+ * zee 共享零依赖安全与守卫核心（v5.4.0）
  *
  * 职责：
  * 1. 跨平台递归子 shell（sh/bash/zsh/dash/ksh -c、eval、cmd /c、powershell/pwsh -Command、$(...)、反引号）与命令链拆分
  * 2. 破坏性命令识别（POSIX/Windows 系统保护路径与盘符根删除、主干 git push --force、DB 客户端 DROP DATABASE）
- * 3. 项目级 .agents/zee.project.json denyCommands 词法穿透拦截（防绝对路径与中间 flag 绕过）
- * 4. plan / review 写工具（write/edit）路径白名单与只读角色路径限制
+ * 3. 项目级 .agents/zee.project.json denyCommands 词法穿透拦截与 riskPaths 门禁写范围保护
+ * 4. plan / review 写工具（write/edit）路径白名单、预算断路器、过夜续命状态机与子代理契约装配验真
  * 5. 模型底层家族提取与按角色硬最小权限工具裁剪
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { resolveGitRoot, resolveRealPath } from "./repo-utils.mjs";
+import { fileURLToPath } from "node:url";
+import { atomicWriteJson, withFileLock } from "./fs-atomic.mjs";
+import {
+  appendBusEvent,
+  redactSensitiveText,
+  resolveGitRoot,
+  resolveRealPath,
+  stripAnsiAndControl,
+} from "./repo-utils.mjs";
+
+const GUARD_FILE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const ZEE_SKILL_ROOT = path.resolve(GUARD_FILE_DIR, "..", "..");
 
 export const RUNS_ROOT = path.join(os.homedir(), ".local", "state", "zee", "runs");
 
@@ -189,7 +201,10 @@ export function isWriteAllowedUnderGate(rawPath, cwd, gateMode, extraAllowedDirs
     if (isWithinDir(target, path.join(repoRoot, ".scratch"))) return true;
     if (isWithinDir(target, path.join(docsDir, "plans"))) return true;
     if (isWithinDir(target, path.join(docsDir, "adr"))) return true;
-    if (pathsEqual(target, path.join(repoRoot, ".agents", "zee.project.json"))) return true;
+    const projectJsonPath = path.join(repoRoot, ".agents", "zee.project.json");
+    if (pathsEqual(target, projectJsonPath)) {
+      return !fs.existsSync(projectJsonPath);
+    }
     return (
       (pathsEqual(path.dirname(target), repoRoot) || pathsEqual(path.dirname(target), docsDir)) &&
       PLAN_ALLOWED_ROOT_FILES.has(path.basename(target))
@@ -197,6 +212,119 @@ export function isWriteAllowedUnderGate(rawPath, cwd, gateMode, extraAllowedDirs
   }
 
   return false;
+}
+
+function globRiskPatternToRegex(pattern) {
+  let reStr = "^";
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "*" && pattern[i + 1] === "*") {
+      reStr += ".*";
+      i += 1;
+      if (pattern[i + 1] === "/") i += 1;
+    } else if (ch === "*") {
+      reStr += "[^/]*";
+    } else if (ch === "?") {
+      reStr += "[^/]";
+    } else if (/[.+^${}()|[\]\\]/.test(ch)) {
+      reStr += `\\${ch}`;
+    } else {
+      reStr += ch;
+    }
+  }
+  reStr += "$";
+  return new RegExp(reStr, process.platform === "win32" ? "i" : "");
+}
+
+export function isProtectedGateOrRiskPath(rawPath, cwd) {
+  if (!rawPath || typeof rawPath !== "string" || !rawPath.trim()) return null;
+  const effectiveCwd = cwd || process.cwd();
+  const repoRoot = resolveGitRoot(effectiveCwd) || resolveRealPath(effectiveCwd);
+  const absTarget = resolveRealPath(normalizeToolPath(rawPath, effectiveCwd));
+
+  if (!isWithinDir(absTarget, repoRoot)) return null;
+  const relPath = path.relative(repoRoot, absTarget).replace(/\\/g, "/");
+  if (!relPath || relPath === "." || relPath.startsWith("../") || path.isAbsolute(relPath)) return null;
+
+  const relLow = relPath.toLowerCase();
+  const baseLow = path.posix.basename(relPath).toLowerCase();
+
+  // 1. 静态门禁配置保护列表
+  if (/(?:^|\/)\.github\/workflows\//i.test(relPath)) {
+    return { protected: true, ruleId: "gate:ci-workflow", relPath };
+  }
+  if (relLow === ".gitlab-ci.yml") {
+    return { protected: true, ruleId: "gate:gitlab-ci", relPath };
+  }
+  if (relLow === "hooks.json" || relLow === ".agents/hooks.json") {
+    return { protected: true, ruleId: "gate:hooks-config", relPath };
+  }
+  if (relLow === ".agents/rules.md") {
+    return { protected: true, ruleId: "gate:agent-rules", relPath };
+  }
+  if (/(?:^|\/)\.agents\/verify-ctl[^/]*$/i.test(relPath) || /(?:^|\/)verify-[^/]+\//i.test(relPath)) {
+    return { protected: true, ruleId: "gate:verify-ctl", relPath };
+  }
+  if (relLow === ".agents/zee.project.json" || /(?:^|\/)\.agents\/zee\.project\.json$/i.test(relPath)) {
+    return { protected: true, ruleId: "gate:project-policy", relPath };
+  }
+  if (/(?:^|\/)\.husky\//i.test(relPath) || baseLow === "lefthook.yml" || baseLow === "lefthook.yaml" || baseLow === ".pre-commit-config.yaml") {
+    return { protected: true, ruleId: "gate:git-hooks", relPath };
+  }
+  if (/(?:^|\/)__snapshots__\//i.test(relPath)) {
+    return { protected: true, ruleId: "gate:snapshots", relPath };
+  }
+  if (/^(?:eslint\.config\.|\.eslintrc|biome\.json|\.?ruff\.toml$)/i.test(baseLow)) {
+    return { protected: true, ruleId: "gate:linter-config", relPath };
+  }
+  if (/^tsconfig.*\.json$/i.test(baseLow)) {
+    return { protected: true, ruleId: "gate:tsconfig", relPath };
+  }
+  if (/^(?:vitest|jest|playwright)\.config\./i.test(baseLow)) {
+    return { protected: true, ruleId: "gate:test-runner-config", relPath };
+  }
+  if (baseLow === "pyproject.toml" || baseLow === "cargo.toml") {
+    return { protected: true, ruleId: "gate:project-manifest", relPath };
+  }
+
+  // 2. 动态项目级 .agents/zee.project.json#riskPaths[]
+  const projCandidates = [
+    path.join(repoRoot, ".agents", "zee.project.json"),
+    path.join(path.resolve(effectiveCwd), ".agents", "zee.project.json"),
+  ];
+  for (const projFile of projCandidates) {
+    if (!fs.existsSync(projFile)) continue;
+    try {
+      const cfg = JSON.parse(fs.readFileSync(projFile, "utf8"));
+      const riskPaths = Array.isArray(cfg?.riskPaths) ? cfg.riskPaths : [];
+      for (const rawEntry of riskPaths) {
+        if (typeof rawEntry !== "string") continue;
+        const cleanRaw = rawEntry.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+        if (!cleanRaw) continue;
+        let prefix = cleanRaw;
+        if (prefix.endsWith("/**")) prefix = prefix.slice(0, -3);
+        else if (prefix.endsWith("/*") && !prefix.slice(0, -2).includes("*")) prefix = prefix.slice(0, -2);
+        prefix = prefix.replace(/\/+$/, "");
+        if (!prefix) continue;
+
+        if (prefix.includes("*") || prefix.includes("?")) {
+          if (globRiskPatternToRegex(cleanRaw).test(relPath)) {
+            return { protected: true, ruleId: `riskPath:${cleanRaw}`, relPath };
+          }
+          continue;
+        }
+
+        const cmpRel = process.platform === "win32" ? relPath.toLowerCase() : relPath;
+        const cmpPat = process.platform === "win32" ? prefix.toLowerCase() : prefix;
+        if (cmpRel === cmpPat || cmpRel.startsWith(`${cmpPat}/`)) {
+          return { protected: true, ruleId: `riskPath:${cleanRaw}`, relPath };
+        }
+      }
+      break;
+    } catch {}
+  }
+
+  return null;
 }
 
 export function tokenizeShell(segment) {
@@ -1185,4 +1313,476 @@ export function enforcePiRoleTools(role, requestedTools) {
     return filtered.length > 0 ? filtered : fallback;
   }
   return base;
+}
+
+export function checkBudgetGate(busDir, opts = {}) {
+  const now = Number(opts?.now) || Date.now();
+  let st = opts?.state && typeof opts.state === "object" ? opts.state : null;
+  if (!st && busDir && typeof busDir === "string") {
+    const statePath = path.join(path.resolve(busDir), "state.json");
+    if (fs.existsSync(statePath)) {
+      try {
+        st = JSON.parse(fs.readFileSync(statePath, "utf8"));
+      } catch {}
+    }
+  }
+
+  const stBudget = st?.budget && typeof st.budget === "object" && !Array.isArray(st.budget) ? st.budget : {};
+  const maxDelegates = Math.max(1, Number(opts?.maxDelegates ?? stBudget.maxDelegates ?? stBudget.maxSubagents) || 10);
+  const rawMaxCost = opts?.maxCostUsd ?? stBudget.maxCostUsd;
+  const maxCostUsd = Number.isFinite(Number(rawMaxCost)) && Number(rawMaxCost) > 0 ? Number(rawMaxCost) : null;
+  const rawMaxDur = opts?.maxDurationMinutes ?? stBudget.maxDurationMinutes;
+  const maxDurationMinutes = Number.isFinite(Number(rawMaxDur)) && Number(rawMaxDur) > 0 ? Number(rawMaxDur) : null;
+  const rawCutoff = Number(opts?.cutoffRatio ?? stBudget.cutoffRatio);
+  const cutoffRatio = Number.isFinite(rawCutoff) && rawCutoff > 0 && rawCutoff <= 1 ? rawCutoff : 0.7;
+  const cutoffAt = Math.max(1, Math.ceil(maxDelegates * cutoffRatio));
+
+  const delegatesDispatched = Math.max(0, Number(st?.delegatesDispatched) || 0);
+  const delegateId = typeof opts?.delegateId === "string" ? opts.delegateId.trim() : "";
+  const alreadyCounted = Boolean(
+    delegateId && Array.isArray(st?.countedDelegateIds) && st.countedDelegateIds.includes(delegateId),
+  );
+  const effectiveDispatched = alreadyCounted ? Math.max(0, delegatesDispatched - 1) : delegatesDispatched;
+
+  const costUsd = Math.max(0, Number(st?.usage?.costUsd ?? st?.usage?.cost ?? 0) || 0);
+  const createdMs = Date.parse(String(st?.createdAt || ""));
+  const elapsedMinutes = Number.isFinite(createdMs) ? Math.max(0, (now - createdMs) / 60_000) : 0;
+
+  const metrics = {
+    delegatesDispatched,
+    maxDelegates,
+    cutoffAt,
+    costUsd,
+    maxCostUsd,
+    elapsedMinutes: Number(elapsedMinutes.toFixed(2)),
+    maxDurationMinutes,
+    cutoffRatio,
+  };
+
+  if (!st) {
+    return { allowed: true, warning: false, reason: "", metrics };
+  }
+
+  if (effectiveDispatched >= maxDelegates) {
+    return {
+      allowed: false,
+      warning: true,
+      reason: `[BUDGET_EXHAUSTED] 子代理派发次数已达 100% 硬上限 (${delegatesDispatched}/${maxDelegates})，禁止继续派发，请由主会话直接收口交付。`,
+      metrics,
+    };
+  }
+  if (maxCostUsd !== null && costUsd >= maxCostUsd) {
+    return {
+      allowed: false,
+      warning: true,
+      reason: `[BUDGET_EXHAUSTED] 运行累计成本已达 100% 硬上限 ($${costUsd.toFixed(4)}/$${maxCostUsd.toFixed(4)})，禁止继续派发。`,
+      metrics,
+    };
+  }
+  if (maxDurationMinutes !== null && elapsedMinutes >= maxDurationMinutes) {
+    return {
+      allowed: false,
+      warning: true,
+      reason: `[BUDGET_EXHAUSTED] 运行时长已达 100% 硬上限 (${elapsedMinutes.toFixed(1)}m/${maxDurationMinutes}m)，禁止继续派发。`,
+      metrics,
+    };
+  }
+
+  const warnParts = [];
+  if (effectiveDispatched >= cutoffAt || effectiveDispatched / maxDelegates >= cutoffRatio) {
+    warnParts.push(`派发 ${delegatesDispatched}/${maxDelegates}`);
+  }
+  if (maxCostUsd !== null && costUsd / maxCostUsd >= cutoffRatio) {
+    warnParts.push(`成本 $${costUsd.toFixed(4)}/$${maxCostUsd.toFixed(4)}`);
+  }
+  if (maxDurationMinutes !== null && elapsedMinutes / maxDurationMinutes >= cutoffRatio) {
+    warnParts.push(`时长 ${elapsedMinutes.toFixed(1)}m/${maxDurationMinutes}m`);
+  }
+
+  if (warnParts.length > 0) {
+    return {
+      allowed: true,
+      warning: true,
+      reason: `[BUDGET_WARNING] 已触及 ${Math.round(cutoffRatio * 100)}% 预算警戒线（${warnParts.join("，")}），请收敛新切片并准备合流。`,
+      metrics,
+    };
+  }
+
+  return { allowed: true, warning: false, reason: "", metrics };
+}
+
+function computeNightSideEffectState(busDir, state, cwd) {
+  const repoRoot = String(state?.repoRoot || "").trim() || resolveGitRoot(cwd) || cwd || "";
+  let headSha = "";
+  let dirtyDigest = "";
+  if (repoRoot && fs.existsSync(repoRoot)) {
+    try {
+      headSha = execFileSync("git", ["-C", repoRoot, "rev-parse", "--verify", "--quiet", "HEAD"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+    } catch {}
+    try {
+      const porcelain = execFileSync("git", ["-C", repoRoot, "status", "--porcelain"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      dirtyDigest = crypto.createHash("sha256").update(porcelain).digest("hex").slice(0, 12);
+    } catch {}
+  }
+
+  let decisionsLines = 0;
+  if (busDir) {
+    try {
+      const tsvPath = path.join(busDir, "decisions.tsv");
+      if (fs.existsSync(tsvPath)) {
+        decisionsLines = fs.readFileSync(tsvPath, "utf8").split(/\r?\n/).filter((l) => l.trim()).length;
+      }
+    } catch {}
+  }
+
+  const unitsSig = Array.isArray(state?.units)
+    ? state.units
+        .map((u) => `${u?.id || ""}:${u?.status || ""}:${Number(u?.failures) || 0}`)
+        .sort()
+        .join(",")
+    : "";
+
+  const sideEffectFingerprint = crypto
+    .createHash("sha256")
+    .update(JSON.stringify({ headSha, dirtyDigest, unitsSig }))
+    .digest("hex")
+    .slice(0, 16);
+
+  return { sideEffectFingerprint, decisionsLines };
+}
+
+export function evaluateNightContinuation({
+  busDir,
+  state,
+  cwd,
+  executionNum = 0,
+  maxContinuations,
+  maxStagnant = 2,
+} = {}) {
+  let effectiveState = state;
+  const statePath = busDir ? path.join(busDir, "state.json") : "";
+  if (!effectiveState && statePath && fs.existsSync(statePath)) {
+    try {
+      effectiveState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    } catch {}
+  }
+  if (!effectiveState || effectiveState.mode !== "night" || String(effectiveState.status || "") !== "running") {
+    return {
+      shouldContinue: false,
+      transitionedToHandoff: false,
+      stopReason: null,
+      reason: "",
+      stagnantCount: 0,
+    };
+  }
+
+  const envMax = Number(process.env.ZEE_MAX_NIGHT_CONTINUATIONS);
+  const effectiveMaxContinuations =
+    Number.isFinite(Number(maxContinuations)) && Number(maxContinuations) > 0
+      ? Math.floor(Number(maxContinuations))
+      : Number.isFinite(envMax) && envMax > 0
+        ? Math.floor(envMax)
+        : 8;
+  const execCount = Math.max(0, Number(executionNum) || 0);
+  const effectiveMaxStagnant = Math.max(1, Number(maxStagnant) || 2);
+
+  if (execCount >= effectiveMaxContinuations || effectiveState.allRemainingBlocked === true) {
+    const stopReason =
+      effectiveState.allRemainingBlocked === true ? "all_remaining_units_blocked" : "max_continuations_reached";
+    if (statePath && fs.existsSync(statePath)) {
+      try {
+        withFileLock(statePath, () => {
+          const latest = JSON.parse(fs.readFileSync(statePath, "utf8"));
+          latest.status = "handoff";
+          latest.stopReason = stopReason;
+          latest.updatedAt = new Date().toISOString();
+          atomicWriteJson(statePath, latest);
+        });
+      } catch {}
+    }
+    if (busDir) {
+      appendBusEvent(busDir, {
+        type: "night_handoff",
+        stopReason,
+        executionNum: execCount,
+        maxContinuations: effectiveMaxContinuations,
+      });
+    }
+    return {
+      shouldContinue: false,
+      transitionedToHandoff: true,
+      stopReason,
+      reason: "",
+      stagnantCount: 0,
+    };
+  }
+
+  const { sideEffectFingerprint, decisionsLines } = computeNightSideEffectState(busDir, effectiveState, cwd);
+  const stateUpdatedAt = String(effectiveState.updatedAt || "");
+  let stagnantCount = 0;
+  let pureLogExemptUsed = false;
+
+  if (busDir) {
+    const guardPath = path.join(busDir, ".stop-guard.json");
+    try {
+      if (fs.existsSync(guardPath)) {
+        const prev = JSON.parse(fs.readFileSync(guardPath, "utf8"));
+        if (prev && prev.sideEffectFingerprint) {
+          if (prev.sideEffectFingerprint !== sideEffectFingerprint) {
+            stagnantCount = 0;
+            pureLogExemptUsed = false;
+          } else {
+            const prevLines = Number(prev.decisionsLines) || 0;
+            const prevExempt = Boolean(prev.pureLogExemptUsed);
+            if (decisionsLines > prevLines && !prevExempt) {
+              stagnantCount = 0;
+              pureLogExemptUsed = true;
+            } else {
+              stagnantCount = (Number(prev.stagnantCount) || 0) + 1;
+              pureLogExemptUsed = prevExempt;
+            }
+          }
+        } else if (prev && prev.lastStateUpdatedAt === stateUpdatedAt) {
+          stagnantCount = (Number(prev.stagnantCount) || 0) + 1;
+        }
+      }
+    } catch {}
+    try {
+      atomicWriteJson(guardPath, {
+        lastStateUpdatedAt: stateUpdatedAt,
+        sideEffectFingerprint,
+        decisionsLines,
+        pureLogExemptUsed,
+        stagnantCount,
+        updatedAt: new Date().toISOString(),
+      });
+    } catch {}
+  }
+
+  if (stagnantCount >= effectiveMaxStagnant) {
+    if (busDir) {
+      appendBusEvent(busDir, {
+        type: "night_stagnant_pause",
+        stopReason: "stagnant_side_effects",
+        stagnantCount,
+        executionNum: execCount,
+      });
+    }
+    return {
+      shouldContinue: false,
+      transitionedToHandoff: false,
+      stopReason: "stagnant_side_effects",
+      reason: "",
+      stagnantCount,
+    };
+  }
+
+  const pendingUnits = Array.isArray(effectiveState.units)
+    ? effectiveState.units.filter((u) => u && (u.status === "pending" || u.status === "in_progress")).map((u) => u.id)
+    : [];
+  const readyBatch =
+    Array.isArray(effectiveState.readyParallelBatch) && effectiveState.readyParallelBatch.length > 0
+      ? effectiveState.readyParallelBatch
+      : null;
+  const batchSuffix = readyBatch ? `（就绪并发批次: ${readyBatch.slice(0, 5).join(", ")}）` : "";
+  const nextHint =
+    pendingUnits.length > 0
+      ? `尚有未完成单元 (${pendingUnits.slice(0, 5).join(", ")})${batchSuffix}，请继续自动推进并及时 update-state；`
+      : "请完成终审并输出中文晨报 morning-report.md，";
+
+  const reason = `[zee-night] 过夜任务 (${effectiveState.slug || "night"}) 仍处于 running，${nextHint}若全部完成或触发两败熔断，请将 state.json 更新为 completed 或 handoff 后再结束。`;
+  return {
+    shouldContinue: true,
+    transitionedToHandoff: false,
+    stopReason: null,
+    reason,
+    stagnantCount,
+  };
+}
+
+const ROLE_ALIAS_TO_CARD = new Map([
+  ["adversary", "reviewer"],
+  ["fast", "scout"],
+  ["workhorse", "coder"],
+]);
+
+const ROLE_EXPECTED_RETURN = {
+  coder: "Return: STATUS: DONE | BLOCKED | NEEDS_DECISION | BRANCH: <branch> | HEAD_SHA: <sha> | UNCERTAINTIES: <none 或阻塞点>",
+  ui: "Return: STATUS: DONE | BLOCKED | NEEDS_DECISION | BRANCH: <branch> | HEAD_SHA: <sha> | UNCERTAINTIES: <none 或阻塞点>",
+  reviewer: "Return: VERDICT: APPROVE | CHANGES_REQUESTED | NEEDS_HUMAN_REVIEW",
+  judge: "Return: VERDICT: APPROVE | CHANGES_REQUESTED",
+  verifier: "Return: VERDICT: PASS | FAIL",
+  scout: "Return: VERDICT: DONE",
+  architect: "Return: VERDICT: DONE",
+};
+
+export function assembleRoleBrief({ role, repoRoot, busDir, unit } = {}) {
+  const rawRole = String(role || "coder").trim().toLowerCase();
+  const baseRole = rawRole.split(".")[0] || "coder";
+  const normalizedRole = ROLE_ALIAS_TO_CARD.get(baseRole) || baseRole;
+  const expectedReturn = ROLE_EXPECTED_RETURN[normalizedRole] || ROLE_EXPECTED_RETURN.coder;
+
+  const workerCandidates = [
+    path.join(ZEE_SKILL_ROOT, "references", "worker.md"),
+    path.join(ZEE_SKILL_ROOT, "worker.md"),
+  ];
+  let workerText = "[zee-worker]";
+  for (const wp of workerCandidates) {
+    if (fs.existsSync(wp)) {
+      try {
+        workerText = fs.readFileSync(wp, "utf8").trim();
+        break;
+      } catch {}
+    }
+  }
+
+  const roleCardPath = path.join(ZEE_SKILL_ROOT, "roles", `${normalizedRole}.md`);
+  let roleText = "";
+  if (fs.existsSync(roleCardPath)) {
+    try {
+      roleText = fs.readFileSync(roleCardPath, "utf8").trim();
+    } catch {}
+  }
+
+  const sections = [workerText];
+  if (roleText) sections.push(roleText);
+
+  if (repoRoot && typeof repoRoot === "string") {
+    const resolvedRepo = resolveGitRoot(repoRoot) || path.resolve(repoRoot);
+    const projFile = path.join(resolvedRepo, ".agents", "zee.project.json");
+    if (fs.existsSync(projFile)) {
+      try {
+        const pcfg = JSON.parse(fs.readFileSync(projFile, "utf8"));
+        const denies = Array.isArray(pcfg?.denyCommands) ? pcfg.denyCommands.filter(Boolean) : [];
+        const risks = Array.isArray(pcfg?.riskPaths) ? pcfg.riskPaths.filter(Boolean) : [];
+        if (denies.length > 0 || risks.length > 0) {
+          const lines = ["## 项目安全与门禁红线 (.agents/zee.project.json)"];
+          if (denies.length > 0) lines.push(`- 严禁执行命令 (denyCommands): ${denies.join(" | ")}`);
+          if (risks.length > 0) lines.push(`- 受保护高敏路径 (riskPaths): ${risks.join(", ")}`);
+          sections.push(lines.join("\n"));
+        }
+      } catch {}
+    }
+  }
+
+  if (unit && typeof unit === "object") {
+    const unitLines = [`## 当前执行单元约束 (${unit.id || "unit"})`];
+    if (unit.title) unitLines.push(`- 单元目标: ${stripAnsiAndControl(unit.title)}`);
+    if (Array.isArray(unit.files) && unit.files.length > 0) {
+      unitLines.push(`- 允许读写文件车道 (files lane): ${unit.files.join(", ")}`);
+    }
+    sections.push(unitLines.join("\n"));
+  }
+
+  if (normalizedRole === "reviewer" && busDir && typeof busDir === "string") {
+    const planPath = path.join(path.resolve(busDir), "plan.md");
+    if (fs.existsSync(planPath)) {
+      try {
+        const planRaw = redactSensitiveText(stripAnsiAndControl(fs.readFileSync(planPath, "utf8"))).trim();
+        if (planRaw) {
+          const excerpt = planRaw.length > 1500 ? `${planRaw.slice(0, 1500)}\n...(已截断，完整内容见 ${planPath})` : planRaw;
+          sections.push(
+            `## 原始计划与验收目标摘要 (${planPath})\n请先逐条核对以下原始需求与验收标准是否完整落地（漏做且未拆单必须判 CHANGES_REQUESTED）：\n\n${excerpt}`,
+          );
+        }
+      } catch {}
+    }
+  }
+
+  sections.push(`## 结构化回执必填契约\n${expectedReturn}`);
+  return {
+    text: sections.filter(Boolean).join("\n\n"),
+    expectedReturn,
+  };
+}
+
+export function verifyWorkerReceipt({ role, outputText, worktreePath } = {}) {
+  const rawRole = String(role || "").trim().toLowerCase();
+  const baseRole = rawRole.split(".")[0] || "coder";
+  const normalizedRole = ROLE_ALIAS_TO_CARD.get(baseRole) || baseRole;
+  const text = stripAnsiAndControl(String(outputText || ""));
+
+  const matchLast = (re) => {
+    let last = null;
+    const globalRe = new RegExp(re.source, re.flags.includes("g") ? re.flags : `${re.flags}g`);
+    for (const m of text.matchAll(globalRe)) {
+      if (m[1]) last = m[1].trim();
+    }
+    return last;
+  };
+
+  const rawStatus = matchLast(/\bSTATUS\s*:\s*(DONE|BLOCKED|NEEDS_DECISION)\b/i);
+  const status = rawStatus ? rawStatus.toUpperCase() : null;
+  const rawVerdict = matchLast(/\bVERDICT\s*:\s*(APPROVE|CHANGES_REQUESTED|NEEDS_HUMAN_REVIEW|PASS|FAIL|DONE)\b/i);
+  const verdict = rawVerdict ? rawVerdict.toUpperCase() : null;
+  const branch = matchLast(/\bBRANCH\s*:\s*([^\s|,\r\n]+)/i);
+  const headSha = matchLast(/\bHEAD_SHA\s*:\s*([^\s|,\r\n]+)/i);
+  const uncertainties = matchLast(/\bUNCERTAINTIES\s*:\s*([^\r\n|]+)/i);
+
+  const warnings = [];
+  let dirtyFiles = [];
+
+  if (normalizedRole === "coder" || normalizedRole === "ui") {
+    if (!status && !branch && !headSha) {
+      warnings.push(
+        `[MISSING_RECEIPT] 写码子代理 (${normalizedRole}) 输出末尾缺少 Return: STATUS / BRANCH / HEAD_SHA 结构化回执。`,
+      );
+    }
+    if (
+      worktreePath &&
+      typeof worktreePath === "string" &&
+      fs.existsSync(worktreePath) &&
+      status !== "BLOCKED" &&
+      status !== "NEEDS_DECISION"
+    ) {
+      try {
+        const porcelain = execFileSync("git", ["-C", worktreePath, "status", "--porcelain"], {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+        }).trim();
+        if (porcelain) {
+          dirtyFiles = porcelain
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean);
+          warnings.push(
+            `[DIRTY_WORKTREE] 子代理 (${normalizedRole}) 未标记 BLOCKED/NEEDS_DECISION，但工作树仍残留 ${dirtyFiles.length} 项未 git commit 的改动 (${dirtyFiles.slice(0, 4).join(", ")})。`,
+          );
+        }
+      } catch {}
+    }
+  } else if (normalizedRole === "reviewer" || normalizedRole === "judge") {
+    const validReviewVerdicts = new Set(["APPROVE", "CHANGES_REQUESTED", "NEEDS_HUMAN_REVIEW"]);
+    if (!verdict || !validReviewVerdicts.has(verdict)) {
+      warnings.push(
+        `[MISSING_VERDICT] 审查/裁决子代理 (${normalizedRole}) 未输出合法的 VERDICT (APPROVE | CHANGES_REQUESTED | NEEDS_HUMAN_REVIEW)。`,
+      );
+    }
+  } else if (normalizedRole === "verifier") {
+    const validVerifyVerdicts = new Set(["PASS", "FAIL", "APPROVE", "CHANGES_REQUESTED"]);
+    if (!verdict || !validVerifyVerdicts.has(verdict)) {
+      warnings.push("[MISSING_VERDICT] 验收子代理 (verifier) 未输出合法的 VERDICT (PASS | FAIL)。");
+    }
+  }
+
+  return {
+    ok: warnings.length === 0,
+    status,
+    verdict,
+    warnings,
+    parsed: {
+      status,
+      verdict,
+      branch,
+      headSha,
+      uncertainties,
+      dirtyFiles,
+    },
+  };
 }

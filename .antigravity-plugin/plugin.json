@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "zee",
   "displayName": "zee Workflow",
-  "version": "5.3.0",
-  "description": "zee v5.3.0 下载即用全场景自动驾驶工程工作流：自然语言自动唤醒，内置 RGDD 上下文先行、Feature Map 验证自举、trustLevel 硬闸门、单仓 recall、园艺队列与跨家族实证对抗。",
+  "version": "5.4.0",
+  "description": "zee v5.4.0 下载即用全场景自动驾驶工程工作流：自然语言自动唤醒，双端守夜会话自绑定、riskPaths 与门禁防作弊硬闸门、跨家族实证对抗、真机转录 Eval 自校准与全链路写前脱敏。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "从零创建一个带实机验证脚本的新项目（自动驾驶全流程交付）",

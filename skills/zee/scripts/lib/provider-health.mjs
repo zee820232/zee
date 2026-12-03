@@ -1,5 +1,5 @@
 /**
- * zee 跨会话上游故障（HTTP 429 配额 / 5xx 断连）熔断缓存与健康切备（v5.2.0）
+ * zee 跨会话上游故障（HTTP 429 配额 / 5xx 断连）熔断缓存与健康切备（v5.4.0）
  *
  * 兼容 schema v3 (harnesses.pi.slots / cfg.slots: fast / workhorse / adversary) 与 legacy schema v2 (cfg.roles)。
  */
@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { extractModelFamily } from "./guard-core.mjs";
 import { atomicWriteJson, withFileLock } from "./fs-atomic.mjs";
-import { stripAnsiAndControl } from "./repo-utils.mjs";
+import { redactSensitiveText, stripAnsiAndControl } from "./repo-utils.mjs";
 
 export const DEFAULT_PROVIDER_HEALTH_PATH = path.join(os.homedir(), ".local", "state", "zee", "provider-health.json");
 export const DEFAULT_429_COOLDOWN_MS = Number(process.env.ZEE_COOLDOWN_429_MS) || 30 * 60 * 1000;
@@ -150,8 +150,13 @@ export function recordModelCooldown(provider, model, meta = {}, filePath, now = 
       provider: typeof provider === "string" && provider.trim() ? provider.trim() : undefined,
       model: typeof model === "string" && model.trim() ? model.trim() : undefined,
       kind,
-      reason: stripAnsiAndControl(String(meta.reason || (kind === "rate_limit" ? "HTTP 429 / 配额耗尽" : "上游 5xx / 网络建连失败"))),
-      errorSnippet: stripAnsiAndControl(String(meta.errorSnippet || "")).replace(/\s+/g, " ").trim().slice(0, 300),
+      reason: redactSensitiveText(
+        stripAnsiAndControl(String(meta.reason || (kind === "rate_limit" ? "HTTP 429 / 配额耗尽" : "上游 5xx / 网络建连失败"))),
+      ),
+      errorSnippet: redactSensitiveText(stripAnsiAndControl(String(meta.errorSnippet || "")))
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 300),
       failures: (Number(prev?.failures) || 0) + 1,
       failedAt: new Date(now).toISOString(),
       cooldownUntil: now + ttlMs,

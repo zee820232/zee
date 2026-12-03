@@ -77,17 +77,24 @@ const {
   formatZeeStatusBadge,
   readActiveRunUnitProgress,
   readActiveHudRun,
+  findUnfinishedNightRun,
+  loadBundledAutoSkills,
+  buildCompactPickupCapsule,
+  persistPartialSalvage,
+  normalizeBuildOrTestCommand,
+  isAlternatingSixStepCycle,
 } = await import(pathToFileURL(path.join(REPO_ROOT, "pi-extension", "index.ts")).href);
 const hudLib = await import(pathToFileURL(path.join(REPO_ROOT, "pi-extension", "hud.ts")).href);
 const { default: zeeWorkerGuard } = await import(pathToFileURL(path.join(REPO_ROOT, "pi-extension", "worker-guard.ts")).href);
 
-function createMockPi({ cwd = REPO_ROOT, hasUI = true, mode = "interactive" } = {}) {
+function createMockPi({ cwd = REPO_ROOT, hasUI = true, mode = "interactive", sessionId = "", model = undefined } = {}) {
   const handlers = new Map();
   const commands = new Map();
   const shortcuts = new Map();
   const tools = new Map();
   const entries = [];
   const messages = [];
+  const customMessages = [];
   const flags = new Map();
   const statuses = [];
   const notifications = [];
@@ -97,8 +104,10 @@ function createMockPi({ cwd = REPO_ROOT, hasUI = true, mode = "interactive" } = 
     cwd,
     hasUI,
     mode,
+    model,
     sessionManager: {
       getBranch: () => entries,
+      ...(sessionId ? { getSessionId: () => sessionId } : {}),
     },
     ui: {
       setStatus(key, value) {
@@ -139,6 +148,9 @@ function createMockPi({ cwd = REPO_ROOT, hasUI = true, mode = "interactive" } = 
     sendUserMessage(msg, opts) {
       messages.push({ msg, opts });
     },
+    sendMessage(msg, opts) {
+      customMessages.push({ msg, opts });
+    },
   };
 
   const emit = async (event, payload = {}) => {
@@ -151,7 +163,21 @@ function createMockPi({ cwd = REPO_ROOT, hasUI = true, mode = "interactive" } = 
     return last;
   };
 
-  return { pi, ctx, commands, shortcuts, tools, entries, messages, flags, statuses, notifications, emit, getFooterCalls: () => footerCalls };
+  return {
+    pi,
+    ctx,
+    commands,
+    shortcuts,
+    tools,
+    entries,
+    messages,
+    customMessages,
+    flags,
+    statuses,
+    notifications,
+    emit,
+    getFooterCalls: () => footerCalls,
+  };
 }
 
 test("扩展仅注册 16 个干净命令、1 个工具、0 快捷键且不接管 footer", () => {
@@ -1137,4 +1163,628 @@ test("HUD 在无 setWidget 的宿主与 ZEE_WORKER=1 / print 模式下静默降�
   await mp.emit("session_start");
   await mp.commands.get("zee-hud").handler("on", mp.ctx);
   assert.equal(called, 0);
+});
+
+test("v5.4.0 P0-1：agent_before_settle 自动续命 /zee-night、Esc 中止不续命、跨 sessionId 隔离与 pi -p 脏树单次提醒", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-v54-night-"));
+  const repo = path.join(tmpDir, "repo");
+  const zeeTool = path.join(REPO_ROOT, "skills", "zee", "scripts", "zee-tool.mjs");
+  const prevMax = process.env.ZEE_MAX_NIGHT_CONTINUATIONS;
+  let busDir = "";
+  try {
+    fs.mkdirSync(repo, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "z@e.c"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "z"], { cwd: repo });
+    fs.writeFileSync(path.join(repo, "index.js"), "export const v = 1;\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: repo });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: repo });
+
+    const init = JSON.parse(execFileSync(process.execPath, [zeeTool, "init-run", repo, "night-auto", "--mode", "night"], { encoding: "utf8" }));
+    busDir = init.busDir;
+    const statePath = path.join(busDir, "state.json");
+    const st = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    st.status = "running";
+    st.mode = "night";
+    st.conversationId = "pi-sess-owner";
+    st.units = [{ id: "U1", status: "in_progress" }, { id: "U2", status: "pending" }];
+    st.updatedAt = new Date().toISOString();
+    fs.writeFileSync(statePath, JSON.stringify(st, null, 2), "utf8");
+
+    // 1. 跨窗口隔离：sessionId 不匹配时绝不串台续跑，也不误报 zee:night⚠
+    const mOther = createMockPi({ cwd: repo, sessionId: "pi-sess-other" });
+    zeeExtension(mOther.pi);
+    const otherSettle = await mOther.emit("agent_before_settle", { outcome: "completed" });
+    assert.equal(otherSettle, undefined, "其他窗口不应被夜跑总线劫持续命");
+    assert.equal(findUnfinishedNightRun(repo, "pi-sess-other"), null);
+    await mOther.emit("agent_settled", { aborted: false });
+    assert.notEqual(mOther.statuses.at(-1)?.value, "zee:night⚠");
+
+    // 2. 本会话：用户按 Esc (outcome === "aborted") 绝不续命
+    process.env.ZEE_MAX_NIGHT_CONTINUATIONS = "2";
+    const mOwner = createMockPi({ cwd: repo, sessionId: "pi-sess-owner" });
+    zeeExtension(mOwner.pi);
+    const escRes = await mOwner.emit("agent_before_settle", { outcome: "aborted" });
+    assert.equal(escRes, undefined, "Esc 中止时严禁自动续跑");
+
+    // 3. 本会话正常完结：返回 zee-night-continue custom_message 并 continue: true
+    const c1 = await mOwner.emit("agent_before_settle", { outcome: "completed" });
+    assert.equal(c1?.continue, true);
+    assert.equal(c1?.entries?.[0]?.type, "custom_message");
+    assert.equal(c1?.entries?.[0]?.customType, "zee-night-continue");
+    assert.equal(c1?.entries?.[0]?.display, true);
+    assert.match(c1?.entries?.[0]?.content || "", /night-auto/);
+
+    // 模拟推进代码使指纹变化，第 2 次继续续命
+    fs.writeFileSync(path.join(repo, "index.js"), "export const v = 2;\n", "utf8");
+    const c2 = await mOwner.emit("agent_before_settle", { outcome: "completed" });
+    assert.equal(c2?.continue, true);
+
+    // 达 maxContinuations (2) 上限：停止续命并自动将 state.json 置为 handoff
+    const c3 = await mOwner.emit("agent_before_settle", { outcome: "completed" });
+    assert.equal(c3, undefined);
+    const afterSt = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    assert.equal(afterSt.status, "handoff");
+
+    // 用户发真实新消息后重置续命计数
+    afterSt.status = "running";
+    afterSt.updatedAt = new Date().toISOString();
+    fs.writeFileSync(statePath, JSON.stringify(afterSt, null, 2), "utf8");
+    fs.writeFileSync(path.join(repo, "index.js"), "export const v = 3;\n", "utf8");
+    await mOwner.emit("before_agent_start", { messageType: "user", prompt: "继续推进", systemPromptOptions: { sections: {} } });
+    const cReset = await mOwner.emit("agent_before_settle", { outcome: "completed" });
+    assert.equal(cReset?.continue, true, "用户新消息后应清零 nightContinuationCount");
+
+    // 4. pi -p 无头模式下 plan 锁越权脏文件：在 agent_before_settle 单次打回提醒模型回滚，不死循环
+    const mPrint = createMockPi({ cwd: repo, hasUI: false, mode: "print" });
+    zeeExtension(mPrint.pi);
+    await mPrint.commands.get("zee-plan").handler("规划", mPrint.ctx);
+    fs.writeFileSync(path.join(repo, "rogue-headless.ts"), "export const bad = 1;\n", "utf8");
+    const dirty1 = await mPrint.emit("agent_before_settle", { outcome: "completed" });
+    assert.equal(dirty1?.continue, true);
+    assert.equal(dirty1?.entries?.[0]?.customType, "zee-gate-dirty");
+    assert.match(dirty1?.entries?.[0]?.content || "", /rogue-headless\.ts/);
+    const dirty2 = await mPrint.emit("agent_before_settle", { outcome: "completed" });
+    assert.equal(dirty2, undefined, "同一轮无头脏树提醒最多触发 1 次防止死循环");
+
+    // 5. TUI 下先走 agent_before_settle 再走 agent_settled：通知幂等不重复弹两次
+    const mTui = createMockPi({ cwd: repo, hasUI: true, mode: "tui" });
+    zeeExtension(mTui.pi);
+    await mTui.commands.get("zee-plan").handler("TUI规划", mTui.ctx);
+    fs.writeFileSync(path.join(repo, "rogue-tui.ts"), "export const bad = 2;\n", "utf8");
+    const beforeCount = mTui.notifications.length;
+    await mTui.emit("agent_before_settle", { outcome: "completed" });
+    await mTui.emit("agent_settled", { aborted: false });
+    const dirtyWarns = mTui.notifications.slice(beforeCount).filter((n) => /rogue-tui\.ts/.test(n.msg));
+    assert.equal(dirtyWarns.length, 1, "TUI 同一批越权脏改动仅应告警 1 次");
+  } finally {
+    if (prevMax === undefined) delete process.env.ZEE_MAX_NIGHT_CONTINUATIONS;
+    else process.env.ZEE_MAX_NIGHT_CONTINUATIONS = prevMax;
+    if (busDir) fs.rmSync(path.dirname(busDir), { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v5.4.0 P0-2：脱离分支 Worktree 已 commit 严禁强删 + worker-guard 封锁全角色篡改门禁与 riskPaths", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-v54-wt-guard-"));
+  const repo = path.join(tmpDir, "repo");
+  const fakePi = path.join(tmpDir, "fake-pi.mjs");
+  const prevBin = process.env.ZEE_PI_BIN;
+  const prevWorker = process.env.ZEE_WORKER;
+  const prevRole = process.env.ZEE_ROLE;
+  const prevBoot = process.env.ZEE_ALLOW_GATE_BOOTSTRAP;
+  let wtPathToClean = "";
+  try {
+    fs.mkdirSync(path.join(repo, ".agents"), { recursive: true });
+    fs.mkdirSync(path.join(repo, "src", "core"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, ".agents", "zee.project.json"),
+      JSON.stringify({
+        denyCommands: ["npm publish"],
+        riskPaths: ["src/core/payment.ts", "security/**"],
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(path.join(repo, "src", "app.ts"), "export const x = 1;\n", "utf8");
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "z@e.c"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "z"], { cwd: repo });
+    execFileSync("git", ["add", "."], { cwd: repo });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: repo });
+
+    // 1. 脱离分支 (无 branch) worktree 产生新 commit 后干净退出：严禁删除 worktree！
+    fs.writeFileSync(
+      fakePi,
+      `import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+fs.writeFileSync(path.join(process.cwd(), "src", "arena.ts"), "export const cand = 1;\\n", "utf8");
+execFileSync("git", ["add", "."], { cwd: process.cwd() });
+execFileSync("git", ["commit", "-qm", "arena candidate commit"], { cwd: process.cwd() });
+const sha = execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: process.cwd(), encoding: "utf8" }).trim();
+console.log(JSON.stringify({
+  type: "message_end",
+  message: {
+    role: "assistant",
+    stopReason: "stop",
+    content: [{ type: "text", text: "Done.\\nReturn: STATUS: DONE | BRANCH: detached | HEAD_SHA: " + sha + " | UNCERTAINTIES: none" }],
+  },
+}));
+`,
+      "utf8",
+    );
+    process.env.ZEE_PI_BIN = fakePi;
+
+    const m = createMockPi({ cwd: repo });
+    zeeExtension(m.pi);
+    const subTool = m.tools.get("zee_subagent");
+    const res = await subTool.execute(
+      "tc-arena-cand",
+      {
+        task: "实现候选方案并本地提交",
+        role: "coder",
+        worktree: { repoRoot: repo, slug: "arena-demo", lane: "cand-1", baseRef: "HEAD" },
+      },
+      undefined,
+      undefined,
+      m.ctx,
+    );
+    wtPathToClean = res.details.worktreePath;
+    assert.equal(res.details.worktreeCleaned, false, "产生新 commit 的 detached worktree 严禁自动删除");
+    assert.equal(res.details.worktreePreservedReason, "commits_present");
+    assert.equal(fs.existsSync(res.details.worktreePath), true, "worktree 目录必须保留在磁盘上");
+
+    // 显式传 autoCleanup: true 时允许清理
+    const resForceClean = await subTool.execute(
+      "tc-arena-clean",
+      {
+        task: "临时实验",
+        role: "coder",
+        worktree: { repoRoot: repo, slug: "arena-demo", lane: "cand-2", baseRef: "HEAD", autoCleanup: true },
+      },
+      undefined,
+      undefined,
+      m.ctx,
+    );
+    assert.equal(resForceClean.details.worktreeCleaned, true);
+
+    // 2. worker-guard.ts：ZEE_WORKER=1 下连 coder/ui 也硬拒修改门禁配置与 riskPaths
+    process.env.ZEE_WORKER = "1";
+    for (const wRole of ["coder", "ui"]) {
+      process.env.ZEE_ROLE = wRole;
+      const mw = createMockPi({ cwd: repo });
+      zeeWorkerGuard(mw.pi);
+
+      for (const protectedTarget of [
+        ".agents/zee.project.json",
+        "hooks.json",
+        ".agents/verify-ctl.mjs",
+        "tsconfig.json",
+        "src/core/payment.ts",
+        "security/keys.ts",
+      ]) {
+        const blkW = await mw.emit("tool_call", { toolName: "write", input: { path: protectedTarget } });
+        assert.equal(blkW?.block, true, `${wRole} write ${protectedTarget} 必须被硬拦截`);
+        const blkE = await mw.emit("tool_call", { toolName: "edit", input: { path: protectedTarget } });
+        assert.equal(blkE?.block, true, `${wRole} edit ${protectedTarget} 必须被硬拦截`);
+      }
+
+      // 普通业务文件正常放行
+      const allowNormal = await mw.emit("tool_call", { toolName: "edit", input: { path: "src/app.ts" } });
+      assert.equal(allowNormal, undefined);
+    }
+
+    // ZEE_ALLOW_GATE_BOOTSTRAP=1 时允许自举门禁脚本
+    process.env.ZEE_ROLE = "coder";
+    process.env.ZEE_ALLOW_GATE_BOOTSTRAP = "1";
+    const mwBoot = createMockPi({ cwd: repo });
+    zeeWorkerGuard(mwBoot.pi);
+    assert.equal(await mwBoot.emit("tool_call", { toolName: "write", input: { path: ".agents/verify-ctl.mjs" } }), undefined);
+  } finally {
+    if (prevBin === undefined) delete process.env.ZEE_PI_BIN; else process.env.ZEE_PI_BIN = prevBin;
+    if (prevWorker === undefined) delete process.env.ZEE_WORKER; else process.env.ZEE_WORKER = prevWorker;
+    if (prevRole === undefined) delete process.env.ZEE_ROLE; else process.env.ZEE_ROLE = prevRole;
+    if (prevBoot === undefined) delete process.env.ZEE_ALLOW_GATE_BOOTSTRAP; else process.env.ZEE_ALLOW_GATE_BOOTSTRAP = prevBoot;
+    if (wtPathToClean && fs.existsSync(path.dirname(path.dirname(wtPathToClean)))) {
+      fs.rmSync(path.dirname(path.dirname(wtPathToClean)), { recursive: true, force: true });
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v5.4.0 P0-3：ZeeSubagentParams 严格 Schema 拒绝未知字段 + ctx.model 自动兜底 authorFamily 与异构自动路由", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-v54-schema-fam-"));
+  const cfgPath = path.join(tmpDir, "zee-config.json");
+  const healthPath = path.join(tmpDir, "provider-health.json");
+  const argsFile = path.join(tmpDir, "spawn-args.json");
+  const fakePi = path.join(tmpDir, "fake-pi.mjs");
+  const prevCfg = process.env.ZEE_CONFIG_PATH;
+  const prevHealth = process.env.ZEE_PROVIDER_HEALTH_PATH;
+  const prevBin = process.env.ZEE_PI_BIN;
+  try {
+    fs.writeFileSync(
+      fakePi,
+      `import fs from "node:fs";
+fs.writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)), "utf8");
+console.log(JSON.stringify({
+  type: "message_end",
+  message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Return: VERDICT: APPROVE" }] },
+}));
+`,
+      "utf8",
+    );
+    process.env.ZEE_PI_BIN = fakePi;
+    process.env.ZEE_CONFIG_PATH = cfgPath;
+    process.env.ZEE_PROVIDER_HEALTH_PATH = healthPath;
+
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        version: 3,
+        harnesses: {
+          pi: {
+            slots: {
+              workhorse: { prefer: { family: "openai", providerInstanceId: "magpie", model: "auto/gpt-6.2-astra" } },
+              adversary: { prefer: { family: "claude", providerInstanceId: "magpie", model: "magpie-2/vm/claude-sonnet-5-5" } },
+            },
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const m = createMockPi({ cwd: tmpDir, model: { id: "auto/gpt-6.2-astra", provider: "magpie" } });
+    zeeExtension(m.pi);
+    const subTool = m.tools.get("zee_subagent");
+
+    // 1. 严格 Schema：additionalProperties === false 且未知字段硬拒
+    assert.equal(subTool.parameters.additionalProperties, false);
+    assert.equal(subTool.parameters.properties.worktree.inner.additionalProperties, false);
+    await assert.rejects(
+      () => subTool.execute("tc-bad-field", { role: "reviewer", author_family: "openai", task: "review" }, undefined, undefined, m.ctx),
+      /未知字段 "author_family"/,
+    );
+
+    // 2. 漏传 authorFamily 时，自动以 ctx.model 推导 openai 家族并硬拒同家族 reviewer
+    await assert.rejects(
+      () => subTool.execute("tc-ctx-same", { role: "reviewer", provider: "magpie", model: "auto/gpt-6.2-astra", task: "review" }, undefined, undefined, m.ctx),
+      /跨家族拦截/,
+    );
+
+    // 3. 同时漏传 authorFamily 和 model 时，自动路由到配置中的健康异构 claude 模型
+    const routedRes = await subTool.execute("tc-auto-het", { role: "reviewer", task: "独立审查变更" }, undefined, undefined, m.ctx);
+    const spawnedArgs = JSON.parse(fs.readFileSync(argsFile, "utf8"));
+    assert.ok(spawnedArgs.includes("magpie-2/vm/claude-sonnet-5-5"), "未传 model 的 reviewer 应自动选用异构 adversary 模型");
+    assert.doesNotMatch(routedRes.content[0].text, /\[单家族降级\]/);
+
+    // 4. 若无可用异构模型且非 singleFamily，未传 model 的 reviewer 禁止默认继承父会话同家族模型
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        version: 3,
+        harnesses: {
+          pi: {
+            slots: {
+              adversary: { prefer: { family: "openai", providerInstanceId: "magpie", model: "auto/gpt-6.2-astra" } },
+            },
+          },
+        },
+      }),
+      "utf8",
+    );
+    await assert.rejects(
+      () => subTool.execute("tc-no-het", { role: "reviewer", task: "review" }, undefined, undefined, m.ctx),
+      /跨家族拦截/,
+    );
+
+    // 5. singleFamily: true 时，未传 model 也 100% 注入 [单家族降级] 横幅
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        version: 3,
+        harnesses: {
+          pi: {
+            singleFamily: true,
+            slots: {
+              adversary: { prefer: { family: "openai", providerInstanceId: "magpie", model: "auto/gpt-6.2-astra" } },
+            },
+          },
+        },
+      }),
+      "utf8",
+    );
+    const sfRes = await subTool.execute("tc-sf-nomodel", { role: "reviewer", task: "review" }, undefined, undefined, m.ctx);
+    assert.match(sfRes.content[0].text, /\[单家族降级\]/);
+  } finally {
+    if (prevCfg === undefined) delete process.env.ZEE_CONFIG_PATH; else process.env.ZEE_CONFIG_PATH = prevCfg;
+    if (prevHealth === undefined) delete process.env.ZEE_PROVIDER_HEALTH_PATH; else process.env.ZEE_PROVIDER_HEALTH_PATH = prevHealth;
+    if (prevBin === undefined) delete process.env.ZEE_PI_BIN; else process.env.ZEE_PI_BIN = prevBin;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v5.4.0 P0-5：before_agent_start 技能去重防旧副本遮蔽 + 精简 buildZeeSection + zee_subagent 自动装配契约与回执验真", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-v54-skills-brief-"));
+  const repo = path.join(tmpDir, "repo");
+  const fakePi = path.join(tmpDir, "fake-pi.mjs");
+  const promptOut = path.join(tmpDir, "prompt.txt");
+  const prevBin = process.env.ZEE_PI_BIN;
+  const prevScenario = process.env.ZEE_RECEIPT_SCENARIO;
+  try {
+    fs.mkdirSync(path.join(repo, ".agents"), { recursive: true });
+    fs.writeFileSync(path.join(repo, ".agents", "zee.project.json"), JSON.stringify({ denyCommands: ["npm publish"] }), "utf8");
+    fs.writeFileSync(path.join(repo, "index.ts"), "export const a = 1;\n", "utf8");
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "z@e.c"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "z"], { cwd: repo });
+    execFileSync("git", ["add", "."], { cwd: repo });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: repo });
+
+    // 1. 技能去重防遮蔽 + 自动注入 3 个包内唤醒技能 + 精简路由段
+    const bundled = loadBundledAutoSkills();
+    assert.deepEqual(bundled.map((s) => s.name), ["zee", "zee-why", "zee-catchup"]);
+
+    const m = createMockPi({ cwd: repo });
+    zeeExtension(m.pi);
+    const skills = [
+      { name: "zee", description: "stale copy", filePath: "/Users/fake/.agents/skills/zee/SKILL.md", baseDir: "/Users/fake/.agents/skills/zee", disableModelInvocation: false },
+      { name: "zee-arena", description: "stale explicit", filePath: "/Users/fake/.agents/skills/zee-arena/SKILL.md", baseDir: "/Users/fake/.agents/skills/zee-arena", disableModelInvocation: true },
+      { name: "my-local-skill", description: "keep me", filePath: "/repo/.agents/skills/my-local-skill/SKILL.md", baseDir: "/repo/.agents/skills/my-local-skill", disableModelInvocation: false },
+    ];
+    const sections = {};
+    await m.emit("before_agent_start", { messageType: "user", prompt: "帮我重构", systemPromptOptions: { skills, sections } });
+    assert.deepEqual(skills.map((s) => s.name), ["my-local-skill", "zee", "zee-why", "zee-catchup"]);
+    assert.ok(skills.find((s) => s.name === "zee").filePath.startsWith(path.join(REPO_ROOT, "skills", "zee")), "必须替换为包内最新 SKILL.md");
+    assert.match(sections.zee, /zee 个人主厨自动驾驶路由/);
+    assert.doesNotMatch(sections.zee, /zee-unslop/, "buildZeeSection 不应再重复罗列全部 14 个技能名称");
+
+    await m.commands.get("zee-mode").handler("off", m.ctx);
+    await m.emit("before_agent_start", { messageType: "user", prompt: "hi", systemPromptOptions: { skills, sections } });
+    assert.deepEqual(skills.map((s) => s.name), ["my-local-skill"], "mode=off 时应移除全部 zee* 技能");
+    await m.commands.get("zee-mode").handler("auto", m.ctx);
+
+    // 2. zee_subagent 入向自动装配契约 + 出向 verifyWorkerReceipt 脏树与缺 VERDICT 告警
+    fs.writeFileSync(
+      fakePi,
+      `import fs from "node:fs";
+import path from "node:path";
+const promptArg = process.argv.at(-1) || "";
+fs.writeFileSync(${JSON.stringify(promptOut)}, promptArg, "utf8");
+const sc = process.env.ZEE_RECEIPT_SCENARIO || "";
+let text = "Return: STATUS: DONE | BRANCH: main | HEAD_SHA: abc1234 | UNCERTAINTIES: none";
+if (sc === "dirty_coder") {
+  fs.writeFileSync(path.join(process.cwd(), "uncommitted.ts"), "export const dirty = 1;\\n", "utf8");
+} else if (sc === "missing_verdict") {
+  text = "I checked the diff and it looks fine.";
+} else if (sc === "human_review") {
+  text = "Sandbox lacks live OAuth secret.\\nReturn: VERDICT: NEEDS_HUMAN_REVIEW";
+}
+console.log(JSON.stringify({
+  type: "message_end",
+  message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text }] },
+}));
+`,
+      "utf8",
+    );
+    process.env.ZEE_PI_BIN = fakePi;
+
+    const subTool = m.tools.get("zee_subagent");
+    process.env.ZEE_RECEIPT_SCENARIO = "dirty_coder";
+    const coderRes = await subTool.execute("tc-dirty-coder", { role: "coder", task: "实现登录接口" }, undefined, undefined, m.ctx);
+    const receivedPrompt = fs.readFileSync(promptOut, "utf8");
+    assert.match(receivedPrompt, /# zee Worker Standing Contract/, "应自动前置 worker.md 契约");
+    assert.match(receivedPrompt, /# 角色卡：Coder/, "应自动前置角色卡");
+    assert.match(receivedPrompt, /npm publish/, "应自动附带项目 denyCommands");
+    assert.equal(coderRes.details.receipt?.ok, false);
+    assert.match(coderRes.content[0].text, /\[HANDOFF_CONTRACT_WARNING\][\s\S]*DIRTY_WORKTREE/);
+    fs.rmSync(path.join(repo, "uncommitted.ts"), { force: true });
+
+    process.env.ZEE_RECEIPT_SCENARIO = "missing_verdict";
+    const revBad = await subTool.execute(
+      "tc-rev-bad",
+      { role: "reviewer", model: "claude-sonnet-4-5", authorFamily: "openai", task: "审查变更" },
+      undefined,
+      undefined,
+      m.ctx,
+    );
+    assert.equal(revBad.details.receipt?.ok, false);
+    assert.match(revBad.content[0].text, /\[HANDOFF_CONTRACT_WARNING\][\s\S]*MISSING_VERDICT/);
+
+    process.env.ZEE_RECEIPT_SCENARIO = "human_review";
+    const revHuman = await subTool.execute(
+      "tc-rev-human",
+      { role: "reviewer", model: "claude-sonnet-4-5", authorFamily: "openai", task: "审查外部支付回调" },
+      undefined,
+      undefined,
+      m.ctx,
+    );
+    assert.equal(revHuman.details.receipt?.ok, true);
+    assert.equal(revHuman.details.receipt?.verdict, "NEEDS_HUMAN_REVIEW");
+    assert.doesNotMatch(revHuman.content[0].text, /\[HANDOFF_CONTRACT_WARNING\]/);
+  } finally {
+    if (prevBin === undefined) delete process.env.ZEE_PI_BIN; else process.env.ZEE_PI_BIN = prevBin;
+    if (prevScenario === undefined) delete process.env.ZEE_RECEIPT_SCENARIO; else process.env.ZEE_RECEIPT_SCENARIO = prevScenario;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v5.4.0 P1-1/P1-2/P1-3：自动绑总线、100% 硬预算断路、成本与 events.jsonl、抢救脱敏、乒乓死循环早停、session_compact 胶囊与 HUD 增强", async () => {
+  // 0. 纯函数校验：构建/测试命令归一化与 6 步交替周期检测
+  assert.equal(normalizeBuildOrTestCommand("bash", { command: "cd /tmp/app && CI=1 npm test 2>&1" }), "npm test");
+  assert.equal(normalizeBuildOrTestCommand("bash", { command: "git status" }), null);
+  assert.equal(isAlternatingSixStepCycle(["a", "b", "a", "b", "a", "b"], false), true);
+  assert.equal(isAlternatingSixStepCycle(["edit:a.ts:OK", "read:a.ts:OK", "edit:a.ts:OK", "read:a.ts:OK", "edit:a.ts:OK", "read:a.ts:OK"], true), false);
+  assert.equal(isAlternatingSixStepCycle(["edit:a.ts:OK", "bash:./check.sh:ERR", "edit:a.ts:OK", "bash:./check.sh:ERR", "edit:a.ts:OK", "bash:./check.sh:ERR"], true), true);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-v54-p1-all-"));
+  const repo = path.join(tmpDir, "repo");
+  const fakePi = path.join(tmpDir, "fake-pi.mjs");
+  const spawnMarker = path.join(tmpDir, "spawn-count.txt");
+  const zeeTool = path.join(REPO_ROOT, "skills", "zee", "scripts", "zee-tool.mjs");
+  const prevBin = process.env.ZEE_PI_BIN;
+  const prevLoopMode = process.env.ZEE_FAKE_LOOP_MODE;
+  let busDir = "";
+  try {
+    fs.mkdirSync(repo, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    fs.writeFileSync(
+      fakePi,
+      `import fs from "node:fs";
+const out = (o) => console.log(JSON.stringify(o));
+const prev = fs.existsSync(${JSON.stringify(spawnMarker)}) ? Number(fs.readFileSync(${JSON.stringify(spawnMarker)}, "utf8")) : 0;
+fs.writeFileSync(${JSON.stringify(spawnMarker)}, String(prev + 1), "utf8");
+const mode = process.env.ZEE_FAKE_LOOP_MODE || "normal";
+if (mode === "cmd_fail_3") {
+  for (let i = 1; i <= 3; i++) {
+    out({ type: "tool_execution_start", toolName: "edit", toolCallId: "e" + i, args: { path: "src/a.ts", newText: "v" + i } });
+    out({ type: "tool_execution_end", toolName: "edit", toolCallId: "e" + i, isError: false });
+    out({ type: "tool_execution_start", toolName: "bash", toolCallId: "b" + i, args: { command: "npm test" } });
+    out({ type: "tool_execution_end", toolName: "bash", toolCallId: "b" + i, isError: true });
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  await new Promise((r) => setTimeout(r, 5000));
+} else if (mode === "pingpong_6") {
+  const secretLeak = "token=" + ["sk", "proj", "1234567890abcdefghijklmnop"].join("-") + " " + "x".repeat(2200);
+  out({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: secretLeak } });
+  for (let i = 1; i <= 3; i++) {
+    out({ type: "tool_execution_start", toolName: "read", toolCallId: "r" + i, args: { path: "src/same.ts" } });
+    out({ type: "tool_execution_end", toolName: "read", toolCallId: "r" + i, isError: false });
+    out({ type: "tool_execution_start", toolName: "grep", toolCallId: "g" + i, args: { pattern: "needle" } });
+    out({ type: "tool_execution_end", toolName: "grep", toolCallId: "g" + i, isError: false });
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  await new Promise((r) => setTimeout(r, 5000));
+} else {
+  out({
+    type: "message_end",
+    message: {
+      role: "assistant",
+      model: "claude-x",
+      stopReason: "stop",
+      usage: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, cost: { total: 0.25 } },
+      content: [{ type: "text", text: "Return: VERDICT: DONE" }],
+    },
+  });
+}
+`,
+      "utf8",
+    );
+    process.env.ZEE_PI_BIN = fakePi;
+
+    const init = JSON.parse(execFileSync(process.execPath, [zeeTool, "init-run", repo, "p1-bus"], { encoding: "utf8" }));
+    busDir = init.busDir;
+    const statePath = path.join(busDir, "state.json");
+    const st = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    st.status = "running";
+    st.conversationId = "sess-p1";
+    st.budget = { maxDelegates: 3, maxCostUsd: 1.0, cutoffRatio: 0.7 };
+    st.units = [
+      { id: "U1", title: "基础底座", status: "done" },
+      { id: "U2", title: "接口层", status: "pending" },
+      { id: "U3", title: "视图层", status: "pending" },
+    ];
+    st.readyParallelBatch = ["U2", "U3"];
+    st.predicate = "npm test";
+    fs.writeFileSync(statePath, JSON.stringify(st, null, 2), "utf8");
+    const fakeAssignKey = ["api", "key"].join("_");
+    const fakeSecretVal = ["sk", "secret", "value", "123456"].join("-");
+    fs.appendFileSync(
+      path.join(busDir, "decisions.tsv"),
+      `${new Date().toISOString()}\tU1\timpl\t配置密钥 ${fakeAssignKey}="${fakeSecretVal}"\treason\tev\tpass\n`,
+      "utf8",
+    );
+
+    const m = createMockPi({ cwd: repo, sessionId: "sess-p1" });
+    zeeExtension(m.pi);
+    const subTool = m.tools.get("zee_subagent");
+
+    // 1. 缺省 busDir 派发只读 scout：自动绑活跃总线、累加 state.json.usage 并追加 events.jsonl
+    process.env.ZEE_FAKE_LOOP_MODE = "normal";
+    await subTool.execute("tc-auto-bus-1", { role: "scout", task: "摸底入口" }, undefined, undefined, m.ctx);
+    const stAfter1 = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    assert.equal(stAfter1.delegatesDispatched, 1);
+    assert.equal(stAfter1.usage.costUsd, 0.25);
+    assert.equal(stAfter1.usage.totalTokens, 150);
+    const eventsLines1 = fs.readFileSync(path.join(busDir, "events.jsonl"), "utf8").trim().split(/\r?\n/);
+    assert.ok(eventsLines1.some((l) => JSON.parse(l).type === "subagent_end" && JSON.parse(l).delegateId === "tc-auto-bus-1"));
+
+    // 2. 构建/测试命令累计失败达 3 次（中间夹成功 edit）触发 stagnancy_loop 早停
+    process.env.ZEE_FAKE_LOOP_MODE = "cmd_fail_3";
+    const loopRes1 = await subTool.execute("tc-loop-cmd", { role: "coder", task: "修单测" }, undefined, undefined, m.ctx);
+    assert.equal(loopRes1.details.status, "stagnancy_loop");
+    assert.match(loopRes1.content[0].text, /STAGNANCY_LOOP_PARTIAL[\s\S]*npm test/);
+
+    // 3. 最近 6 步 [A,B,A,B,A,B] 交替死循环早停 + >2KB 抢救稿写前脱敏 redactSensitiveText
+    process.env.ZEE_FAKE_LOOP_MODE = "pingpong_6";
+    const loopRes2 = await subTool.execute("tc-loop-ab", { role: "scout", task: "查代码" }, undefined, undefined, m.ctx);
+    assert.equal(loopRes2.details.status, "stagnancy_loop");
+    assert.match(loopRes2.content[0].text, /\[A,B,A,B,A,B\]/);
+    assert.ok(loopRes2.details.partialArtifactPath && fs.existsSync(loopRes2.details.partialArtifactPath));
+    const savedPartial = fs.readFileSync(loopRes2.details.partialArtifactPath, "utf8");
+    assert.doesNotMatch(savedPartial, /1234567890abcdef/, "抢救稿落盘前必须脱敏密钥");
+    assert.match(savedPartial, /\[REDACTED\]/);
+
+    // 直接测试 persistPartialSalvage 脱敏
+    const directSalvage = persistPartialSalvage(busDir, "coder", `${"Bea" + "rer"} abcdefghijklmnopqrstuvwx ${"z".repeat(2100)}`);
+    assert.ok(directSalvage);
+    assert.doesNotMatch(fs.readFileSync(directSalvage, "utf8"), /abcdefghijklmnopqrstuvwx/);
+
+    // 4. 已派发 3/3 达 100% 预算上限：第 4 次派发立即返回 isError: true 硬阻断，且 0 子进程开销！
+    const countBeforeBlock = Number(fs.readFileSync(spawnMarker, "utf8"));
+    const blockedRes = await subTool.execute("tc-over-budget", { role: "scout", task: "超支调用" }, undefined, undefined, m.ctx);
+    const countAfterBlock = Number(fs.readFileSync(spawnMarker, "utf8"));
+    assert.equal(blockedRes.isError, true);
+    assert.equal(blockedRes.details.budgetExhausted, true);
+    assert.match(blockedRes.content[0].text, /\[BUDGET_EXHAUSTED\]/);
+    assert.equal(countAfterBlock, countBeforeBlock, "硬预算断路不得启动任何子进程");
+
+    // 5. session_compact：注入 <= 8 行紧凑脱敏总线胶囊 (deliverAs: "nextTurn", triggerTurn: false)
+    await m.commands.get("zee-plan").handler("锁状态同步", m.ctx);
+    await m.emit("session_compact", { reason: "threshold", willRetry: false });
+    assert.equal(m.customMessages.length, 1);
+    const pickup = m.customMessages[0];
+    assert.equal(pickup.msg.customType, "zee-compact-pickup");
+    assert.equal(pickup.msg.display, false);
+    assert.deepEqual(pickup.opts, { triggerTurn: false, deliverAs: "nextTurn" });
+    const capsuleLines = pickup.msg.content.split(/\r?\n/);
+    assert.ok(capsuleLines.length <= 8, `紧凑胶囊必须 <= 8 行，实际 ${capsuleLines.length} 行`);
+    assert.match(pickup.msg.content, /p1-bus/);
+    assert.match(pickup.msg.content, /writeGate: plan/);
+    assert.match(pickup.msg.content, /readyBatch=\[U2,U3\]/);
+    assert.doesNotMatch(pickup.msg.content, /secret-value-123456/, "胶囊中的历史决策必须脱敏");
+
+    // 6. HUD 支持渲染 readyParallelBatch、allRemainingBlocked 与 usage.costUsd，且窄屏不超宽
+    const hudRun = readActiveHudRun(repo);
+    assert.deepEqual(hudRun?.readyParallelBatch, ["U2", "U3"]);
+    assert.equal(hudRun?.costUsd, 0.25);
+    const hudLinesReady = hudLib.renderHudLines(
+      { routingMode: "auto", writeGate: "none", nightWarning: false, run: hudRun, subagents: [], now: Date.now() },
+      90,
+    );
+    const hudTextReady = hudLinesReady.join("\n");
+    assert.match(hudTextReady, /⚡可并发\[U2,U3\]/);
+    assert.match(hudTextReady, /\$0\.250/);
+    for (const l of hudLinesReady) assert.ok(hudLib.textWidth(l) <= 90);
+
+    const blockedHudLines = hudLib.renderZeeHud(
+      {
+        routingMode: "auto",
+        writeGate: "none",
+        nightWarning: false,
+        run: { ...hudRun, allRemainingBlocked: true },
+        subagents: [],
+        now: Date.now(),
+      },
+      90,
+    );
+    assert.match(blockedHudLines.join("\n"), /⚠ 剩余单元全部阻塞/);
+    for (const l of hudLib.renderZeeHud({ routingMode: "auto", writeGate: "none", nightWarning: false, run: { ...hudRun, allRemainingBlocked: true }, subagents: [], now: Date.now() }, 40)) {
+      assert.ok(hudLib.textWidth(l) <= 40);
+    }
+  } finally {
+    if (prevBin === undefined) delete process.env.ZEE_PI_BIN; else process.env.ZEE_PI_BIN = prevBin;
+    if (prevLoopMode === undefined) delete process.env.ZEE_FAKE_LOOP_MODE; else process.env.ZEE_FAKE_LOOP_MODE = prevLoopMode;
+    if (busDir) fs.rmSync(path.dirname(busDir), { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

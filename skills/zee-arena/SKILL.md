@@ -1,6 +1,6 @@
 ---
 name: zee-arena
-description: Zee 多模型竞速（移植自 pstack arena）：同一个任务让 2 个以上不同家族的模型各自在独立工作树里做一版，跨家族裁判按隐藏评分表盲评，选一版做底子再手工嫁接其他版本的亮点，最后实机验证。适合 UI 改版出几版、架构方案对比、难题多解。触发词：竞速、出几版对比、多模型 PK、赛马、arena
+description: Zee 多模型竞速（移植自 pstack arena）：同一个任务让 2 个以上不同家族的模型各自在独立工作树里做一版，跨家族裁判按隐藏评分表盲评，选一版做底子再手工嫁接其他版本的亮点，最后实机验证。仅在用户显式调用 /zee-arena 时激活。
 disable-model-invocation: true
 ---
 
@@ -21,7 +21,7 @@ disable-model-invocation: true
 
 | 宿主 | 派发方式 |
 | :--- | :--- |
-| Pi | `zee_subagent(role:"coder", provider, model, thinkingLevel, busDir, worktree:{repoRoot, slug:"arena-<slug>", lane:"cand-<n>", baseRef:"HEAD"})`，省略 `timeoutMs` |
+| Pi | `zee_subagent(role:"coder", provider, model, thinkingLevel, busDir, worktree:{repoRoot, slug:"arena-<slug>", lane:"cand-<n>", branch: "arena-<slug>-cand-<n>", baseRef:"HEAD"})`，省略 `timeoutMs` |
 | AGY | `invoke_subagent(TypeName:"self", Workspace:"branch", Model:"inherit")`（单家族，首行标 `[单家族降级]`）；已在 `/swarm` 中可用 Gemini 4 异构面板 |
 | T3 | `delegate_task(target: delegateTarget, isolation:"worktree")` |
 | Codex / CC | 先 `<ZEE_TOOL> worktree-create <repoRoot> arena-<slug> cand-<n> HEAD`，再原生 subagent / `Agent` |

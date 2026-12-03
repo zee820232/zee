@@ -1,6 +1,6 @@
 ---
 name: zee-plan
-description: Zee 显式只规划入口：探索摸底、原型探针、2-Shape 对比、极简决策澄清与原子 unit 批量落盘（带 plan 锁不写业务码）
+description: Zee 显式只规划入口：探索摸底、原型探针、2-Shape 对比、极简决策澄清与原子 unit 批量落盘（带 plan 锁不写业务码）。仅在用户显式调用 /zee-plan 时激活。
 disable-model-invocation: true
 ---
 

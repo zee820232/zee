@@ -1,5 +1,5 @@
 /**
- * zee 共享仓库 / 路径 / Worktree / 进程与文本安全辅助模块（v5.2.0）
+ * zee 共享仓库 / 路径 / Worktree / 进程与文本安全辅助模块（v5.4.0）
  *
  * 统一收敛 pi-extension/index.ts、skills/zee/scripts/zee-tool.mjs 与 scripts/agy-guard.mjs
  * 的公共逻辑，消除三处重复实现与跨平台漂移。
@@ -265,4 +265,98 @@ export function killProcessTree(proc, { force = false } = {}) {
   } catch {
     // Process already exited
   }
+}
+
+export function redactSensitiveText(text) {
+  if (text === null || text === undefined) return "";
+  let out = String(text);
+  if (!out) return "";
+
+  // 1. PEM 私钥块与单行私钥头
+  out = out.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED]");
+  out = out.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\r\n]*/g, "[REDACTED]");
+
+  // 2. URL 内嵌 user:pass@ 凭证
+  out = out.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, "$1[REDACTED]@");
+
+  // 3. Authorization Bearer <token> (>= 16 位)
+  out = out.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{16,}/gi, "Bearer [REDACTED]");
+
+  // 4. 主流云厂商与模型平台 API Key / Token 前缀
+  out = out.replace(
+    /\b(?:sk-ant-[A-Za-z0-9_-]{12,}|sk-proj-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{12,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z\-_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g,
+    "[REDACTED]",
+  );
+
+  // 5. 敏感字段赋值（带引号与无引号形式）
+  out = out.replace(
+    /([`"']?(?:password|passwd|secret|client_secret|api_key|apikey|access_token|private_key)[`"']?\s*[:=]\s*[`"'])(?!\[REDACTED\]|<REDACTED>|(?:null|true|false|none|undefined)[`"'])([^`"'\r\n]{4,})([`"'])/gi,
+    "$1[REDACTED]$3",
+  );
+  out = out.replace(
+    /(\b(?:password|passwd|secret|client_secret|api_key|apikey|access_token|private_key)\s*[:=]\s*)(?!\[REDACTED\]|<REDACTED>|["'`]|(?:null|true|false|none|undefined)\b)([^\s&"',;}{]{4,})/gi,
+    "$1[REDACTED]",
+  );
+
+  return out;
+}
+
+export function redactSensitiveValue(value, depth = 0) {
+  if (depth > 8 || value === null || value === undefined) return value;
+  if (typeof value === "string") return redactSensitiveText(value);
+  if (Array.isArray(value)) return value.map((item) => redactSensitiveValue(item, depth + 1));
+  if (typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (typeof v === "string" && /^(?:password|passwd|secret|client_secret|api_key|apikey|access_token|private_key)$/i.test(k)) {
+        out[k] = v && !/^(?:\[REDACTED\]|<REDACTED>|null|none)$/i.test(v) ? "[REDACTED]" : v;
+      } else {
+        out[k] = redactSensitiveValue(v, depth + 1);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+export function appendBusEvent(busDir, eventObj) {
+  try {
+    if (!busDir || typeof busDir !== "string") return false;
+    const resolvedBus = path.resolve(busDir);
+    if (!fs.existsSync(resolvedBus) || !fs.statSync(resolvedBus).isDirectory()) return false;
+    const rawObj = eventObj && typeof eventObj === "object" && !Array.isArray(eventObj) ? eventObj : { message: String(eventObj ?? "") };
+    const sanitized = redactSensitiveValue(rawObj);
+    const record = {
+      ts: typeof sanitized.ts === "string" && sanitized.ts.trim() ? sanitized.ts.trim() : new Date().toISOString(),
+      ...sanitized,
+    };
+    const eventsPath = path.join(resolvedBus, "events.jsonl");
+    const line = JSON.stringify(record) + "\n";
+    try {
+      withFileLock(eventsPath, () => {
+        fs.appendFileSync(eventsPath, line, "utf8");
+      }, { timeoutMs: 1500 });
+    } catch {
+      fs.appendFileSync(eventsPath, line, "utf8");
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function detectHostConversationId(explicitCid) {
+  if (typeof explicitCid === "string") {
+    const trimmed = explicitCid.trim();
+    const low = trimmed.toLowerCase();
+    if (low === "none" || low === "null") return null;
+    if (trimmed) return trimmed;
+  }
+  const agy = typeof process.env.ANTIGRAVITY_CONVERSATION_ID === "string" ? process.env.ANTIGRAVITY_CONVERSATION_ID.trim() : "";
+  if (agy) return agy;
+  const pi = typeof process.env.PI_SESSION_ID === "string" ? process.env.PI_SESSION_ID.trim() : "";
+  if (pi) return pi;
+  const t3 = typeof process.env.T3CODE_THREAD_ID === "string" ? process.env.T3CODE_THREAD_ID.trim() : "";
+  if (t3) return t3;
+  return null;
 }

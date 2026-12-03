@@ -6,18 +6,28 @@ import path from "node:path";
 import test from "node:test";
 import {
   RUNS_ROOT,
+  assembleRoleBrief,
+  checkBudgetGate,
   checkProjectDenyCommands,
   enforcePiRoleTools,
   evaluateDestructiveCommand,
+  evaluateNightContinuation,
   extractModelFamily,
   getAllNestedCommands,
   isAllowedZeeTmpPath,
+  isProtectedGateOrRiskPath,
   isReadOnlyRoleWriteAllowed,
   isWriteAllowedUnderGate,
   stripHeredocBodies,
   tokenizeShell,
+  verifyWorkerReceipt,
 } from "../skills/zee/scripts/lib/guard-core.mjs";
+import { renderCliHudSnapshot } from "../skills/zee/scripts/lib/hud-render.mjs";
+import { recordModelCooldown } from "../skills/zee/scripts/lib/provider-health.mjs";
 import {
+  appendBusEvent,
+  detectHostConversationId,
+  redactSensitiveText,
   repoKeyCandidates,
   repoKeyFor,
   resolveGitRoot,
@@ -35,6 +45,14 @@ test("isWriteAllowedUnderGate 与 isReadOnlyRoleWriteAllowed 精准守卫规划/
     assert.equal(isWriteAllowedUnderGate("SPEC.md", repo, "plan"), true);
     assert.equal(isWriteAllowedUnderGate("DESIGN.md", repo, "plan"), true);
     assert.equal(isWriteAllowedUnderGate(".agents/zee.project.json", repo, "plan"), true);
+    fs.mkdirSync(path.join(repo, ".agents"), { recursive: true });
+    fs.writeFileSync(path.join(repo, ".agents", "zee.project.json"), "{}\n", "utf8");
+    assert.equal(
+      isWriteAllowedUnderGate(".agents/zee.project.json", repo, "plan"),
+      false,
+      "已存在的 .agents/zee.project.json 在 plan 锁下禁止覆写",
+    );
+    fs.rmSync(path.join(repo, ".agents", "zee.project.json"), { force: true });
     assert.equal(isWriteAllowedUnderGate("docs/plans/arch.md", repo, "plan"), true);
     assert.equal(isWriteAllowedUnderGate("docs/arch.md", repo, "plan"), false);
     assert.equal(isWriteAllowedUnderGate("GLOSSARY.md", repo, "plan"), true);
@@ -241,5 +259,287 @@ test("软链路径归一化：repoKeyFor / resolveGitRoot / isWriteAllowedUnderG
     }
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("v5.4.0 redactSensitiveText / appendBusEvent / detectHostConversationId 与 provider-health 落盘脱敏", () => {
+  const openAiKey = ["sk", "proj", "1234567890abcdefghij"].join("-");
+  const anthropicKey = ["sk", "ant", "api03", "1234567890abcdef"].join("-");
+  const ghpKey = `ghp_${"A1b2C3d4E5f6G7h8I9j0"}`;
+  const ghoKey = `gho_${"Z9y8X7w6V5u4T3s2R1q0"}`;
+  const ghPat = `github_pat_${"11ABCDEFG0123456789_abcdef"}`;
+  const glPat = `glpat-${"1234567890abcdef"}`;
+  const awsKey = `AKIA${"0123456789ABCDEF"}`;
+  const googleKey = `AIza${"0123456789abcdefghijklmnopqrstuvwxyz_"}`.slice(0, 39);
+  const slackKey = ["xoxb", "1234567890", "abcdefghij"].join("-");
+  const pemHeader = ["BEGIN", "RSA", "PRIVATE", "KEY"].join(" ");
+  const pemFooter = ["END", "RSA", "PRIVATE", "KEY"].join(" ");
+  const pemBlock = `-----${pemHeader}-----\nMIIEpAIBAAKCAQEA1234567890\n-----${pemFooter}-----`;
+  const bearerTok = `Bearer ${"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"}`;
+  const credUrl = "https://admin:s3cr3tPass@db.internal.example.com:5432/app";
+  const apiKeyField = ["api", "key"].join("_");
+
+  const raw = [
+    openAiKey,
+    anthropicKey,
+    ghpKey,
+    ghoKey,
+    ghPat,
+    glPat,
+    awsKey,
+    googleKey,
+    slackKey,
+    pemBlock,
+    bearerTok,
+    credUrl,
+    `${apiKeyField}="my_super_secret_val"`,
+    "password=topsecretpw123",
+  ].join(" | ");
+
+  const redacted = redactSensitiveText(raw);
+  assert.doesNotMatch(redacted, /1234567890abcdef|s3cr3tPass|my_super_secret_val|topsecretpw123|MIIEpAIBAAKCAQEA/);
+  assert.match(redacted, /\[REDACTED\]/);
+  assert.match(redacted, /Bearer \[REDACTED\]/);
+  assert.match(redacted, /https:\/\/\[REDACTED\]@db\.internal\.example\.com/);
+
+  // appendBusEvent 脱敏写盘 + 不存在目录静默返回 false
+  const tmp = makeTempRepo();
+  const healthFile = path.join(tmp, "provider-health.json");
+  try {
+    assert.equal(appendBusEvent(path.join(tmp, "nonexistent-bus"), { type: "noop" }), false);
+    assert.equal(appendBusEvent(tmp, { type: "subagent_done", error: `err with ${openAiKey}`, [apiKeyField]: "raw_secret_val" }), true);
+    const evLine = JSON.parse(fs.readFileSync(path.join(tmp, "events.jsonl"), "utf8").trim());
+    assert.ok(evLine.ts);
+    assert.equal(evLine.type, "subagent_done");
+    assert.equal(evLine.api_key, "[REDACTED]");
+    assert.doesNotMatch(evLine.error, /1234567890abcdef/);
+    assert.match(evLine.error, /\[REDACTED\]/);
+
+    // recordModelCooldown 落盘前对 errorSnippet / reason 脱敏
+    recordModelCooldown(
+      "magpie",
+      "auto/gpt-6.2-astra",
+      { kind: "rate_limit", reason: `429 key=${ghpKey}`, errorSnippet: `Auth failed: ${bearerTok} ${awsKey}` },
+      healthFile,
+    );
+    const savedHealth = fs.readFileSync(healthFile, "utf8");
+    assert.doesNotMatch(savedHealth, /A1b2C3d4E5f6|eyJhbGciOiJIUzI1NiIs|AKIA0123456789/);
+    assert.match(savedHealth, /\[REDACTED\]/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // detectHostConversationId 严格优先级：explicit (none->null) > ANTIGRAVITY_CONVERSATION_ID > PI_SESSION_ID > T3CODE_THREAD_ID
+  const prevEnv = {
+    agy: process.env.ANTIGRAVITY_CONVERSATION_ID,
+    pi: process.env.PI_SESSION_ID,
+    t3: process.env.T3CODE_THREAD_ID,
+  };
+  try {
+    process.env.ANTIGRAVITY_CONVERSATION_ID = "agy-cid-1";
+    process.env.PI_SESSION_ID = "pi-sid-2";
+    process.env.T3CODE_THREAD_ID = "t3-tid-3";
+    assert.equal(detectHostConversationId("none"), null);
+    assert.equal(detectHostConversationId("null"), null);
+    assert.equal(detectHostConversationId("explicit-9"), "explicit-9");
+    assert.equal(detectHostConversationId(undefined), "agy-cid-1");
+    delete process.env.ANTIGRAVITY_CONVERSATION_ID;
+    assert.equal(detectHostConversationId(""), "pi-sid-2");
+    delete process.env.PI_SESSION_ID;
+    assert.equal(detectHostConversationId(undefined), "t3-tid-3");
+    delete process.env.T3CODE_THREAD_ID;
+    assert.equal(detectHostConversationId(undefined), null);
+  } finally {
+    if (prevEnv.agy === undefined) delete process.env.ANTIGRAVITY_CONVERSATION_ID;
+    else process.env.ANTIGRAVITY_CONVERSATION_ID = prevEnv.agy;
+    if (prevEnv.pi === undefined) delete process.env.PI_SESSION_ID;
+    else process.env.PI_SESSION_ID = prevEnv.pi;
+    if (prevEnv.t3 === undefined) delete process.env.T3CODE_THREAD_ID;
+    else process.env.T3CODE_THREAD_ID = prevEnv.t3;
+  }
+});
+
+test("v5.4.0 isProtectedGateOrRiskPath / checkBudgetGate / evaluateNightContinuation / assembleRoleBrief / verifyWorkerReceipt / HUD", () => {
+  const repo = makeTempRepo();
+  const busDir = makeTempRepo();
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "z@e.c"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "z"], { cwd: repo });
+    fs.mkdirSync(path.join(repo, ".agents"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, ".agents", "zee.project.json"),
+      JSON.stringify({
+        denyCommands: ["npm publish"],
+        riskPaths: ["src/payments/", "src/auth/token.ts"],
+      }),
+      "utf8",
+    );
+    execFileSync("git", ["add", "."], { cwd: repo });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: repo });
+
+    // 1. 静态门禁 + 动态 riskPaths
+    for (const p of [
+      ".github/workflows/ci.yml",
+      ".gitlab-ci.yml",
+      "hooks.json",
+      ".agents/hooks.json",
+      ".agents/RULES.md",
+      ".agents/verify-ctl.mjs",
+      ".agents/zee.project.json",
+      ".husky/pre-commit",
+      "lefthook.yml",
+      ".pre-commit-config.yaml",
+      "eslint.config.mjs",
+      "biome.json",
+      "tsconfig.json",
+      "vitest.config.ts",
+      "playwright.config.ts",
+      "pyproject.toml",
+      "Cargo.toml",
+      "src/payments/checkout.ts",
+      "src/auth/token.ts",
+    ]) {
+      const hit = isProtectedGateOrRiskPath(p, repo);
+      assert.equal(hit?.protected, true, `应保护路径: ${p}`);
+      assert.ok(hit?.ruleId);
+    }
+    assert.equal(isProtectedGateOrRiskPath("src/components/Button.tsx", repo), null);
+
+    // 2. checkBudgetGate：正常 / 70% 警告 / 100% 硬阻断（delegates, costUsd, durationMinutes）
+    const now = Date.now();
+    const statePath = path.join(busDir, "state.json");
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify({
+        slug: "b-test",
+        mode: "night",
+        status: "running",
+        createdAt: new Date(now - 5 * 60_000).toISOString(),
+        delegatesDispatched: 3,
+        usage: { costUsd: 0.5 },
+        budget: { maxDelegates: 10, maxCostUsd: 2.0, maxDurationMinutes: 60 },
+      }),
+      "utf8",
+    );
+    assert.equal(checkBudgetGate(busDir, { now }).allowed, true);
+    assert.equal(checkBudgetGate(busDir, { now }).warning, false);
+
+    const warn70 = checkBudgetGate(busDir, {
+      now,
+      state: { createdAt: new Date(now).toISOString(), delegatesDispatched: 7, budget: { maxDelegates: 10 } },
+    });
+    assert.equal(warn70.allowed, true);
+    assert.equal(warn70.warning, true);
+    assert.match(warn70.reason, /\[BUDGET_WARNING\]/);
+
+    const blockDel = checkBudgetGate(busDir, {
+      now,
+      state: { createdAt: new Date(now).toISOString(), delegatesDispatched: 10, budget: { maxDelegates: 10 } },
+    });
+    assert.equal(blockDel.allowed, false);
+    assert.match(blockDel.reason, /\[BUDGET_EXHAUSTED\]/);
+
+    const blockCost = checkBudgetGate(busDir, {
+      now,
+      state: { createdAt: new Date(now).toISOString(), delegatesDispatched: 1, usage: { costUsd: 2.5 }, budget: { maxCostUsd: 2.0 } },
+    });
+    assert.equal(blockCost.allowed, false);
+    assert.match(blockCost.reason, /\[BUDGET_EXHAUSTED\]/);
+
+    const blockDur = checkBudgetGate(busDir, {
+      now,
+      state: { createdAt: new Date(now - 65 * 60_000).toISOString(), delegatesDispatched: 1, budget: { maxDurationMinutes: 60 } },
+    });
+    assert.equal(blockDur.allowed, false);
+    assert.match(blockDur.reason, /\[BUDGET_EXHAUSTED\]/);
+
+    // 3. evaluateNightContinuation：纯日志仅豁免 1 次 + 达上限/全阻塞转 handoff
+    const nightSt = {
+      repoRoot: repo,
+      slug: "night-unit",
+      mode: "night",
+      status: "running",
+      units: [{ id: "U1", status: "pending" }],
+      readyParallelBatch: ["U1"],
+    };
+    fs.writeFileSync(statePath, JSON.stringify(nightSt), "utf8");
+    const tsvPath = path.join(busDir, "decisions.tsv");
+    fs.writeFileSync(tsvPath, "ts\tunit\tphase\tdecision\twhy\tevidence\tresult\n", "utf8");
+
+    const c0 = evaluateNightContinuation({ busDir, cwd: repo, executionNum: 0 });
+    assert.equal(c0.shouldContinue, true);
+    assert.equal(c0.stagnantCount, 0);
+
+    // 第一次纯追加日志 -> 给予 1 次豁免 (stagnantCount=0)
+    fs.appendFileSync(tsvPath, "2026-12-03T00:00:00Z\tU1\tprobe\thyp1\tw\te\tpass\n", "utf8");
+    const c1 = evaluateNightContinuation({ busDir, cwd: repo, executionNum: 1 });
+    assert.equal(c1.shouldContinue, true);
+    assert.equal(c1.stagnantCount, 0);
+
+    // 连续第二次纯追加日志无代码/单元变化 -> 不再豁免，递增 stagnantCount
+    fs.appendFileSync(tsvPath, "2026-12-03T00:01:00Z\tU1\tprobe\thyp2\tw\te\tpass\n", "utf8");
+    const c2 = evaluateNightContinuation({ busDir, cwd: repo, executionNum: 2 });
+    assert.equal(c2.stagnantCount, 1);
+    fs.appendFileSync(tsvPath, "2026-12-03T00:02:00Z\tU1\tprobe\thyp3\tw\te\tpass\n", "utf8");
+    const c3 = evaluateNightContinuation({ busDir, cwd: repo, executionNum: 3, maxStagnant: 2 });
+    assert.equal(c3.shouldContinue, false);
+    assert.equal(c3.transitionedToHandoff, false);
+
+    // 达 maxContinuations -> 原子置为 handoff
+    const cMax = evaluateNightContinuation({ busDir, cwd: repo, executionNum: 5, maxContinuations: 5 });
+    assert.equal(cMax.shouldContinue, false);
+    assert.equal(cMax.transitionedToHandoff, true);
+    assert.equal(cMax.stopReason, "max_continuations_reached");
+    assert.equal(JSON.parse(fs.readFileSync(statePath, "utf8")).status, "handoff");
+
+    // 4. assembleRoleBrief + verifyWorkerReceipt + renderCliHudSnapshot
+    fs.writeFileSync(path.join(busDir, "plan.md"), "# Plan\n- 验收目标 A：实现幂等扣款\n", "utf8");
+    const revBrief = assembleRoleBrief({
+      role: "reviewer",
+      repoRoot: repo,
+      busDir,
+      unit: { id: "U1", title: "扣款接口", files: ["src/pay.ts"] },
+    });
+    assert.match(revBrief.text, /\[zee-worker\]/);
+    assert.match(revBrief.text, /npm publish/);
+    assert.match(revBrief.text, /实现幂等扣款/);
+    assert.match(revBrief.expectedReturn, /NEEDS_HUMAN_REVIEW/);
+
+    // coder 未 commit 脏工作树触发告警，BLOCKED 态豁免
+    fs.writeFileSync(path.join(repo, "dirty.js"), "export const d = 1;\n", "utf8");
+    const badCoderReceipt = verifyWorkerReceipt({
+      role: "coder",
+      outputText: "finished\nReturn: STATUS: DONE | BRANCH: feat/x | HEAD_SHA: abc1234",
+      worktreePath: repo,
+    });
+    assert.equal(badCoderReceipt.ok, false);
+    assert.ok(badCoderReceipt.warnings.some((w) => /DIRTY_WORKTREE/.test(w)));
+
+    const blockedCoderReceipt = verifyWorkerReceipt({
+      role: "coder",
+      outputText: "blocked\nReturn: STATUS: BLOCKED | BRANCH: feat/x | HEAD_SHA: abc1234 | UNCERTAINTIES: missing key",
+      worktreePath: repo,
+    });
+    assert.equal(blockedCoderReceipt.ok, true);
+    assert.equal(blockedCoderReceipt.status, "BLOCKED");
+
+    const badRevReceipt = verifyWorkerReceipt({ role: "reviewer", outputText: "looks good to me" });
+    assert.equal(badRevReceipt.ok, false);
+    const humanRevReceipt = verifyWorkerReceipt({ role: "reviewer", outputText: "Return: VERDICT: NEEDS_HUMAN_REVIEW" });
+    assert.equal(humanRevReceipt.ok, true);
+    assert.equal(humanRevReceipt.verdict, "NEEDS_HUMAN_REVIEW");
+
+    const hudLines = renderCliHudSnapshot({
+      state: { ...nightSt, allRemainingBlocked: true, usage: { costUsd: 0.42 } },
+      decisions: [{ unit: "U1", phase: "exec", decision: "retry", result: "blocked" }],
+      events: [{ type: "night_handoff", stopReason: "all_remaining_units_blocked" }],
+      maxWidth: 80,
+    });
+    assert.ok(hudLines.length >= 4);
+    assert.match(hudLines.join("\n"), /ALL_REMAINING_BLOCKED/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(busDir, { recursive: true, force: true });
   }
 });

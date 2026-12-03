@@ -1,6 +1,6 @@
 ---
 name: zee-verify
-description: Zee 无谎言验证全生命周期：支持 init 读仓生成并双向验真 .agents/verify-ctl.mjs、maintain 防腐保鲜与 run [--fuzz] 实机验收 + 防篡改审查
+description: Zee 无谎言验证全生命周期：支持 init 读仓生成并双向验真 .agents/verify-ctl.mjs、maintain 防腐保鲜与 run [--fuzz] 实机验收 + 防篡改审查。仅在用户显式调用 /zee-verify 时激活。
 disable-model-invocation: true
 ---
 

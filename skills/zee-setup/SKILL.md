@@ -1,6 +1,6 @@
 ---
 name: zee-setup
-description: Zee 单宿主模型配置器：按能力梯队与预算阶梯（large/medium/small），严格按当前宿主推荐并写入 harnesses.<activeHarness>
+description: Zee 单宿主模型配置器：按能力梯队与预算阶梯（large/medium/small），严格按当前宿主推荐并写入 harnesses.<activeHarness>。仅在用户显式调用 /zee-setup 时激活。
 disable-model-invocation: true
 ---
 

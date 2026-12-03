@@ -4,9 +4,19 @@ import fs from "node:fs";
 import module from "node:module";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { RUNS_ROOT } from "../skills/zee/scripts/lib/guard-core.mjs";
+import { getRunsRoot } from "../skills/zee/scripts/lib/guard-core.mjs";
+
+const ISOLATED_RUNS_ROOT = process.env.ZEE_RUNS_ROOT
+  ? null
+  : fs.mkdtempSync(path.join(os.tmpdir(), "zee-pi-ext-runs-"));
+if (ISOLATED_RUNS_ROOT) {
+  process.env.ZEE_RUNS_ROOT = ISOLATED_RUNS_ROOT;
+  after(() => {
+    fs.rmSync(ISOLATED_RUNS_ROOT, { recursive: true, force: true });
+  });
+}
 import {
   classifyTransientProviderFailure,
   clearModelCooldown,
@@ -82,10 +92,15 @@ const {
   buildCompactPickupCapsule,
   persistPartialSalvage,
   normalizeBuildOrTestCommand,
+  extractToolErrorSignature,
   isAlternatingSixStepCycle,
+  reserveSubagentBudgetSlot,
+  releaseSubagentBudgetSlot,
 } = await import(pathToFileURL(path.join(REPO_ROOT, "pi-extension", "index.ts")).href);
 const hudLib = await import(pathToFileURL(path.join(REPO_ROOT, "pi-extension", "hud.ts")).href);
-const { default: zeeWorkerGuard } = await import(pathToFileURL(path.join(REPO_ROOT, "pi-extension", "worker-guard.ts")).href);
+const { default: zeeWorkerGuard, detectProtectedPathBashWrite } = await import(
+  pathToFileURL(path.join(REPO_ROOT, "pi-extension", "worker-guard.ts")).href,
+);
 
 function createMockPi({ cwd = REPO_ROOT, hasUI = true, mode = "interactive", sessionId = "", model = undefined } = {}) {
   const handlers = new Map();
@@ -564,7 +579,7 @@ test("worker-guard 守卫只读角色 write/edit 与危险命令，允许写入�
   const prevRole = process.env.ZEE_ROLE;
   const prevBus = process.env.ZEE_BUS_DIR;
   process.env.ZEE_ROLE = "reviewer";
-  process.env.ZEE_BUS_DIR = path.join(RUNS_ROOT, "wg-test");
+  process.env.ZEE_BUS_DIR = path.join(getRunsRoot(), "wg-test");
 
   try {
     const m = createMockPi({ cwd: repo });
@@ -576,7 +591,7 @@ test("worker-guard 守卫只读角色 write/edit 与危险命令，允许写入�
     const blockRepoWrite = await m.emit("tool_call", { toolName: "write", input: { path: "src/a.ts" } });
     assert.equal(blockRepoWrite?.block, true);
 
-    const allowBusWrite = await m.emit("tool_call", { toolName: "write", input: { path: path.join(RUNS_ROOT, "wg-test", "review.md") } });
+    const allowBusWrite = await m.emit("tool_call", { toolName: "write", input: { path: path.join(getRunsRoot(), "wg-test", "review.md") } });
     assert.equal(allowBusWrite, undefined);
 
     const blockDestroy = await m.emit("tool_call", { toolName: "bash", input: { command: "rm -rf /" } });
@@ -1784,6 +1799,630 @@ if (mode === "cmd_fail_3") {
   } finally {
     if (prevBin === undefined) delete process.env.ZEE_PI_BIN; else process.env.ZEE_PI_BIN = prevBin;
     if (prevLoopMode === undefined) delete process.env.ZEE_FAKE_LOOP_MODE; else process.env.ZEE_FAKE_LOOP_MODE = prevLoopMode;
+    if (busDir) fs.rmSync(path.dirname(busDir), { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Batch R2-a：KV-cache 前缀跨写锁字节级稳定、turn-tail 门禁提示与 loadBundledAutoSkills 缓存拷贝", async () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "zee-r2-kv-"));
+  try {
+    const m = createMockPi({ cwd: repo });
+    zeeExtension(m.pi);
+
+    const getZeeSection = async (prompt) => {
+      const sections = {};
+      await m.emit("before_agent_start", { messageType: "user", prompt, systemPromptOptions: { sections } });
+      return sections.zee;
+    };
+
+    const baseline = await getZeeSection("你好");
+    assert.ok(typeof baseline === "string" && baseline.length > 0);
+    assert.doesNotMatch(baseline, /ACTIVE WRITE LOCK/);
+
+    // /zee-plan 开启 plan 锁：turn-tail 追加 [zee-gate: plan]，但 sections.zee 字节级一致
+    await m.commands.get("zee-plan").handler("规划支付模块", m.ctx);
+    assert.match(m.messages.at(-1)?.msg || "", /\[zee-gate: plan\]/);
+    const duringPlan = await getZeeSection("继续完善方案");
+    assert.equal(duringPlan, baseline, "plan 锁激活期间 sections.zee 必须与未锁基线字节级一致以保护 KV-cache");
+    assert.equal((await m.emit("tool_call", { toolName: "write", input: { path: "src/pay.ts" } }))?.block, true);
+
+    // 自然语言解锁后 sections.zee 仍字节级一致
+    const afterUnlock = await getZeeSection("开始实施");
+    assert.equal(afterUnlock, baseline);
+    assert.equal(await m.emit("tool_call", { toolName: "write", input: { path: "src/pay.ts" } }), undefined);
+
+    // /zee-review 开启 review 锁：turn-tail 追加 [zee-gate: review]，sections.zee 字节级一致
+    await m.commands.get("zee-review").handler("--strict", m.ctx);
+    assert.match(m.messages.at(-1)?.msg || "", /\[zee-gate: review\]/);
+    const duringReview = await getZeeSection("检查改动");
+    assert.equal(duringReview, baseline, "review 锁激活期间 sections.zee 必须字节级一致");
+
+    // routingMode === "off" 时即便写锁激活也必须删除 sections.zee（同时物理锁仍生效）
+    await m.commands.get("zee-mode").handler("off", m.ctx);
+    const offSections = { zee: "stale" };
+    await m.emit("before_agent_start", { messageType: "user", prompt: "只读检查", systemPromptOptions: { sections: offSections } });
+    assert.equal(offSections.zee, undefined);
+    assert.equal((await m.emit("tool_call", { toolName: "edit", input: { path: "src/pay.ts" } }))?.block, true);
+
+    // loadBundledAutoSkills 缓存返回独立浅拷贝，修改返回值不污染缓存
+    const skillsA = loadBundledAutoSkills();
+    const skillsB = loadBundledAutoSkills();
+    assert.ok(skillsA.length >= 1);
+    assert.deepEqual(skillsA, skillsB);
+    skillsA[0].description = "MUTATED";
+    skillsA[0].sourceInfo.source = "MUTATED";
+    const skillsC = loadBundledAutoSkills();
+    assert.notEqual(skillsC[0].description, "MUTATED");
+    assert.notEqual(skillsC[0].sourceInfo.source, "MUTATED");
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("Batch R2-b：并行原子预算预占防止超发、瞬态 429 自动退款与 delegateId 去重", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-r2-budget-"));
+  const repo = path.join(tmpDir, "repo");
+  const fakePi = path.join(tmpDir, "fake-pi.mjs");
+  const spawnCountFile = path.join(tmpDir, "spawns.txt");
+  const healthPath = path.join(tmpDir, "provider-health.json");
+  const zeeTool = path.join(REPO_ROOT, "skills", "zee", "scripts", "zee-tool.mjs");
+  const prevBin = process.env.ZEE_PI_BIN;
+  const prevMode = process.env.ZEE_R2_FAKE_MODE;
+  const prevHealth = process.env.ZEE_PROVIDER_HEALTH_PATH;
+  let busDir = "";
+  try {
+    fs.mkdirSync(repo, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "z@e.c"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "z"], { cwd: repo });
+    fs.writeFileSync(path.join(repo, "a.js"), "export const x = 1;\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: repo });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: repo });
+
+    const init = JSON.parse(execFileSync(process.execPath, [zeeTool, "init-run", repo, "r2-budget"], { encoding: "utf8" }));
+    busDir = init.busDir;
+    const statePath = path.join(busDir, "state.json");
+    const st = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    st.status = "running";
+    st.budget = { maxDelegates: 2, cutoffRatio: 0.7 };
+    st.delegatesDispatched = 0;
+    st.countedDelegateIds = [];
+    fs.writeFileSync(statePath, JSON.stringify(st, null, 2), "utf8");
+
+    fs.writeFileSync(
+      fakePi,
+      `import fs from "node:fs";
+fs.appendFileSync(${JSON.stringify(spawnCountFile)}, "1\\n", "utf8");
+const mode = process.env.ZEE_R2_FAKE_MODE || "ok";
+if (mode === "429") {
+  console.log(JSON.stringify({
+    type: "message_end",
+    message: {
+      role: "assistant",
+      model: "auto/fake-429",
+      stopReason: "error",
+      errorMessage: "HTTP 429 Too Many Requests: rate limit exceeded",
+      content: [{ type: "text", text: "HTTP 429 Too Many Requests" }],
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0 } },
+    },
+  }));
+  process.exit(1);
+}
+setTimeout(() => {
+  console.log(JSON.stringify({
+    type: "message_end",
+    message: {
+      role: "assistant",
+      model: "auto/fake-ok",
+      stopReason: "stop",
+      content: [{ type: "text", text: "Scout done." }],
+      usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 120, cost: { total: 0.01 } },
+    },
+  }));
+  process.exit(0);
+}, 120);
+`,
+      "utf8",
+    );
+
+    process.env.ZEE_PI_BIN = fakePi;
+    process.env.ZEE_PROVIDER_HEALTH_PATH = healthPath;
+    process.env.ZEE_R2_FAKE_MODE = "ok";
+
+    const m = createMockPi({ cwd: repo });
+    zeeExtension(m.pi);
+    const subTool = m.tools.get("zee_subagent");
+
+    // 1. maxDelegates=2 时并发派发 4 个子代理：仅 2 个预占成功并实际 spawn，另 2 个硬阻断且 0 spawn
+    const results = await Promise.all([
+      subTool.execute("tc-par-1", { role: "scout", task: "并发侦察 1", busDir }, undefined, undefined, m.ctx),
+      subTool.execute("tc-par-2", { role: "scout", task: "并发侦察 2", busDir }, undefined, undefined, m.ctx),
+      subTool.execute("tc-par-3", { role: "scout", task: "并发侦察 3", busDir }, undefined, undefined, m.ctx),
+      subTool.execute("tc-par-4", { role: "scout", task: "并发侦察 4", busDir }, undefined, undefined, m.ctx),
+    ]);
+    const okCount = results.filter((r) => !r.isError).length;
+    const blockedCount = results.filter((r) => r.isError && r.details?.budgetExhausted === true).length;
+    assert.equal(okCount, 2, "并发预占应恰好放行 2 个");
+    assert.equal(blockedCount, 2, "超出预算上限的 2 个应被硬阻断");
+    const spawns = fs.readFileSync(spawnCountFile, "utf8").trim().split(/\r?\n/).filter(Boolean).length;
+    assert.equal(spawns, 2, "并发硬阻断不得多 spawn 任何子进程");
+    const stAfterPar = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    assert.equal(stAfterPar.delegatesDispatched, 2);
+
+    // 2. 重置预算后触发瞬态 HTTP 429：必须退款回 0 且清理 delegateId
+    stAfterPar.delegatesDispatched = 0;
+    stAfterPar.countedDelegateIds = [];
+    fs.writeFileSync(statePath, JSON.stringify(stAfterPar, null, 2), "utf8");
+    process.env.ZEE_R2_FAKE_MODE = "429";
+    await assert.rejects(
+      () =>
+        subTool.execute(
+          "tc-429-refund",
+          { role: "scout", task: "触发429", busDir, provider: "fakeprov", model: "auto/fake-429" },
+          undefined,
+          undefined,
+          m.ctx,
+        ),
+      /BUDGET_EXEMPT/,
+    );
+    const stAfter429 = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    assert.equal(stAfter429.delegatesDispatched, 0, "瞬态 429 失败必须退还已预占预算槽位");
+    assert.ok(!stAfter429.countedDelegateIds.includes("tc-429-refund"));
+
+    // 3. 显式传入相同 delegateId 重试：预算只计 1 次不重复扣减
+    process.env.ZEE_R2_FAKE_MODE = "ok";
+    await subTool.execute("tc-dedup-a", { role: "scout", task: "首次执行", busDir, delegateId: "unit-U1-retry" }, undefined, undefined, m.ctx);
+    await subTool.execute("tc-dedup-b", { role: "scout", task: "同 delegateId 复跑", busDir, delegateId: "unit-U1-retry" }, undefined, undefined, m.ctx);
+    const stAfterDedup = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    assert.equal(stAfterDedup.delegatesDispatched, 1, "相同 delegateId 不得重复扣减预算");
+
+    // 4. 直接单测 reserveSubagentBudgetSlot + releaseSubagentBudgetSlot 往返一致性
+    const rsv = reserveSubagentBudgetSlot(busDir, "manual-slot-1");
+    assert.equal(rsv?.allowed, true);
+    assert.equal(rsv?.reserved, true);
+    assert.equal(JSON.parse(fs.readFileSync(statePath, "utf8")).delegatesDispatched, 2);
+    releaseSubagentBudgetSlot(busDir, "manual-slot-1");
+    assert.equal(JSON.parse(fs.readFileSync(statePath, "utf8")).delegatesDispatched, 1);
+  } finally {
+    if (prevBin === undefined) delete process.env.ZEE_PI_BIN; else process.env.ZEE_PI_BIN = prevBin;
+    if (prevMode === undefined) delete process.env.ZEE_R2_FAKE_MODE; else process.env.ZEE_R2_FAKE_MODE = prevMode;
+    if (prevHealth === undefined) delete process.env.ZEE_PROVIDER_HEALTH_PATH; else process.env.ZEE_PROVIDER_HEALTH_PATH = prevHealth;
+    if (busDir) fs.rmSync(path.dirname(busDir), { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Batch R2-c：ZEE_MAX_CONCURRENT_SUBAGENTS FIFO 并发信号量限流与排队取消退款", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-r2-sem-"));
+  const repo = path.join(tmpDir, "repo");
+  const fakePi = path.join(tmpDir, "fake-pi.mjs");
+  const eventLog = path.join(tmpDir, "concurrency.log");
+  const zeeTool = path.join(REPO_ROOT, "skills", "zee", "scripts", "zee-tool.mjs");
+  const prevBin = process.env.ZEE_PI_BIN;
+  const prevMaxConc = process.env.ZEE_MAX_CONCURRENT_SUBAGENTS;
+  let busDir = "";
+  try {
+    fs.mkdirSync(repo, { recursive: true });
+    const init = JSON.parse(execFileSync(process.execPath, [zeeTool, "init-run", repo, "r2-sem"], { encoding: "utf8" }));
+    busDir = init.busDir;
+    const statePath = path.join(busDir, "state.json");
+    const st = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    st.status = "running";
+    st.budget = { maxDelegates: 10, cutoffRatio: 0.7 };
+    fs.writeFileSync(statePath, JSON.stringify(st, null, 2), "utf8");
+
+    fs.writeFileSync(
+      fakePi,
+      `import fs from "node:fs";
+const id = process.pid + "-" + Math.random().toString(36).slice(2, 6);
+fs.appendFileSync(${JSON.stringify(eventLog)}, "START " + id + "\\n", "utf8");
+setTimeout(() => {
+  fs.appendFileSync(${JSON.stringify(eventLog)}, "END " + id + "\\n", "utf8");
+  console.log(JSON.stringify({
+    type: "message_end",
+    message: {
+      role: "assistant",
+      model: "auto/fake-sem",
+      stopReason: "stop",
+      content: [{ type: "text", text: "ok" }],
+      usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { total: 0.001 } },
+    },
+  }));
+  process.exit(0);
+}, 160);
+`,
+      "utf8",
+    );
+
+    process.env.ZEE_PI_BIN = fakePi;
+    process.env.ZEE_MAX_CONCURRENT_SUBAGENTS = "2";
+
+    const m = createMockPi({ cwd: repo });
+    zeeExtension(m.pi);
+    const subTool = m.tools.get("zee_subagent");
+
+    const ac = new AbortController();
+    const p1 = subTool.execute("tc-sem-1", { role: "scout", task: "任务1", busDir }, undefined, undefined, m.ctx);
+    const p2 = subTool.execute("tc-sem-2", { role: "scout", task: "任务2", busDir }, undefined, undefined, m.ctx);
+    const p3 = subTool.execute("tc-sem-3", { role: "scout", task: "任务3", busDir }, undefined, undefined, m.ctx);
+    const p4 = subTool.execute("tc-sem-4", { role: "scout", task: "任务4", busDir }, undefined, undefined, m.ctx);
+    const pAbort = subTool.execute("tc-sem-abort", { role: "scout", task: "排队取消", busDir }, ac.signal, undefined, m.ctx);
+    setTimeout(() => ac.abort(), 30);
+
+    await assert.rejects(() => pAbort, /排队等待并发槽位时已被取消/);
+    const done = await Promise.all([p1, p2, p3, p4]);
+    for (const r of done) assert.equal(r.details.status, "completed");
+
+    // 回放 START/END 事件日志：峰值并发必须恰好 <= 2（且 == 2 证明并非完全串行）
+    const lines = fs.readFileSync(eventLog, "utf8").trim().split(/\r?\n/).filter(Boolean);
+    let active = 0;
+    let maxActive = 0;
+    for (const l of lines) {
+      if (l.startsWith("START ")) active += 1;
+      else if (l.startsWith("END ")) active -= 1;
+      if (active > maxActive) maxActive = active;
+    }
+    assert.equal(active, 0);
+    assert.equal(maxActive, 2, `期望并发峰值严格受限于 2，实际 ${maxActive}`);
+
+    // 排队取消的 pAbort 必须已退还预算，最终仅计 4 次
+    const finalSt = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    assert.equal(finalSt.delegatesDispatched, 4);
+    assert.ok(!finalSt.countedDelegateIds.includes("tc-sem-abort"));
+  } finally {
+    if (prevBin === undefined) delete process.env.ZEE_PI_BIN; else process.env.ZEE_PI_BIN = prevBin;
+    if (prevMaxConc === undefined) delete process.env.ZEE_MAX_CONCURRENT_SUBAGENTS; else process.env.ZEE_MAX_CONCURRENT_SUBAGENTS = prevMaxConc;
+    if (busDir) fs.rmSync(path.dirname(busDir), { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Batch R2-d：热路径 tool_result 零总线 I/O 过滤与 HUD 空闲/off 零轮询", async () => {
+  // 1. 直接单测 createZeeHud 缓存与空闲/off 轮询抑制
+  let nowMs = 10_000;
+  let readCalls = 0;
+  let routingMode = "auto";
+  let runValue = null;
+  const hud = hudLib.createZeeHud({
+    now: () => nowMs,
+    tickMs: 60_000,
+    readRun: () => {
+      readCalls += 1;
+      return runValue;
+    },
+    getState: () => ({ routingMode, writeGate: "none" }),
+  });
+
+  const widgets = [];
+  const hostCtx = {
+    cwd: "/tmp/hud-idle-check",
+    hasUI: true,
+    mode: "rpc",
+    ui: {
+      setWidget: (_k, v) => widgets.push(v),
+    },
+  };
+
+  // 初次 attach 读取 1 次，2s 内重复 attach(force:false) 命中缓存不再触发 readRun
+  hud.attach(hostCtx, { force: false });
+  assert.equal(readCalls, 1);
+  nowMs += 500;
+  hud.attach(hostCtx, { force: false });
+  assert.equal(readCalls, 1, "2000ms 内非 force attach 必须命中缓存");
+  hud.refreshRun(hostCtx.cwd, false);
+  assert.equal(readCalls, 1, "2000ms 内非 force refreshRun 必须命中缓存");
+  hud.refreshRun(hostCtx.cwd, true);
+  assert.equal(readCalls, 2, "force=true refreshRun 必须立即刷新");
+
+  // 验证 TUI 定时器 tick 在空闲（未挂载 + 无子代理）与 routingMode=off 时零轮询
+  let tuiTickFn = null;
+  const origSetInterval = globalThis.setInterval;
+  const origClearInterval = globalThis.clearInterval;
+  globalThis.setInterval = (fn) => {
+    tuiTickFn = fn;
+    return { unref() {} };
+  };
+  globalThis.clearInterval = () => {};
+  try {
+    const tuiHost = {
+      cwd: "/tmp/hud-tui-idle",
+      hasUI: true,
+      mode: "tui",
+      ui: { setWidget: () => {} },
+    };
+    hud.attach(tuiHost, { force: false });
+    const afterTuiAttach = readCalls;
+    nowMs += 5_000; // 超过 RUN_REFRESH_MS
+    assert.ok(typeof tuiTickFn === "function");
+    tuiTickFn();
+    assert.equal(readCalls, afterTuiAttach, "auto 模式未挂载且无子代理时 tick 不得轮询磁盘");
+
+    routingMode = "off";
+    nowMs += 5_000;
+    tuiTickFn();
+    assert.equal(readCalls, afterTuiAttach, "routingMode=off 时 tick 不得轮询磁盘");
+  } finally {
+    globalThis.setInterval = origSetInterval;
+    globalThis.clearInterval = origClearInterval;
+    hud.dispose();
+  }
+
+  // 2. 集成验证 tool_result 仅在 bash / powershell / zee_subagent 时刷新状态栏，read/grep/edit/write 零刷新
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "zee-r2-tool-res-"));
+  const zeeTool = path.join(REPO_ROOT, "skills", "zee", "scripts", "zee-tool.mjs");
+  let busDir = "";
+  try {
+    const init = JSON.parse(execFileSync(process.execPath, [zeeTool, "init-run", repo, "r2-hot"], { encoding: "utf8" }));
+    busDir = init.busDir;
+    execFileSync(
+      process.execPath,
+      [
+        zeeTool,
+        "update-state",
+        busDir,
+        "--status",
+        "running",
+        "--units",
+        JSON.stringify([
+          { id: "U1", status: "done" },
+          { id: "U2", status: "in_progress" },
+        ]),
+      ],
+      { encoding: "utf8" },
+    );
+    const m = createMockPi({ cwd: repo });
+    zeeExtension(m.pi);
+    await m.emit("session_start", {});
+    assert.equal(m.statuses.at(-1)?.value, "zee:auto U2(1/2)");
+
+    // 磁盘更新为 U3(2/3)
+    execFileSync(
+      process.execPath,
+      [
+        zeeTool,
+        "update-state",
+        busDir,
+        "--units",
+        JSON.stringify([
+          { id: "U1", status: "done" },
+          { id: "U2", status: "done" },
+          { id: "U3", status: "in_progress" },
+        ]),
+      ],
+      { encoding: "utf8" },
+    );
+
+    const statusCountBefore = m.statuses.length;
+    for (const nonBusTool of ["read", "grep", "find", "ls", "edit", "write"]) {
+      await m.emit("tool_result", { toolName: nonBusTool });
+    }
+    assert.equal(m.statuses.length, statusCountBefore, "read/grep/find/ls/edit/write 的 tool_result 不得触发状态栏/总线刷新");
+
+    await m.emit("tool_result", { toolName: "bash" });
+    assert.equal(m.statuses.at(-1)?.value, "zee:auto U3(2/3)", "bash 的 tool_result 必须立即刷新单元进度");
+  } finally {
+    if (busDir) fs.rmSync(path.dirname(busDir), { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("Batch R2-e：worker-guard 封锁 bash/powershell 写入受保护门禁与 riskPaths 且放行只读命令", async () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "zee-r2-wg-bash-"));
+  const prevWorker = process.env.ZEE_WORKER;
+  const prevRole = process.env.ZEE_ROLE;
+  const prevBoot = process.env.ZEE_ALLOW_GATE_BOOTSTRAP;
+  try {
+    fs.mkdirSync(path.join(repo, ".agents"), { recursive: true });
+    fs.mkdirSync(path.join(repo, "src", "core"), { recursive: true });
+    fs.mkdirSync(path.join(repo, "security"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, ".agents", "zee.project.json"),
+      JSON.stringify({ riskPaths: ["src/core/payment.ts", "security/**"] }),
+      "utf8",
+    );
+
+    process.env.ZEE_WORKER = "1";
+    process.env.ZEE_ROLE = "coder";
+    delete process.env.ZEE_ALLOW_GATE_BOOTSTRAP;
+
+    const m = createMockPi({ cwd: repo });
+    zeeWorkerGuard(m.pi);
+
+    const mustBlockBash = [
+      "echo '{}' > hooks.json",
+      "echo '// hack' >> .agents/verify-ctl.mjs",
+      "cat /tmp/x | tee hooks.json",
+      "sed -i '' 's/a/b/' src/core/payment.ts",
+      "sed -i.bak 's/a/b/' src/core/payment.ts",
+      'sed -e "s/a/b/" -i .agents/verify-ctl.mjs',
+      "sed -i .bak 's/a/b/' .agents/verify-ctl.mjs",
+      'sed -e "s/a/b/" -i .bak .agents/verify-ctl.mjs',
+      "cp /tmp/fake .agents/verify-ctl.mjs",
+      "cp /tmp/hooks.json .",
+      "rm -f security/keys.ts",
+      "git checkout -- tsconfig.json",
+      "git checkout HEAD .agents/verify-ctl.mjs",
+      "git checkout .agents/verify-ctl.mjs",
+      "git restore .agents/verify-ctl.mjs",
+      "git restore --source HEAD hooks.json",
+      "git restore -s HEAD~1 src/core/payment.ts",
+      'bash -c "echo bad > hooks.json"',
+      `node -e "require('fs').writeFileSync('tsconfig.json', '{}')"`,
+      `python3 -c "open('src/core/payment.ts', 'w').write('x')"`,
+    ];
+    for (const cmd of mustBlockBash) {
+      const hit = detectProtectedPathBashWrite(cmd, repo);
+      assert.equal(hit?.protected, true, `detectProtectedPathBashWrite 必须命中: ${cmd}`);
+      const res = await m.emit("tool_call", { toolName: "bash", input: { command: cmd } });
+      assert.equal(res?.block, true, `worker-guard 必须拦截 bash 篡改: ${cmd}`);
+    }
+
+    const psRes = await m.emit("tool_call", {
+      toolName: "powershell",
+      input: { command: "Set-Content -Path hooks.json -Value '{}'" },
+    });
+    assert.equal(psRes?.block, true, "worker-guard 必须拦截 powershell Set-Content 篡改受保护路径");
+
+    const mustAllowBash = [
+      "cat hooks.json",
+      "rg payment src/core/payment.ts",
+      "git diff hooks.json",
+      "git checkout main",
+      "git checkout -b feature/work main",
+      "git checkout security/fix-xss",
+      "git restore src/app.ts",
+      "node --check pi-extension/worker-guard.ts",
+      "sed -n '1,5p' src/core/payment.ts",
+      "sed -n '1,5p' .agents/verify-ctl.mjs",
+      "echo ok > /tmp/zee-out.txt",
+      "echo 'normal' > src/app.ts",
+      `node -e "console.log('hooks.json')"`,
+    ];
+    for (const cmd of mustAllowBash) {
+      const res = await m.emit("tool_call", { toolName: "bash", input: { command: cmd } });
+      assert.equal(res, undefined, `worker-guard 不得误拦只读或普通路径命令: ${cmd}`);
+    }
+
+    // ZEE_ALLOW_GATE_BOOTSTRAP=1 时放行门禁自举脚本写入
+    process.env.ZEE_ALLOW_GATE_BOOTSTRAP = "1";
+    const bootAllow = await m.emit("tool_call", { toolName: "bash", input: { command: "echo ok > .agents/verify-ctl.mjs" } });
+    assert.equal(bootAllow, undefined);
+  } finally {
+    if (prevWorker === undefined) delete process.env.ZEE_WORKER; else process.env.ZEE_WORKER = prevWorker;
+    if (prevRole === undefined) delete process.env.ZEE_ROLE; else process.env.ZEE_ROLE = prevRole;
+    if (prevBoot === undefined) delete process.env.ZEE_ALLOW_GATE_BOOTSTRAP; else process.env.ZEE_ALLOW_GATE_BOOTSTRAP = prevBoot;
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("Batch R2-f：报错签名感知停滞检测、严格 night conversationId:null 隔离与 >8KB @file 提示词传输", async () => {
+  // 1. extractToolErrorSignature 归一抖动 token（时间戳/hex/耗时）并区分不同报错
+  const sig1 = extractToolErrorSignature({ exitCode: 1, content: [{ type: "text", text: "2026-12-03T10:00:00Z [a1b2c3d4] TypeError: foo is not a function at a.ts:12:5 (42ms)" }] });
+  const sig2 = extractToolErrorSignature({ exitCode: 1, content: [{ type: "text", text: "2026-12-03T10:05:11Z [deadbeef] TypeError: foo is not a function at a.ts:12:5 (128ms)" }] });
+  const sig3 = extractToolErrorSignature({ exitCode: 1, content: [{ type: "text", text: "ReferenceError: bar is not defined" }] });
+  assert.equal(sig1, sig2, "仅时间戳/hex/耗时不同的相同错误应归一为同一签名");
+  assert.notEqual(sig1, sig3, "不同报错必须产出不同签名");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-r2-misc-"));
+  const repo = path.join(tmpDir, "repo");
+  const fakePi = path.join(tmpDir, "fake-pi.mjs");
+  const argvCapture = path.join(tmpDir, "argv-capture.json");
+  const zeeTool = path.join(REPO_ROOT, "skills", "zee", "scripts", "zee-tool.mjs");
+  const prevBin = process.env.ZEE_PI_BIN;
+  const prevMode = process.env.ZEE_R2_MISC_MODE;
+  let busDir = "";
+  try {
+    fs.mkdirSync(repo, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "z@e.c"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "z"], { cwd: repo });
+    fs.writeFileSync(path.join(repo, "x.js"), "export const x = 1;\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: repo });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: repo });
+
+    // 2. conversationId: null 的 night 运行不得被有 sessionId 的 Pi 窗口劫持
+    const init = JSON.parse(execFileSync(process.execPath, [zeeTool, "init-run", repo, "orphan-night", "--mode", "night"], { encoding: "utf8" }));
+    busDir = init.busDir;
+    const sp = path.join(busDir, "state.json");
+    const st = JSON.parse(fs.readFileSync(sp, "utf8"));
+    st.status = "running";
+    st.mode = "night";
+    st.conversationId = null;
+    st.units = [{ id: "U1", status: "in_progress" }];
+    st.updatedAt = new Date().toISOString();
+    fs.writeFileSync(sp, JSON.stringify(st, null, 2), "utf8");
+
+    assert.equal(findUnfinishedNightRun(repo, "pi-sess-named"), null, "带 sessionId 窗口不得匹配 conversationId:null 的夜跑");
+    const mNamed = createMockPi({ cwd: repo, sessionId: "pi-sess-named" });
+    zeeExtension(mNamed.pi);
+    const hijackRes = await mNamed.emit("agent_before_settle", { outcome: "completed" });
+    assert.equal(hijackRes, undefined, "带 sessionId 窗口不得自动续命 conversationId:null 的夜跑");
+
+    // 3. TDD 不同报错连跑 4 轮不误杀；相同报错第 5 轮（默认上限 5）精准早停；>8KB 走 @tempPromptPath 并退出即删
+    fs.writeFileSync(
+      fakePi,
+      `import fs from "node:fs";
+const mode = process.env.ZEE_R2_MISC_MODE || "argv";
+if (mode === "argv") {
+  const atArg = process.argv.slice(2).find((a) => a.startsWith("@"));
+  const filePath = atArg ? atArg.slice(1) : "";
+  const fileText = filePath && fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : "";
+  fs.writeFileSync(${JSON.stringify(argvCapture)}, JSON.stringify({ argv: process.argv.slice(2), filePath, fileLen: fileText.length, hasMarker: fileText.includes("BIG_PROMPT_SENTINEL") }), "utf8");
+  console.log(JSON.stringify({
+    type: "message_end",
+    message: {
+      role: "assistant",
+      model: "auto/fake-big",
+      stopReason: "stop",
+      content: [{ type: "text", text: "big prompt received" }],
+      usage: { input: 50, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 60, cost: { total: 0.001 } },
+    },
+  }));
+  process.exit(0);
+}
+if (mode === "tdd_progress") {
+  const errs = ["TypeError: err-1", "ReferenceError: err-2", "RangeError: err-3", "SyntaxError: err-4"];
+  for (let i = 0; i < errs.length; i++) {
+    console.log(JSON.stringify({ type: "tool_execution_start", toolCallId: "e" + i, toolName: "edit", args: { path: "src/a.ts", n: i } }));
+    console.log(JSON.stringify({ type: "tool_execution_end", toolCallId: "e" + i, toolName: "edit", isError: false }));
+    console.log(JSON.stringify({ type: "tool_execution_start", toolCallId: "b" + i, toolName: "bash", args: { command: "npm test" } }));
+    console.log(JSON.stringify({ type: "tool_execution_end", toolCallId: "b" + i, toolName: "bash", isError: true, result: { exitCode: 1, content: [{ type: "text", text: errs[i] }] } }));
+  }
+  console.log(JSON.stringify({
+    type: "message_end",
+    message: {
+      role: "assistant",
+      model: "auto/fake-tdd",
+      stopReason: "stop",
+      content: [{ type: "text", text: "STATUS: DONE\\nBRANCH: main\\nHEAD_SHA: 1234567" }],
+      usage: { input: 50, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 70, cost: { total: 0.001 } },
+    },
+  }));
+  process.exit(0);
+}
+if (mode === "same_err_5") {
+  for (let i = 0; i < 6; i++) {
+    console.log(JSON.stringify({ type: "tool_execution_start", toolCallId: "e" + i, toolName: "edit", args: { path: "src/file-" + i + ".ts" } }));
+    console.log(JSON.stringify({ type: "tool_execution_end", toolCallId: "e" + i, toolName: "edit", isError: false }));
+    console.log(JSON.stringify({ type: "tool_execution_start", toolCallId: "b" + i, toolName: "bash", args: { command: "npm test" } }));
+    console.log(JSON.stringify({ type: "tool_execution_end", toolCallId: "b" + i, toolName: "bash", isError: true, result: { exitCode: 1, content: [{ type: "text", text: "AssertionError: still broken" }] } }));
+  }
+  setTimeout(() => process.exit(0), 2000);
+}
+`,
+      "utf8",
+    );
+
+    process.env.ZEE_PI_BIN = fakePi;
+    const m = createMockPi({ cwd: repo });
+    zeeExtension(m.pi);
+    const subTool = m.tools.get("zee_subagent");
+
+    // 3a. TDD 连续 4 次不同报错：不应触发停滞早停
+    process.env.ZEE_R2_MISC_MODE = "tdd_progress";
+    const tddRes = await subTool.execute("tc-tdd-ok", { role: "scout", task: "TDD 推进" }, undefined, undefined, m.ctx);
+    assert.equal(tddRes.details.status, "completed", "每次报错不同时不得误判为停滞循环");
+
+    // 3b. 相同报错在默认上限 5 处精准触发停滞早停
+    process.env.ZEE_R2_MISC_MODE = "same_err_5";
+    const sameRes = await subTool.execute("tc-same-5", { role: "scout", task: "相同报错卡死" }, undefined, undefined, m.ctx);
+    assert.equal(sameRes.details.status, "stagnancy_loop");
+    assert.match(sameRes.content[0].text, /连续 5 次出现相同报错/);
+
+    // 3c. >8KB 超大任务经 @tempPromptPath 传输，完成后自动清理临时文件
+    process.env.ZEE_R2_MISC_MODE = "argv";
+    const bigTask = `BIG_PROMPT_SENTINEL\n${"x".repeat(10_000)}`;
+    const bigRes = await subTool.execute("tc-big-prompt", { role: "scout", task: bigTask }, undefined, undefined, m.ctx);
+    assert.equal(bigRes.details.status, "completed");
+    const cap = JSON.parse(fs.readFileSync(argvCapture, "utf8"));
+    assert.ok(cap.filePath && cap.filePath.startsWith(os.tmpdir()), "超大任务必须写入临时文件并以 @file 传递");
+    assert.equal(cap.hasMarker, true);
+    assert.ok(cap.fileLen > 10_000);
+    assert.equal(fs.existsSync(cap.filePath), false, "子进程退出后必须清理临时 prompt 文件");
+  } finally {
+    if (prevBin === undefined) delete process.env.ZEE_PI_BIN; else process.env.ZEE_PI_BIN = prevBin;
+    if (prevMode === undefined) delete process.env.ZEE_R2_MISC_MODE; else process.env.ZEE_R2_MISC_MODE = prevMode;
     if (busDir) fs.rmSync(path.dirname(busDir), { recursive: true, force: true });
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

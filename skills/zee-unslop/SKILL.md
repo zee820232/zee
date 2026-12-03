@@ -1,6 +1,6 @@
 ---
 name: zee-unslop
-description: Zee 去 AI 腔改写（移植自 pstack unslop，补中文规则）：删掉中英文文档、README、提交说明、PR 描述与交付摘要里的 AI 写作痕迹，保留原意与语气。仅在用户显式调用 /zee-unslop 时激活。
+description: Zee 中英文去 AI 腔改写：按稳定编号规则删掉文档、README、提交说明、PR 描述与摘要里的 AI 痕迹，保留原意与语气。仅 /zee-unslop 显式调用。
 disable-model-invocation: true
 ---
 

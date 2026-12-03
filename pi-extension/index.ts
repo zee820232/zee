@@ -29,7 +29,6 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
-	RUNS_ROOT,
 	assembleRoleBrief,
 	checkBudgetGate,
 	checkProjectDenyCommands,
@@ -37,7 +36,9 @@ import {
 	evaluateDestructiveCommand,
 	evaluateNightContinuation,
 	extractModelFamily,
+	getRunsRoot,
 	isWriteAllowedUnderGate as sharedIsWriteAllowedUnderGate,
+	resolveDefaultMaxDelegates,
 	verifyWorkerReceipt,
 } from "../skills/zee/scripts/lib/guard-core.mjs";
 import {
@@ -45,7 +46,6 @@ import {
 	clearModelCooldown,
 	findHealthyPiFallback,
 	getModelCooldown,
-	isPiSingleFamilyConfig,
 	makeModelHealthKey,
 	mapRoleToSlotName,
 	recordModelCooldown,
@@ -102,7 +102,9 @@ const MIN_ROLE_TIMEOUT_FLOOR_MS = 120_000;
 const SAFE_TIMEOUT_ROLES = new Set(["scout", "judge", "verifier", "reviewer", "coder", "ui", "architect"]);
 const DEFAULT_NIGHT_STALE_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_WORKTREE_LOCK_TTL_MS = 12 * 60 * 60 * 1000;
-const DEFAULT_COMMAND_FAILURE_LIMIT = 3;
+const DEFAULT_COMMAND_FAILURE_LIMIT = 5;
+const DEFAULT_MAX_CONCURRENT_SUBAGENTS = 4;
+const MAX_ARGV_PROMPT_BYTES = 8192;
 
 const STATIC_ZEE_SKILL_NAMES = [
 	"zee",
@@ -152,7 +154,12 @@ function parseSimpleFrontmatter(raw: string): Record<string, string> {
 	return out;
 }
 
+let cachedBundledAutoSkills: Skill[] | null = null;
+
 export function loadBundledAutoSkills(): Skill[] {
+	if (cachedBundledAutoSkills) {
+		return cachedBundledAutoSkills.map((s) => ({ ...s, sourceInfo: { ...s.sourceInfo } }));
+	}
 	const skills: Skill[] = [];
 	for (const skillName of AUTO_WAKE_SKILL_NAMES) {
 		const baseDir = path.join(SKILLS_ROOT, skillName);
@@ -179,7 +186,8 @@ export function loadBundledAutoSkills(): Skill[] {
 			});
 		} catch {}
 	}
-	return skills;
+	cachedBundledAutoSkills = skills;
+	return skills.map((s) => ({ ...s, sourceInfo: { ...s.sourceInfo } }));
 }
 
 export function resolveEffectiveSubagentTimeout(role: string, requestedMs?: number): number {
@@ -238,12 +246,36 @@ export function isWriteAllowedUnderGate(rawPath: string, cwd: string, gateMode: 
 	return sharedIsWriteAllowedUnderGate(rawPath, cwd, gateMode);
 }
 
+let cachedZeeConfig: { key: string; cfg: Record<string, unknown> | null } | null = null;
+
+function readZeeConfigCached(
+	configPath = process.env.ZEE_CONFIG_PATH?.trim() || path.join(os.homedir(), ".agents", "zee-config.json"),
+): Record<string, unknown> | null {
+	const resolved = path.resolve(configPath);
+	try {
+		const st = fs.statSync(resolved);
+		const cacheKey = `${resolved}:${st.ino}:${st.mtimeMs}:${st.size}`;
+		if (cachedZeeConfig && cachedZeeConfig.key === cacheKey) return cachedZeeConfig.cfg;
+		const parsed = JSON.parse(fs.readFileSync(resolved, "utf8")) as Record<string, unknown>;
+		cachedZeeConfig = { key: cacheKey, cfg: parsed };
+		return parsed;
+	} catch {
+		return null;
+	}
+}
+
+function isSingleFamilyFromConfig(configPath?: string): boolean {
+	const cfg = readZeeConfigCached(configPath);
+	const harnesses = cfg?.harnesses as Record<string, Record<string, unknown>> | undefined;
+	return Boolean(harnesses?.pi?.singleFamily || cfg?.singleFamily);
+}
+
 function collectPiBindingsFromConfig(
 	configPath = process.env.ZEE_CONFIG_PATH?.trim() || path.join(os.homedir(), ".agents", "zee-config.json"),
 ): Array<{ providerInstanceId: string; model: string }> {
-	if (!fs.existsSync(configPath)) return [];
+	const cfg = readZeeConfigCached(configPath);
+	if (!cfg) return [];
 	try {
-		const cfg = JSON.parse(fs.readFileSync(configPath, "utf8"));
 		const out: Array<{ providerInstanceId: string; model: string }> = [];
 		const seen = new Set<string>();
 		const pushPair = (pRaw: unknown, mRaw: unknown) => {
@@ -272,9 +304,10 @@ function collectPiBindingsFromConfig(
 				if (k !== "bindings" && val && typeof val === "object") walk(val);
 			}
 		};
-		if (cfg?.harnesses?.pi?.slots) walk(cfg.harnesses.pi.slots);
-		if (cfg?.slots) walk(cfg.slots);
-		if (cfg?.roles) walk(cfg.roles);
+		const harnesses = cfg.harnesses as Record<string, Record<string, unknown>> | undefined;
+		if (harnesses?.pi?.slots) walk(harnesses.pi.slots);
+		if (cfg.slots) walk(cfg.slots);
+		if (cfg.roles) walk(cfg.roles);
 		return out;
 	} catch {
 		return [];
@@ -343,11 +376,86 @@ export function resolvePiProviderModel(
 	return { provider, model, normalized: false };
 }
 
+export function reserveSubagentBudgetSlot(
+	busDir: string,
+	delegateId?: string,
+): { allowed: boolean; reserved: boolean; deduplicated: boolean; reason: string; metrics?: Record<string, unknown> } | null {
+	if (!busDir) return null;
+	const statePath = path.join(busDir, "state.json");
+	if (!fs.existsSync(statePath)) return null;
+	try {
+		return withFileLock(statePath, () => {
+			if (!fs.existsSync(statePath)) return null;
+			const st = JSON.parse(fs.readFileSync(statePath, "utf8")) as Record<string, unknown>;
+			const cleanId = delegateId?.trim() || "";
+			const gate = checkBudgetGate(busDir, { state: st, delegateId: cleanId });
+			if (gate && gate.allowed === false) {
+				return {
+					allowed: false,
+					reserved: false,
+					deduplicated: false,
+					reason: gate.reason || "[BUDGET_EXHAUSTED] 运行总线预算已达 100% 硬上限，停止派发新子代理，请立即合流交付。",
+					metrics: gate.metrics,
+				};
+			}
+			const countedIds = Array.isArray(st.countedDelegateIds)
+				? st.countedDelegateIds.filter((x): x is string => typeof x === "string" && x.length > 0)
+				: [];
+			const alreadyCounted = Boolean(cleanId && countedIds.includes(cleanId));
+			if (alreadyCounted) {
+				return { allowed: true, reserved: false, deduplicated: true, reason: gate?.reason || "", metrics: gate?.metrics };
+			}
+			const dispatched = (Number(st.delegatesDispatched) || 0) + 1;
+			st.delegatesDispatched = dispatched;
+			if (cleanId) st.countedDelegateIds = [...countedIds, cleanId].slice(-200);
+			st.updatedAt = new Date().toISOString();
+			atomicWriteJson(statePath, st);
+			return {
+				allowed: true,
+				reserved: true,
+				deduplicated: false,
+				reason: gate?.reason || "",
+				metrics: gate?.metrics ? { ...gate.metrics, delegatesDispatched: dispatched } : undefined,
+			};
+		});
+	} catch {
+		return null;
+	}
+}
+
+export function releaseSubagentBudgetSlot(busDir: string, delegateId?: string): boolean {
+	if (!busDir) return false;
+	const cleanId = delegateId?.trim() || "";
+	if (!cleanId) return false;
+	const statePath = path.join(busDir, "state.json");
+	if (!fs.existsSync(statePath)) return false;
+	try {
+		return withFileLock(statePath, () => {
+			if (!fs.existsSync(statePath)) return false;
+			const st = JSON.parse(fs.readFileSync(statePath, "utf8")) as Record<string, unknown>;
+			const countedIds = Array.isArray(st.countedDelegateIds)
+				? st.countedDelegateIds.filter((x): x is string => typeof x === "string" && x.length > 0)
+				: [];
+			const idx = countedIds.lastIndexOf(cleanId);
+			if (idx < 0) return false;
+			countedIds.splice(idx, 1);
+			st.countedDelegateIds = countedIds;
+			st.delegatesDispatched = Math.max(0, (Number(st.delegatesDispatched) || 0) - 1);
+			st.updatedAt = new Date().toISOString();
+			atomicWriteJson(statePath, st);
+			return true;
+		});
+	} catch {
+		return false;
+	}
+}
+
 export function recordSubagentBudgetAndCutoff(
 	busDir: string,
 	isAborted: boolean,
 	delegateId?: string,
 	usageDelta?: { cost?: number; input?: number; output?: number; cacheRead?: number; cacheWrite?: number; turns?: number },
+	opts?: { reserved?: boolean; recordUsageOnDedup?: boolean },
 ): { dispatched: number; maxDelegates: number; cutoffAt: number; cutoffTriggered: boolean; deduplicated: boolean } | null {
 	if (!busDir) return null;
 	const statePath = path.join(busDir, "state.json");
@@ -361,13 +469,17 @@ export function recordSubagentBudgetAndCutoff(
 				: [];
 			const cleanId = delegateId?.trim() || "";
 			const alreadyCounted = Boolean(cleanId && countedIds.includes(cleanId));
+			const preReserved = Boolean(opts?.reserved);
+			const shouldRecordMetadata = !alreadyCounted || preReserved || Boolean(opts?.recordUsageOnDedup);
 
 			let dispatched = Number(st.delegatesDispatched) || 0;
-			if (!alreadyCounted) {
+			if (!alreadyCounted && !preReserved) {
 				dispatched += 1;
 				st.delegatesDispatched = dispatched;
-				if (isAborted) st.abortedDelegates = (Number(st.abortedDelegates) || 0) + 1;
 				if (cleanId) st.countedDelegateIds = [...countedIds, cleanId].slice(-200);
+			}
+			if (shouldRecordMetadata) {
+				if (isAborted) st.abortedDelegates = (Number(st.abortedDelegates) || 0) + 1;
 				if (usageDelta) {
 					const prevUsage = (st.usage && typeof st.usage === "object" ? st.usage : {}) as Record<string, unknown>;
 					const addCost = Number(usageDelta.cost) || 0;
@@ -392,10 +504,19 @@ export function recordSubagentBudgetAndCutoff(
 				atomicWriteJson(statePath, st);
 			}
 			const budget = (st.budget && typeof st.budget === "object" ? st.budget : {}) as Record<string, unknown>;
-			const maxDelegates = Math.max(1, Number(budget.maxDelegates ?? budget.maxSubagents) || (st.mode === "night" ? 12 : 40));
+			const maxDelegates = Math.max(
+				1,
+				Number(budget.maxDelegates ?? budget.maxSubagents) || resolveDefaultMaxDelegates(String(st.mode || "")),
+			);
 			const cutoffRatio = Math.min(0.95, Math.max(0.5, Number(budget.cutoffRatio) || 0.7));
 			const cutoffAt = Math.max(1, Math.ceil(maxDelegates * cutoffRatio));
-			return { dispatched, maxDelegates, cutoffAt, cutoffTriggered: dispatched >= cutoffAt, deduplicated: alreadyCounted };
+			return {
+				dispatched,
+				maxDelegates,
+				cutoffAt,
+				cutoffTriggered: dispatched >= cutoffAt,
+				deduplicated: alreadyCounted && !preReserved,
+			};
 		});
 	} catch {
 		return null;
@@ -449,7 +570,7 @@ function prepareAtomicWorktree(spec: { repoRoot: string; slug: string; lane: str
 	} catch {
 		throw new Error(`无法创建 worktree：基准引用 "${spec.baseRef}" 不存在（0→1 空仓请先执行 init-run --ensure-git 或创建首次提交）。`);
 	}
-	const wtRoot = path.join(resolveRepoRunDir(RUNS_ROOT, absRepo), sanitizeSlug(spec.slug), "worktrees");
+	const wtRoot = path.join(resolveRepoRunDir(getRunsRoot(), absRepo), sanitizeSlug(spec.slug), "worktrees");
 	const wtPath = path.join(wtRoot, sanitizeSlug(spec.lane));
 	fs.mkdirSync(wtRoot, { recursive: true });
 
@@ -497,15 +618,6 @@ function removeWorktreeActiveLock(lockPath: string | undefined): void {
 }
 
 export function readGitSnapshot(cwd: string): { isGit: boolean; head: string; statusLines: string[] } {
-	try {
-		execFileSync("git", ["-C", cwd, "rev-parse", "--git-dir"], { stdio: ["ignore", "pipe", "ignore"] });
-	} catch {
-		return { isGit: false, head: "", statusLines: [] };
-	}
-	let head = "";
-	try {
-		head = execFileSync("git", ["-C", cwd, "rev-parse", "--verify", "--quiet", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-	} catch {}
 	let statusLines: string[] = [];
 	try {
 		const statusRaw = execFileSync("git", ["-C", cwd, "-c", "core.quotepath=false", "status", "--porcelain"], {
@@ -513,6 +625,12 @@ export function readGitSnapshot(cwd: string): { isGit: boolean; head: string; st
 			stdio: ["ignore", "pipe", "ignore"],
 		});
 		statusLines = statusRaw.split(/\r?\n/).filter((l) => l.trim().length > 0);
+	} catch {
+		return { isGit: false, head: "", statusLines: [] };
+	}
+	let head = "";
+	try {
+		head = execFileSync("git", ["-C", cwd, "rev-parse", "--verify", "--quiet", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
 	} catch {}
 	return { isGit: true, head, statusLines };
 }
@@ -576,6 +694,41 @@ export function normalizeBuildOrTestCommand(toolName: string, rawArgsObj: unknow
 	return norm.toLowerCase();
 }
 
+export function extractToolErrorSignature(result: unknown): string {
+	if (result === undefined || result === null) return "generic_err";
+	let exitCode = "";
+	let rawText = "";
+	if (typeof result === "string") {
+		rawText = result;
+	} else if (typeof result === "object") {
+		const obj = result as Record<string, unknown>;
+		if (obj.exitCode !== undefined && obj.exitCode !== null) exitCode = `exit=${obj.exitCode}`;
+		else if (obj.code !== undefined && obj.code !== null && typeof obj.code !== "object") exitCode = `code=${obj.code}`;
+		if (typeof obj.stderr === "string" && obj.stderr.trim()) rawText = obj.stderr;
+		else if (typeof obj.error === "string" && obj.error.trim()) rawText = obj.error;
+		else if (typeof obj.message === "string" && obj.message.trim()) rawText = obj.message;
+		else if (obj.content !== undefined) rawText = extractMessageText(obj.content);
+		else if (typeof obj.output === "string") rawText = obj.output;
+	}
+	const cleanLines = stripAnsiAndControl(rawText)
+		.split(/\r?\n/)
+		.map((l) => l.trim())
+		.filter(Boolean);
+	const chosen =
+		cleanLines.find((l) => /\b(?:error|err|fail|failed|exception|assert|syntaxerror|typeerror|referenceerror|enoent|eaddrinuse)\b|✗|✖|FAIL/i.test(l)) ||
+		cleanLines[0] ||
+		"";
+	const normLine = chosen
+		.replace(/\b\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, "<ts>")
+		.replace(/\b[0-9a-f]{7,40}\b/gi, "<hex>")
+		.replace(/\b\d+(?:\.\d+)?\s*(?:ms|s)\b/gi, "<dur>")
+		.replace(/\s+/g, " ")
+		.trim()
+		.slice(0, 120);
+	if (!exitCode && !normLine) return "generic_err";
+	return [exitCode, normLine].filter(Boolean).join("|");
+}
+
 function summarizeStepTarget(toolName: string, rawArgsObj: unknown): string {
 	if (!rawArgsObj || typeof rawArgsObj !== "object") return toolName;
 	const a = rawArgsObj as Record<string, unknown>;
@@ -605,7 +758,8 @@ function getNightStaleMs(): number {
 }
 
 export function findUnfinishedNightRun(cwd: string, sessionId?: string): { slug: string; resumeNext: string | null } | null {
-	if (!cwd || !fs.existsSync(RUNS_ROOT)) return null;
+	const runsRoot = getRunsRoot();
+	if (!cwd || !fs.existsSync(runsRoot)) return null;
 	const maxAgeMs = getNightStaleMs();
 	const now = Date.now();
 	const cleanSid = typeof sessionId === "string" ? sessionId.trim() : "";
@@ -615,7 +769,7 @@ export function findUnfinishedNightRun(cwd: string, sessionId?: string): { slug:
 		const keySet = new Set<string>(repoKeyCandidates(cwd));
 		if (gitRoot) repoKeyCandidates(gitRoot).forEach((k: string) => keySet.add(k));
 		for (const key of keySet) {
-			const repoRunDir = path.join(RUNS_ROOT, key);
+			const repoRunDir = path.join(runsRoot, key);
 			if (!fs.existsSync(repoRunDir)) continue;
 			for (const ent of fs.readdirSync(repoRunDir, { withFileTypes: true })) {
 				if (!ent.isDirectory()) continue;
@@ -634,7 +788,7 @@ export function findUnfinishedNightRun(cwd: string, sessionId?: string): { slug:
 					};
 					if (st.mode !== "night" || st.status !== "running") continue;
 					const stateCid = typeof st.conversationId === "string" ? st.conversationId.trim() : "";
-					if (cleanSid && stateCid && stateCid !== cleanSid) continue;
+					if (cleanSid && (!stateCid || stateCid !== cleanSid)) continue;
 					const tsMs = Date.parse(st.updatedAt || st.createdAt || "") || fs.statSync(sp).mtimeMs;
 					if (Number.isFinite(tsMs) && now - tsMs > maxAgeMs) continue;
 					if (!latest || tsMs > latest.tsMs) {
@@ -662,7 +816,11 @@ function findActiveNightRunForSession(
 	return findLatestActiveRun(cwd, (st) => {
 		if (st.mode !== "night" || String(st.status || "").toLowerCase() !== "running") return false;
 		const stateCid = typeof st.conversationId === "string" ? st.conversationId.trim() : "";
-		if (stateCid && stateCid !== cleanSid) return false;
+		if (cleanSid) {
+			if (!stateCid || stateCid !== cleanSid) return false;
+		} else if (stateCid) {
+			return false;
+		}
 		return true;
 	});
 }
@@ -683,7 +841,8 @@ function findLatestActiveRun(
 	accept: (st: Record<string, unknown>) => boolean,
 ): { st: Record<string, unknown>; runDir: string; slug: string } | null {
 	try {
-		if (!fs.existsSync(RUNS_ROOT)) return null;
+		const runsRoot = getRunsRoot();
+		if (!fs.existsSync(runsRoot)) return null;
 		const keySet = new Set<string>(repoKeyCandidates(cwd));
 		const gitRoot = resolveGitRoot(cwd);
 		if (gitRoot) repoKeyCandidates(gitRoot).forEach((k) => keySet.add(k));
@@ -691,7 +850,7 @@ function findLatestActiveRun(
 		const now = Date.now();
 		let latest: { tsMs: number; st: Record<string, unknown>; runDir: string; slug: string } | null = null;
 		for (const key of keySet) {
-			const repoRunDir = path.join(RUNS_ROOT, key);
+			const repoRunDir = path.join(runsRoot, key);
 			if (!fs.existsSync(repoRunDir)) continue;
 			for (const slug of fs.readdirSync(repoRunDir)) {
 				const runDir = path.join(repoRunDir, slug);
@@ -710,6 +869,22 @@ function findLatestActiveRun(
 	} catch {
 		return null;
 	}
+}
+
+export function deriveUnitProgressFromHudRun(run: HudRun | null): ActiveUnitProgress | null {
+	if (!run || !Array.isArray(run.units) || run.units.length === 0) return null;
+	const total = run.units.length;
+	const done = run.units.filter((u) => {
+		const us = String(u?.status || "").toLowerCase();
+		return us === "done" || us === "completed";
+	}).length;
+	const active =
+		run.units.find((u) => String(u?.status || "").toLowerCase() === "in_progress") ||
+		run.units.find((u) => String(u?.status || "").toLowerCase() === "pending") ||
+		null;
+	const currentUnitId = active?.id ? String(active.id) : null;
+	const label = currentUnitId ? `${currentUnitId}(${done}/${total})` : `${done}/${total}`;
+	return { slug: run.slug, currentUnitId, done, total, label };
 }
 
 /** HUD 用：不要求已拆分 units，running 但尚未规划的运行也展示 */
@@ -812,7 +987,7 @@ export function buildCompactPickupCapsule(busDir: string, st: Record<string, unk
 
 	const budget = (st.budget && typeof st.budget === "object" ? st.budget : {}) as Record<string, unknown>;
 	const dispatched = Number(st.delegatesDispatched) || 0;
-	const maxDelegates = Math.max(1, Number(budget.maxDelegates ?? budget.maxSubagents) || (mode === "night" ? 12 : 40));
+	const maxDelegates = Math.max(1, Number(budget.maxDelegates ?? budget.maxSubagents) || resolveDefaultMaxDelegates(mode));
 	const usage = (st.usage && typeof st.usage === "object" ? st.usage : {}) as Record<string, unknown>;
 	const costUsd = Number(usage.costUsd) || 0;
 	const costNote = costUsd > 0 ? ` | cost=$${costUsd.toFixed(3)}` : "";
@@ -829,7 +1004,7 @@ export function buildCompactPickupCapsule(busDir: string, st: Record<string, unk
 	return redactSensitiveText(lines.slice(0, 8).join("\n"));
 }
 
-function buildZeeSection(mode: Exclude<ZeeMode, "off">, gate: GateMode): string {
+function buildZeeSection(mode: Exclude<ZeeMode, "off">): string {
 	const lines = [
 		"## zee 个人主厨自动驾驶路由",
 		mode === "strict"
@@ -837,8 +1012,6 @@ function buildZeeSection(mode: Exclude<ZeeMode, "off">, gate: GateMode): string 
 			: `- Mode: **AUTO**（纯问答直答；创建项目/新增需求/修改设计/Bug修复/性能迭代自动加载 \`${ZEE_SKILL_DIR}/SKILL.md\` 零干扰推进到底）`,
 		"- **Skills & Subagents**: 自动唤醒技能（`zee` / `zee-why` / `zee-catchup`）已通过 `<available_skills>` 去重注入，其余显式单刀仅在用户输入 `/zee-*` 命令时激活；并发/隔离派发统一调用 `zee_subagent`（传递 `role`, `provider`, `model`, `thinkingLevel`, `worktree`, `authorFamily`）。",
 	];
-	if (gate === "plan") lines.push("- **ACTIVE WRITE LOCK (`plan`)**: 禁止写业务源码，仅允许写计划/设计文档、总线或沙盒。");
-	else if (gate === "review") lines.push("- **ACTIVE WRITE LOCK (`review`)**: 只读审查/验收期禁止修改仓库文件。");
 	return lines.join("\n");
 }
 
@@ -903,6 +1076,8 @@ const ZeeSubagentParams = Type.Object(
 		),
 		idleTimeoutMs: Type.Optional(Type.Number({ minimum: 15000, maximum: 600000 })),
 		maxRepeatToolErrors: Type.Optional(Type.Number({ minimum: 2, maximum: 10 })),
+		commandFailureLimit: Type.Optional(Type.Number({ minimum: 2, maximum: 20, description: "同一构建/测试命令连续相同报错的早停阈值（默认 5）" })),
+		delegateId: Type.Optional(Type.String({ description: "可选幂等派发 ID（与 resolve-model --delegate-id 对齐，避免双端重复扣预算）" })),
 		includeSkills: Type.Optional(Type.Boolean()),
 		bypassCooldown: Type.Optional(Type.Boolean()),
 	},
@@ -939,7 +1114,7 @@ interface SubagentDetails {
 }
 
 const PLAN_UNLOCK_RE =
-	/^(?:解锁|解除锁定|开始写代码|开始实现|执行计划|按推荐|按计划|直接实施|直接开始|开始吧|开始干|实施吧|可以开始|好的?[,，。!\s]*(?:开始|实施|改|做|执行|按推荐|按计划)|lgtm|proceed|go ahead|implement|approve|ship it)\b/i;
+	/^(?:(?:解锁|解除锁定|开始写代码|开始实现|开始实施|执行计划|按推荐|按计划|直接实施|直接开始|开始吧|开始干|实施吧|可以开始|好的?[,，。!\s]*(?:开始|实施|改|做|执行|按推荐|按计划))|(?:lgtm|proceed|go ahead|implement|approve|ship it)\b)/i;
 
 export default function zeeExtension(pi: ExtensionAPI) {
 	let routingMode: ZeeMode = (() => {
@@ -951,6 +1126,46 @@ export default function zeeExtension(pi: ExtensionAPI) {
 	let gateDirtyWarnedThisRun = false;
 	let nightContinuationCount = 0;
 	let activeSubagents = 0;
+	let inFlightSlots = 0;
+	const slotWaiters: Array<{ resolve: () => void; reject: (err: Error) => void; cleanup?: () => void }> = [];
+	const getMaxConcurrentSubagents = (): number => {
+		const raw = Number(process.env.ZEE_MAX_CONCURRENT_SUBAGENTS);
+		return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : DEFAULT_MAX_CONCURRENT_SUBAGENTS;
+	};
+	const acquireConcurrencySlot = (signal: AbortSignal | undefined, roleLabel: string): Promise<void> => {
+		const limit = getMaxConcurrentSubagents();
+		if (signal?.aborted) {
+			return Promise.reject(new Error(`[zee_subagent:${roleLabel}] 排队等待并发槽位前已被取消。`));
+		}
+		if (inFlightSlots < limit) {
+			inFlightSlots += 1;
+			return Promise.resolve();
+		}
+		return new Promise<void>((resolve, reject) => {
+			const waiter: { resolve: () => void; reject: (err: Error) => void; cleanup?: () => void } = { resolve, reject };
+			if (signal) {
+				const onAbort = () => {
+					const idx = slotWaiters.indexOf(waiter);
+					if (idx >= 0) slotWaiters.splice(idx, 1);
+					reject(new Error(`[zee_subagent:${roleLabel}] 排队等待并发槽位时已被取消。`));
+				};
+				waiter.cleanup = () => signal.removeEventListener("abort", onAbort);
+				signal.addEventListener("abort", onAbort, { once: true });
+			}
+			slotWaiters.push(waiter);
+		});
+	};
+	const releaseConcurrencySlot = () => {
+		inFlightSlots = Math.max(0, inFlightSlots - 1);
+		const limit = getMaxConcurrentSubagents();
+		while (slotWaiters.length > 0 && inFlightSlots < limit) {
+			const next = slotWaiters.shift()!;
+			next.cleanup?.();
+			inFlightSlots += 1;
+			next.resolve();
+		}
+	};
+
 	let hudMode: HudMode = "auto";
 	const hud = createZeeHud({
 		readRun: (cwd) => readActiveHudRun(cwd),
@@ -963,12 +1178,13 @@ export default function zeeExtension(pi: ExtensionAPI) {
 		return m === "print" || m === "json";
 	};
 
-	const updateStatusBar = (ctx: ExtensionContext, nightWarning = false) => {
+	const updateStatusBar = (ctx: ExtensionContext, nightWarning = false, forceRefresh = false) => {
 		if (isSilentSession(ctx)) return;
-		const unitProgress = readActiveRunUnitProgress(ctx.cwd);
+		const run = hud.refreshRun(ctx.cwd, forceRefresh);
+		const unitProgress = deriveUnitProgressFromHudRun(run);
 		const badge = formatZeeStatusBadge({ routingMode, writeGate, activeSubagents, unitProgress, nightWarning });
 		ctx.ui.setStatus("zee-mode", badge);
-		hud.attach(ctx as unknown as HudHostContext, { nightWarning });
+		hud.attach(ctx as unknown as HudHostContext, { nightWarning, force: false });
 	};
 
 	const setHudMode = (next: HudMode, ctx: ExtensionContext, persist = true) => {
@@ -1032,7 +1248,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 		gatePreSnapshot = nextGate !== "none" ? captureGateSnapshot(ctx.cwd) : null;
 		gateDirtyWarnedThisRun = false;
 		nightContinuationCount = 0;
-		updateStatusBar(ctx);
+		updateStatusBar(ctx, false, true);
 	};
 
 	const checkAndAdvanceGateDirtySnapshot = (ctx: ExtensionContext): string | null => {
@@ -1153,18 +1369,21 @@ export default function zeeExtension(pi: ExtensionAPI) {
 		const sid = String(ctx.sessionManager?.getSessionId?.() || "").trim();
 		const unfinishedNight = findUnfinishedNightRun(ctx.cwd, sid);
 		if (unfinishedNight && writeGate === "none") {
-			updateStatusBar(ctx, true);
+			updateStatusBar(ctx, true, true);
 			ctx.ui.notify(
 				`[zee-night] 过夜任务 (${unfinishedNight.slug}) 仍处于 running 且尚未输出 morning-report.md${unfinishedNight.resumeNext ? `（resumeNext=${unfinishedNight.resumeNext}）` : ""}，请收尾并生成晨报。`,
 				"warning",
 			);
 		} else {
-			updateStatusBar(ctx, false);
+			updateStatusBar(ctx, false, true);
 		}
 	});
 
-	pi.on("tool_result", (_e, ctx) => {
-		updateStatusBar(ctx);
+	pi.on("tool_result", (event, ctx) => {
+		const toolName = String((event as { toolName?: unknown } | undefined)?.toolName ?? "").trim().toLowerCase();
+		if (toolName === "bash" || toolName === "powershell" || toolName === "zee_subagent") {
+			updateStatusBar(ctx, false, true);
+		}
 	});
 
 	pi.on("before_agent_start", (event, ctx) => {
@@ -1215,18 +1434,11 @@ export default function zeeExtension(pi: ExtensionAPI) {
 			delete sections.zee;
 			return undefined;
 		}
-		if (routingMode === "off" && writeGate === "none") {
+		if (routingMode === "off") {
 			delete sections.zee;
 			return undefined;
 		}
-		if (routingMode === "off" && writeGate !== "none") {
-			sections.zee =
-				writeGate === "plan"
-					? "## zee Write Lock (`plan`)\n禁止修改业务源码，仅允许写入计划/设计文档、GLOSSARY/ADR、总线或 /tmp/zee-*。"
-					: "## zee Write Lock (`review`)\n只读验收/审查期禁止修改仓库文件，仅允许写运行总线或 /tmp/zee-*。";
-			return undefined;
-		}
-		sections.zee = buildZeeSection(routingMode, writeGate);
+		sections.zee = buildZeeSection(routingMode);
 		return undefined;
 	});
 
@@ -1310,7 +1522,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 					return;
 				}
 				if (!isSilentSession(ctx)) {
-					updateStatusBar(ctx);
+					updateStatusBar(ctx, false, true);
 					ctx.ui.notify(`zee HUD 模式：${hudMode}\n${hud.render(100).join("\n")}`, "info");
 				}
 				return;
@@ -1337,7 +1549,14 @@ export default function zeeExtension(pi: ExtensionAPI) {
 			handler: async (args, ctx) => {
 				const gate = typeof nextGate === "function" ? nextGate(args) : nextGate;
 				setGate(gate, ctx);
-				pi.sendUserMessage(expandBundledZeeSkill(name, args), { expandPromptTemplates: false, deliverAs: "followUp" });
+				const expanded = expandBundledZeeSkill(name, args);
+				const gateTail =
+					gate === "plan"
+						? "\n\n[zee-gate: plan] 写保护锁已激活（禁止写业务源码，仅允许写计划/设计文档、GLOSSARY/ADR、总线或 /tmp/zee-*，由 tool_call 物理强制）。"
+						: gate === "review"
+							? "\n\n[zee-gate: review] 只读审查保护锁已激活（禁止修改仓库文件，由 tool_call 物理强制）。"
+							: "";
+				pi.sendUserMessage(`${expanded}${gateTail}`, { expandPromptTemplates: false, deliverAs: "followUp" });
 			},
 		});
 	};
@@ -1405,7 +1624,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 			const isAdversaryRole = mapRoleToSlotName(role) === "adversary";
 			const effectiveAuthorFamily =
 				params.authorFamily?.trim() || extractModelFamily(String(ctx?.model?.id || ctx?.model?.provider || ""));
-			const singleFamilyMode = isPiSingleFamilyConfig();
+			const singleFamilyMode = isSingleFamilyFromConfig();
 
 			let singleFamilyBanner = "";
 			if (isAdversaryRole && !effectiveModel) {
@@ -1469,27 +1688,30 @@ export default function zeeExtension(pi: ExtensionAPI) {
 			let worktreeBaseSha: string | undefined;
 			let mountedNodeModules = false;
 			let activeLockPath: string | undefined;
+			let tempPromptPath: string | undefined;
 			let effectiveCwd = path.resolve(ctx.cwd, params.cwd ?? ".");
+			const effectiveDelegateId = params.delegateId?.trim() || toolCallId;
 			const sessionSid = String(ctx?.sessionManager?.getSessionId?.() || "").trim();
 			const effectiveBusDir =
 				params.busDir?.trim() ||
 				(params.worktree
-					? path.join(resolveRepoRunDir(RUNS_ROOT, params.worktree.repoRoot), sanitizeSlug(params.worktree.slug))
+					? path.join(resolveRepoRunDir(getRunsRoot(), params.worktree.repoRoot), sanitizeSlug(params.worktree.slug))
 					: findLatestActiveRun(effectiveCwd, (st) => {
 							const stateCid = typeof st.conversationId === "string" ? st.conversationId.trim() : "";
 							return !stateCid || !sessionSid || stateCid === sessionSid;
 						})?.runDir || "");
 
+			let budgetReserved = false;
 			if (effectiveBusDir) {
-				const budgetGate = checkBudgetGate(effectiveBusDir, { delegateId: toolCallId });
-				if (budgetGate && budgetGate.allowed === false) {
+				const reservation = reserveSubagentBudgetSlot(effectiveBusDir, effectiveDelegateId);
+				if (reservation && reservation.allowed === false) {
 					const reasonText =
-						budgetGate.reason ||
+						reservation.reason ||
 						"[BUDGET_EXHAUSTED] 运行总线预算已达 100% 硬上限，停止派发新子代理，请立即合流交付。";
 					appendBusEvent(effectiveBusDir, {
 						type: "subagent_budget_blocked",
 						host: "pi",
-						delegateId: toolCallId,
+						delegateId: effectiveDelegateId,
 						role,
 						reason: reasonText,
 					});
@@ -1512,80 +1734,129 @@ export default function zeeExtension(pi: ExtensionAPI) {
 						isError: true,
 					};
 				}
+				budgetReserved = Boolean(reservation?.reserved);
 			}
 
-			if (params.worktree) {
-				const wtInfo = prepareAtomicWorktree(params.worktree);
-				createdWorktreePath = wtInfo.wtPath;
-				resolvedWorktreeBranch = wtInfo.branch;
-				worktreeBaseSha = wtInfo.baseSha;
-				mountedNodeModules = wtInfo.mountedNodeModules;
-				activeLockPath = writeWorktreeActiveLock(createdWorktreePath, role);
-				effectiveCwd = createdWorktreePath;
-			}
-			if (!fs.existsSync(effectiveCwd)) {
-				removeWorktreeActiveLock(activeLockPath);
-				throw new Error(`工作目录不存在：${effectiveCwd}`);
-			}
-
-			const timeoutMs = resolveEffectiveSubagentTimeout(role, params.timeoutMs);
-			const idleTimeoutMs = Math.min(600_000, Math.max(15_000, params.idleTimeoutMs ?? (ROLE_DEFAULT_IDLE_TIMEOUT_MS[role] ?? DEFAULT_IDLE_TIMEOUT_MS)));
-			const toolIdleTimeoutMs = Math.max(idleTimeoutMs, TOOL_EXEC_IDLE_TIMEOUT_MS);
-			const maxRepeatErrors = Math.min(10, Math.max(2, params.maxRepeatToolErrors ?? DEFAULT_MAX_REPEAT_ERRORS));
-			const effectiveTools = enforcePiRoleTools(role, params.tools);
-
-			let matchedUnit: Record<string, unknown> | undefined;
-			if (effectiveBusDir && params.worktree?.lane) {
-				const stPath = path.join(effectiveBusDir, "state.json");
-				if (fs.existsSync(stPath)) {
-					try {
-						const stObj = JSON.parse(fs.readFileSync(stPath, "utf8")) as { units?: Array<Record<string, unknown>> };
-						if (Array.isArray(stObj.units)) {
-							matchedUnit = stObj.units.find((u) => String(u?.id || "") === params.worktree!.lane);
-						}
-					} catch {}
+			const refundReservedBudget = () => {
+				if (budgetReserved && effectiveBusDir) {
+					releaseSubagentBudgetSlot(effectiveBusDir, effectiveDelegateId);
+					budgetReserved = false;
 				}
-			}
+			};
 
-			let assembledTask = params.task;
-			if (BUILTIN_WORKER_ROLES.has(baseRole) && !/#\s*角色卡[:：]|##\s*结构化回执必填契约/i.test(params.task)) {
-				const repoForBrief = params.worktree?.repoRoot
-					? path.resolve(params.worktree.repoRoot)
-					: resolveGitRoot(effectiveCwd) || effectiveCwd;
-				const brief = assembleRoleBrief({
-					role: baseRole,
-					repoRoot: repoForBrief,
-					busDir: effectiveBusDir || undefined,
-					unit: matchedUnit,
-				});
-				if (brief?.text) {
-					const strippedTask = params.task.replace(/^\s*\[zee-worker\]\s*/i, "");
-					const prefix = containsWorkerSentinel(brief.text) ? brief.text.trim() : `[zee-worker]\n${brief.text.trim()}`;
-					assembledTask = `${prefix}\n\n---\n${strippedTask}`;
+			try {
+				await acquireConcurrencySlot(signal, role);
+			} catch (err) {
+				refundReservedBudget();
+				throw err;
+			}
+			let concurrencySlotHeld = true;
+			const releaseSlotOnce = () => {
+				if (concurrencySlotHeld) {
+					concurrencySlotHeld = false;
+					releaseConcurrencySlot();
 				}
-			}
-			if (!containsWorkerSentinel(assembledTask)) {
-				assembledTask = `[zee-worker]\n${assembledTask}`;
-			}
+			};
 
+			let timeoutMs = DEFAULT_SUBAGENT_TIMEOUT_MS;
+			let idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS;
+			let toolIdleTimeoutMs = TOOL_EXEC_IDLE_TIMEOUT_MS;
+			let maxRepeatErrors = DEFAULT_MAX_REPEAT_ERRORS;
+			let commandFailureLimit = DEFAULT_COMMAND_FAILURE_LIMIT;
+			let effectiveTools: string[] | null = null;
 			const cliArgs: string[] = ["--mode", "json", "-p", "--no-session", "-ne"];
-			if (fs.existsSync(WORKER_GUARD_PATH)) cliArgs.push("-e", WORKER_GUARD_PATH);
-			cliArgs.push("--no-mcp");
-			if (!params.includeSkills) cliArgs.push("-ns");
-			if (effectiveModel) {
-				if (effectiveProvider) cliArgs.push("--provider", effectiveProvider);
-				cliArgs.push("--model", effectiveModel);
-			}
-			if (params.thinkingLevel) cliArgs.push("--thinking", params.thinkingLevel);
-			if (effectiveTools?.length) cliArgs.push("--tools", effectiveTools.join(","));
-			cliArgs.push("--", assembledTask);
+			let isReadOnlyRole = false;
+			let preSnapshot: GitSnapshot | null = null;
+			let writerPreDirtyCount = -1;
 
-			const isReadOnlyRole = READ_ONLY_AUDIT_ROLES.has(baseRole) || READ_ONLY_AUDIT_ROLES.has(role);
-			const preSnapshot = isReadOnlyRole ? readGitSnapshot(effectiveCwd) : null;
-			const writerPreDirtyCount =
-				!createdWorktreePath && (baseRole === "coder" || baseRole === "ui")
-					? readGitSnapshot(effectiveCwd).statusLines.length
-					: -1;
+			try {
+				if (params.worktree) {
+					const wtInfo = prepareAtomicWorktree(params.worktree);
+					createdWorktreePath = wtInfo.wtPath;
+					resolvedWorktreeBranch = wtInfo.branch;
+					worktreeBaseSha = wtInfo.baseSha;
+					mountedNodeModules = wtInfo.mountedNodeModules;
+					activeLockPath = writeWorktreeActiveLock(createdWorktreePath, role);
+					effectiveCwd = createdWorktreePath;
+				}
+				if (!fs.existsSync(effectiveCwd)) {
+					throw new Error(`工作目录不存在：${effectiveCwd}`);
+				}
+
+				timeoutMs = resolveEffectiveSubagentTimeout(role, params.timeoutMs);
+				idleTimeoutMs = Math.min(600_000, Math.max(15_000, params.idleTimeoutMs ?? (ROLE_DEFAULT_IDLE_TIMEOUT_MS[role] ?? DEFAULT_IDLE_TIMEOUT_MS)));
+				toolIdleTimeoutMs = Math.max(idleTimeoutMs, TOOL_EXEC_IDLE_TIMEOUT_MS);
+				maxRepeatErrors = Math.min(10, Math.max(2, params.maxRepeatToolErrors ?? DEFAULT_MAX_REPEAT_ERRORS));
+				commandFailureLimit = Math.min(20, Math.max(2, Math.floor(params.commandFailureLimit ?? DEFAULT_COMMAND_FAILURE_LIMIT)));
+				effectiveTools = enforcePiRoleTools(role, params.tools);
+
+				let matchedUnit: Record<string, unknown> | undefined;
+				if (effectiveBusDir && params.worktree?.lane) {
+					const stPath = path.join(effectiveBusDir, "state.json");
+					if (fs.existsSync(stPath)) {
+						try {
+							const stObj = JSON.parse(fs.readFileSync(stPath, "utf8")) as { units?: Array<Record<string, unknown>> };
+							if (Array.isArray(stObj.units)) {
+								matchedUnit = stObj.units.find((u) => String(u?.id || "") === params.worktree!.lane);
+							}
+						} catch {}
+					}
+				}
+
+				let assembledTask = params.task;
+				if (BUILTIN_WORKER_ROLES.has(baseRole) && !/#\s*角色卡[:：]|##\s*结构化回执必填契约/i.test(params.task)) {
+					const repoForBrief = params.worktree?.repoRoot
+						? path.resolve(params.worktree.repoRoot)
+						: resolveGitRoot(effectiveCwd) || effectiveCwd;
+					const brief = assembleRoleBrief({
+						role: baseRole,
+						repoRoot: repoForBrief,
+						busDir: effectiveBusDir || undefined,
+						unit: matchedUnit,
+					});
+					if (brief?.text) {
+						const strippedTask = params.task.replace(/^\s*\[zee-worker\]\s*/i, "");
+						const prefix = containsWorkerSentinel(brief.text) ? brief.text.trim() : `[zee-worker]\n${brief.text.trim()}`;
+						assembledTask = `${prefix}\n\n---\n${strippedTask}`;
+					}
+				}
+				if (!containsWorkerSentinel(assembledTask)) {
+					assembledTask = `[zee-worker]\n${assembledTask}`;
+				}
+
+				if (fs.existsSync(WORKER_GUARD_PATH)) cliArgs.push("-e", WORKER_GUARD_PATH);
+				cliArgs.push("--no-mcp");
+				if (!params.includeSkills) cliArgs.push("-ns");
+				if (effectiveModel) {
+					if (effectiveProvider) cliArgs.push("--provider", effectiveProvider);
+					cliArgs.push("--model", effectiveModel);
+				}
+				if (params.thinkingLevel) cliArgs.push("--thinking", params.thinkingLevel);
+				if (effectiveTools?.length) cliArgs.push("--tools", effectiveTools.join(","));
+				if (Buffer.byteLength(assembledTask, "utf8") > MAX_ARGV_PROMPT_BYTES) {
+					const rand = Math.random().toString(36).slice(2, 8);
+					tempPromptPath = path.join(os.tmpdir(), `zee-prompt-${process.pid}-${Date.now()}-${rand}.md`);
+					fs.writeFileSync(tempPromptPath, `${assembledTask}\n`, "utf8");
+					cliArgs.push(`@${tempPromptPath}`, "--", "[zee-worker] Follow all instructions in the attached prompt file.");
+				} else {
+					cliArgs.push("--", assembledTask);
+				}
+
+				isReadOnlyRole = READ_ONLY_AUDIT_ROLES.has(baseRole) || READ_ONLY_AUDIT_ROLES.has(role);
+				preSnapshot = isReadOnlyRole ? readGitSnapshot(effectiveCwd) : null;
+				writerPreDirtyCount =
+					!createdWorktreePath && (baseRole === "coder" || baseRole === "ui")
+						? readGitSnapshot(effectiveCwd).statusLines.length
+						: -1;
+			} catch (setupErr) {
+				removeWorktreeActiveLock(activeLockPath);
+				if (tempPromptPath) {
+					try { fs.rmSync(tempPromptPath, { force: true }); } catch {}
+				}
+				releaseSlotOnce();
+				refundReservedBudget();
+				throw setupErr;
+			}
 			const startedAt = Date.now();
 			const details: SubagentDetails = {
 				role,
@@ -1616,7 +1887,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 			let lastToolSig = "";
 			let repeatSigCount = 0;
 			let consecutiveToolErrors = 0;
-			const commandFailureCounts = new Map<string, number>();
+			const commandFailureStates = new Map<string, { lastSig: string; consecutiveSame: number }>();
 			const exactCallHistory: string[] = [];
 			const stepOutcomeHistory: string[] = [];
 			let lastToolLabel = "init";
@@ -1795,22 +2066,29 @@ export default function zeeExtension(pi: ExtensionAPI) {
 							}
 							resetIdleTimer(inFlightTools.size > 0 ? toolIdleTimeoutMs : idleTimeoutMs);
 							const isErr = Boolean(evt.isError);
-							const stepKey = `${finishedEntry?.targetKey || tName}:${isErr ? "ERR" : "OK"}`;
+							const errSig = isErr ? extractToolErrorSignature(evt.result) : "";
+							const baseStep = finishedEntry?.targetKey || tName;
+							const stepKey = isErr
+								? errSig !== "generic_err"
+									? `${baseStep}[${errSig}]:ERR`
+									: `${baseStep}:ERR`
+								: `${baseStep}:OK`;
 							stepOutcomeHistory.push(stepKey);
 							if (stepOutcomeHistory.length > 6) stepOutcomeHistory.shift();
 
 							const normCmd = finishedEntry?.normBuildTestCmd || null;
 							if (normCmd) {
 								if (isErr) {
-									const cmdFailures = (commandFailureCounts.get(normCmd) || 0) + 1;
-									commandFailureCounts.set(normCmd, cmdFailures);
-									if (cmdFailures >= DEFAULT_COMMAND_FAILURE_LIMIT && !stagnancyTripped) {
+									const prevState = commandFailureStates.get(normCmd);
+									const consecutiveSame = prevState && prevState.lastSig === errSig ? prevState.consecutiveSame + 1 : 1;
+									commandFailureStates.set(normCmd, { lastSig: errSig, consecutiveSame });
+									if (consecutiveSame >= commandFailureLimit && !stagnancyTripped) {
 										stagnancyTripped = true;
-										stagnancyDetail = `构建/测试命令 "${normCmd}" 累计失败 ${cmdFailures} 次（乒乓修复未收敛）`;
+										stagnancyDetail = `构建/测试命令 "${normCmd}" 连续 ${consecutiveSame} 次出现相同报错（乒乓修复未收敛）`;
 										terminateChild();
 									}
 								} else {
-									commandFailureCounts.delete(normCmd);
+									commandFailureStates.delete(normCmd);
 								}
 							}
 
@@ -1950,7 +2228,11 @@ export default function zeeExtension(pi: ExtensionAPI) {
 				hudOutcome = outcome;
 			} finally {
 				activeSubagents = Math.max(0, activeSubagents - 1);
+				releaseSlotOnce();
 				removeWorktreeActiveLock(activeLockPath);
+				if (tempPromptPath) {
+					try { fs.rmSync(tempPromptPath, { force: true }); } catch {}
+				}
 				const o = hudOutcome;
 				const hudStatus: HudSubagentStatus =
 					!o || o.spawnError ? "failed"
@@ -1961,7 +2243,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 					: o.code !== 0 || details.stopReason === "error" || o.termSignal ? "failed"
 					: "completed";
 				hud.finishSubagent(toolCallId, hudStatus);
-				updateStatusBar(ctx);
+				updateStatusBar(ctx, false, false);
 			}
 
 			details.exitCode = outcome.code;
@@ -2035,7 +2317,12 @@ export default function zeeExtension(pi: ExtensionAPI) {
 			let handoffWarningBanner = "";
 			if (!outcome.spawnError && !isPartialOutcome && !isRunError && BUILTIN_WORKER_ROLES.has(baseRole)) {
 				const rawOutText = stripAnsiAndControl(latestAssistantText.trim() || streamingAssistantText.trim());
-				const receiptWorktree = createdWorktreePath || (writerPreDirtyCount === 0 ? effectiveCwd : undefined);
+				const candidateReceiptWt = createdWorktreePath || (writerPreDirtyCount === 0 ? effectiveCwd : undefined);
+				// Reuse postSnapshot to avoid a redundant git status spawn when worktree is already known clean
+				const receiptWorktree =
+					candidateReceiptWt && postSnapshot.isGit && postSnapshot.statusLines.length === 0
+						? undefined
+						: candidateReceiptWt;
 				const receipt = verifyWorkerReceipt({
 					role: baseRole,
 					outputText: rawOutText,
@@ -2049,7 +2336,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 			}
 
 			if (createdWorktreePath && params.worktree) {
-				const curSnap = readGitSnapshot(createdWorktreePath);
+				const curSnap = details.roleViolation ? readGitSnapshot(createdWorktreePath) : postSnapshot;
 				const headMoved = Boolean(worktreeBaseSha && curSnap.head && curSnap.head !== worktreeBaseSha);
 				if (headMoved && params.worktree.autoCleanup !== true) {
 					details.worktreeCleaned = false;
@@ -2070,6 +2357,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 
 			if (outcome.spawnError) {
 				details.status = "failed";
+				refundReservedBudget();
 				throw new Error(`[zee_subagent:${role}] 启动 Pi 子进程失败：${outcome.spawnError.message}`);
 			}
 
@@ -2086,6 +2374,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 					outputTokens: details.usage.output,
 				});
 				if (transientInfo.transient) {
+					refundReservedBudget();
 					let cooldownNote = "";
 					const cooldownModel = effectiveModel || details.model;
 					if (cooldownModel || effectiveProvider) {
@@ -2105,12 +2394,15 @@ export default function zeeExtension(pi: ExtensionAPI) {
 					].filter(Boolean);
 					throw new Error(`[zee_subagent:${role}] 上游故障未执行：${reasonParts.join(" | ")}`);
 				}
-				recordSubagentBudgetAndCutoff(effectiveBusDir, false, toolCallId, details.usage);
+				recordSubagentBudgetAndCutoff(effectiveBusDir, false, effectiveDelegateId, details.usage, {
+					reserved: budgetReserved,
+					recordUsageOnDedup: true,
+				});
 				if (effectiveBusDir) {
 					appendBusEvent(effectiveBusDir, {
 						type: "subagent_end",
 						host: "pi",
-						delegateId: toolCallId,
+						delegateId: effectiveDelegateId,
 						role,
 						model: details.model || effectiveModel || "default",
 						status: "failed",
@@ -2137,7 +2429,10 @@ export default function zeeExtension(pi: ExtensionAPI) {
 				if (hk) clearModelCooldown(hk);
 			}
 
-			const budgetTick = recordSubagentBudgetAndCutoff(effectiveBusDir, isPartialOutcome, toolCallId, details.usage);
+			const budgetTick = recordSubagentBudgetAndCutoff(effectiveBusDir, isPartialOutcome, effectiveDelegateId, details.usage, {
+				reserved: budgetReserved,
+				recordUsageOnDedup: true,
+			});
 			let budgetCutoffBanner = "";
 			if (budgetTick?.cutoffTriggered) {
 				details.budgetCutoffTriggered = true;
@@ -2169,7 +2464,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 					appendBusEvent(effectiveBusDir, {
 						type: "subagent_end",
 						host: "pi",
-						delegateId: toolCallId,
+						delegateId: effectiveDelegateId,
 						role,
 						model: details.model || effectiveModel || "default",
 						status: details.status,
@@ -2200,7 +2495,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 				appendBusEvent(effectiveBusDir, {
 					type: "subagent_end",
 					host: "pi",
-					delegateId: toolCallId,
+					delegateId: effectiveDelegateId,
 					role,
 					model: details.model || effectiveModel || "default",
 					status: "completed",

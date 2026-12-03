@@ -1,6 +1,6 @@
 ---
 name: zee-prove
-description: Zee 形式化验证（移植自 pstack create/maintain-formal-verification-skill）：为项目里“坏了会伤用户、测试又很难碰到”的承诺（不重复扣款、状态不回退、并发不丢数据等）建立可穷举检查的项目内校验技能并在代码变更后保鲜。仅在用户显式调用 /zee-prove 时激活。
+description: Zee 形式化验证：为“坏了伤用户、测试难碰到”的关键承诺建立可穷举重跑的项目内校验技能并在代码变更后保鲜。仅 /zee-prove 显式调用。
 disable-model-invocation: true
 ---
 
@@ -19,7 +19,7 @@ disable-model-invocation: true
 
 ### A1. 挑目标（不反问）
 
-运行 `<ZEE_TOOL> doctor --repo <repoRoot>`，读 `projectProfile.formalChecks` 避开已覆盖的承诺。从代码挑一条**坏了会直接伤害用户、而普通测试很少走到**的承诺，选最有分量的，不选最好证的。典型：
+若本会话未跑 `<ZEE_TOOL> doctor --repo <repoRoot>` 先跑一次（已跑直接复用），读 `projectProfile.formalChecks` 避开已覆盖的承诺。从代码挑一条**坏了会直接伤害用户、而普通测试很少走到**的承诺，选最有分量的，不选最好证的。典型：
 
 - 钱：一次下单最多扣一次款、退款不超过实付；
 - 状态机：终态不回退、审批不能跳步；

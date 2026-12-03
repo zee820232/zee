@@ -108,19 +108,19 @@ export function readProviderHealth(filePath, now = Date.now()) {
   return { version: 1, models };
 }
 
-export function getModelCooldown(provider, model, now = Date.now(), filePath) {
-  const health = readProviderHealth(filePath, now);
+export function getModelCooldownFromHealth(health, provider, model, now = Date.now()) {
+  const models = health && typeof health === "object" && health.models && typeof health.models === "object" ? health.models : {};
   const fullKey = makeModelHealthKey(provider, model);
   const modelKey = makeModelHealthKey(undefined, model);
 
   let matchedKey = "";
   let entry = null;
-  if (fullKey && health.models[fullKey]) {
+  if (fullKey && models[fullKey]) {
     matchedKey = fullKey;
-    entry = health.models[fullKey];
-  } else if (modelKey && health.models[modelKey]) {
+    entry = models[fullKey];
+  } else if (modelKey && models[modelKey]) {
     matchedKey = modelKey;
-    entry = health.models[modelKey];
+    entry = models[modelKey];
   }
 
   if (!entry) {
@@ -134,6 +134,11 @@ export function getModelCooldown(provider, model, now = Date.now(), filePath) {
     remainingSec: Math.ceil(remainingMs / 1000),
     entry,
   };
+}
+
+export function getModelCooldown(provider, model, now = Date.now(), filePath, preloadedHealth = null) {
+  const health = preloadedHealth || readProviderHealth(filePath, now);
+  return getModelCooldownFromHealth(health, provider, model, now);
 }
 
 export function recordModelCooldown(provider, model, meta = {}, filePath, now = Date.now()) {
@@ -367,6 +372,7 @@ export function findHealthyPiFallback({
   const authFam = authorFamily ? extractModelFamily(authorFamily) : "";
   const needsCrossFamily = targetSlot === "adversary";
   const seen = new Set();
+  let healthSnapshot = null;
 
   for (const cand of candidates) {
     const candKey = makeModelHealthKey(cand.provider, cand.model);
@@ -379,7 +385,8 @@ export function findHealthyPiFallback({
     const fam = cand.family ? extractModelFamily(cand.family) || cand.family : extractModelFamily(cand.model);
     if (needsCrossFamily && !allowSingleFamily && authFam && fam && fam === authFam) continue;
 
-    if (getModelCooldown(cand.provider, cand.model, now, healthPath).active) continue;
+    if (!healthSnapshot) healthSnapshot = readProviderHealth(healthPath, now);
+    if (getModelCooldownFromHealth(healthSnapshot, cand.provider, cand.model, now).active) continue;
     return { provider: cand.provider, model: cand.model, family: fam, slotLabel: cand.slotLabel };
   }
 

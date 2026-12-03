@@ -5,6 +5,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { resolveDefaultMaxDelegates } from "../skills/zee/scripts/lib/guard-core.mjs";
 
 export type HudMode = "auto" | "on" | "off";
 
@@ -221,7 +222,10 @@ export function describeToolArgs(args: unknown): string {
 
 export function deriveDelegateBudget(st: Record<string, unknown>): { maxDelegates: number; cutoffAt: number } {
 	const budget = (st.budget && typeof st.budget === "object" ? st.budget : {}) as Record<string, unknown>;
-	const maxDelegates = Math.max(1, Number(budget.maxDelegates ?? budget.maxSubagents) || (st.mode === "night" ? 12 : 40));
+	const maxDelegates = Math.max(
+		1,
+		Number(budget.maxDelegates ?? budget.maxSubagents) || resolveDefaultMaxDelegates(String(st.mode || "")),
+	);
 	const cutoffRatio = Math.min(0.95, Math.max(0.5, Number(budget.cutoffRatio) || 0.7));
 	return { maxDelegates, cutoffAt: Math.max(1, Math.ceil(maxDelegates * cutoffRatio)) };
 }
@@ -546,17 +550,22 @@ export function createZeeHud(opts: {
 		return { routingMode: st.routingMode, writeGate: st.writeGate, nightWarning, run, subagents: list, now: t };
 	};
 
-	const readRunIfStale = (force: boolean) => {
-		if (!ctx) return;
+	const readRunForCwd = (targetCwd: string, force: boolean): HudRun | null => {
 		const t = now();
-		if (!force && runCwd === ctx.cwd && t - runReadAt < RUN_REFRESH_MS) return;
+		if (!force && runCwd === targetCwd && t - runReadAt < RUN_REFRESH_MS) return run;
 		try {
-			run = opts.readRun(ctx.cwd);
+			run = opts.readRun(targetCwd);
 		} catch {
 			run = null;
 		}
 		runReadAt = t;
-		runCwd = ctx.cwd;
+		runCwd = targetCwd;
+		return run;
+	};
+
+	const readRunIfStale = (force: boolean) => {
+		if (!ctx) return;
+		readRunForCwd(ctx.cwd, force);
 	};
 
 	const unmount = () => {
@@ -595,7 +604,14 @@ export function createZeeHud(opts: {
 
 	const tick = () => {
 		if (!ctx || mode === "off") return;
-		readRunIfStale(false);
+		const st = opts.getState();
+		if (mode === "auto" && st.routingMode === "off") {
+			unmount();
+			return;
+		}
+		if (mounted !== "none" || subagents.size > 0 || mode === "on") {
+			readRunIfStale(false);
+		}
 		sync();
 	};
 
@@ -606,14 +622,17 @@ export function createZeeHud(opts: {
 	};
 
 	return {
-		attach(next: HudHostContext, state: { nightWarning?: boolean } = {}) {
+		attach(next: HudHostContext, state: { nightWarning?: boolean; force?: boolean } = {}) {
 			if (!next?.ui?.setWidget || next.hasUI === false) return;
 			if (ctx && ctx !== next && mounted !== "none" && ctx.ui !== next.ui) unmount();
 			ctx = next;
 			if (state.nightWarning !== undefined) nightWarning = state.nightWarning;
-			readRunIfStale(true);
+			readRunIfStale(Boolean(state.force));
 			ensureTimer();
 			sync();
+		},
+		refreshRun(targetCwd: string, force = false): HudRun | null {
+			return readRunForCwd(targetCwd, force);
 		},
 		setMode(next: HudMode) {
 			mode = next;

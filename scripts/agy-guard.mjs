@@ -14,23 +14,11 @@ import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import {
-  RUNS_ROOT,
-  checkProjectDenyCommands,
-  evaluateDestructiveCommand,
-  evaluateNightContinuation,
-  isProtectedGateOrRiskPath,
-  isWriteAllowedUnderGate,
-} from "../skills/zee/scripts/lib/guard-core.mjs";
-import { atomicWriteJson } from "../skills/zee/scripts/lib/fs-atomic.mjs";
-import {
-  appendBusEvent,
-  repoKeyCandidates,
-  resolveGitRoot,
-} from "../skills/zee/scripts/lib/repo-utils.mjs";
 
 const DEFAULT_NIGHT_STALE_MS = 24 * 60 * 60 * 1000;
 const MAX_STAGNANT_WAKEUPS = 2;
+const DECISIONS_TAIL_BYTES = 8 * 1024;
+const GIT_DIFF_PATH_CHUNK_SIZE = 100;
 
 const STOP_GAMING_PATTERNS = [
   { ruleId: "test-gaming:test.only", re: /\b(?:describe|it|test)\.only\s*\(/ },
@@ -51,109 +39,88 @@ function respond(obj) {
   process.stdout.write(JSON.stringify(obj) + "\n");
 }
 
-function collectCandidateRepoKeys(cwd, workspacePaths = []) {
-  const rawDirs = [];
-  if (cwd) rawDirs.push(cwd);
+function collectCandidateRepoKeys(cwd, workspacePaths = [], repoUtils) {
+  const rawDirs = new Set();
+  if (typeof cwd === "string" && cwd.trim()) rawDirs.add(path.resolve(cwd.trim()));
   if (Array.isArray(workspacePaths)) {
     for (const p of workspacePaths) {
-      if (typeof p === "string" && p.trim()) rawDirs.push(p.trim());
+      if (typeof p === "string" && p.trim()) rawDirs.add(path.resolve(p.trim()));
     }
   }
   const keySet = new Set();
   for (const dir of rawDirs) {
-    repoKeyCandidates(dir).forEach((k) => keySet.add(k));
-    const gitTop = resolveGitRoot(dir);
-    if (gitTop) repoKeyCandidates(gitTop).forEach((k) => keySet.add(k));
+    repoUtils.repoKeyCandidates(dir).forEach((k) => keySet.add(k));
+    const gitTop = repoUtils.resolveGitRoot(dir);
+    if (gitTop) repoUtils.repoKeyCandidates(gitTop).forEach((k) => keySet.add(k));
   }
   return [...keySet];
 }
 
-function findActiveNightRun(cwd, workspacePaths = [], conversationId = "") {
-  if (!fs.existsSync(RUNS_ROOT)) return null;
-  const candidateKeys = collectCandidateRepoKeys(cwd, workspacePaths);
-  if (candidateKeys.length === 0) return null;
+function findStopRelevantRuns(cwd, workspacePaths = [], conversationId = "", { guardCore, repoUtils }) {
+  const runsRoot = guardCore.getRunsRoot();
+  if (!fs.existsSync(runsRoot)) return { activeNight: null, recentSession: null };
+  const candidateKeys = collectCandidateRepoKeys(cwd, workspacePaths, repoUtils);
+  if (candidateKeys.length === 0) return { activeNight: null, recentSession: null };
 
   const maxAgeMs = getNightStaleMs();
   const now = Date.now();
   const cid = String(conversationId || "").trim();
 
-  let latest = null;
-  let latestTsMs = -1;
+  let activeNight = null;
+  let latestNightTsMs = -1;
+  let recentSession = null;
+  let latestSessionTsMs = -1;
 
   for (const key of candidateKeys) {
-    const repoRunDir = path.join(RUNS_ROOT, key);
+    const repoRunDir = path.join(runsRoot, key);
     if (!fs.existsSync(repoRunDir)) continue;
-    for (const slug of fs.readdirSync(repoRunDir)) {
+    let slugs;
+    try {
+      slugs = fs.readdirSync(repoRunDir);
+    } catch {
+      continue;
+    }
+    for (const slug of slugs) {
       const runDir = path.join(repoRunDir, slug);
       const sp = path.join(runDir, "state.json");
       if (!fs.existsSync(sp)) continue;
       try {
         const st = JSON.parse(fs.readFileSync(sp, "utf8"));
-        if (st.mode !== "night" || String(st.status || "") !== "running") continue;
-
-        const stateCid = String(st.conversationId || "").trim();
-        if (cid) {
-          if (!stateCid || stateCid !== cid) continue;
-        }
-
         const tsMs = Date.parse(st.updatedAt || st.createdAt || "") || fs.statSync(sp).mtimeMs;
         if (Number.isFinite(tsMs) && now - tsMs > maxAgeMs) continue;
-        if (tsMs > latestTsMs) {
-          latestTsMs = tsMs;
-          latest = { state: st, busDir: runDir };
+
+        const stateCid = String(st.conversationId || "").trim();
+        const statusRaw = String(st.status || "");
+        const statusLow = statusRaw.toLowerCase();
+
+        if (st.mode === "night" && statusRaw === "running") {
+          const nightCidMatch = !cid || (Boolean(stateCid) && stateCid === cid);
+          if (nightCidMatch && tsMs > latestNightTsMs) {
+            latestNightTsMs = tsMs;
+            activeNight = { state: st, busDir: runDir };
+          }
+        }
+
+        const sessionCidMatch = cid ? Boolean(stateCid && stateCid === cid) : !stateCid;
+        if (
+          sessionCidMatch &&
+          ["planned", "running", "in_progress", "completed"].includes(statusLow) &&
+          tsMs > latestSessionTsMs
+        ) {
+          latestSessionTsMs = tsMs;
+          recentSession = { state: st, busDir: runDir };
         }
       } catch {}
     }
   }
-  return latest;
+  return { activeNight, recentSession };
 }
 
-function findRecentSessionRun(cwd, workspacePaths = [], conversationId = "") {
-  if (!fs.existsSync(RUNS_ROOT)) return null;
-  const candidateKeys = collectCandidateRepoKeys(cwd, workspacePaths);
-  if (candidateKeys.length === 0) return null;
-
-  const cid = String(conversationId || "").trim();
-  const maxAgeMs = getNightStaleMs();
-  const now = Date.now();
-
-  let latest = null;
-  let latestTsMs = -1;
-
-  for (const key of candidateKeys) {
-    const repoRunDir = path.join(RUNS_ROOT, key);
-    if (!fs.existsSync(repoRunDir)) continue;
-    for (const slug of fs.readdirSync(repoRunDir)) {
-      const runDir = path.join(repoRunDir, slug);
-      const sp = path.join(runDir, "state.json");
-      if (!fs.existsSync(sp)) continue;
-      try {
-        const st = JSON.parse(fs.readFileSync(sp, "utf8"));
-        const stateCid = String(st.conversationId || "").trim();
-        if (cid) {
-          if (!stateCid || stateCid !== cid) continue;
-        } else if (stateCid) {
-          continue;
-        }
-        const statusLow = String(st.status || "").toLowerCase();
-        if (!["planned", "running", "in_progress", "completed"].includes(statusLow)) continue;
-        const tsMs = Date.parse(st.updatedAt || st.createdAt || "") || fs.statSync(sp).mtimeMs;
-        if (Number.isFinite(tsMs) && now - tsMs > maxAgeMs) continue;
-        if (tsMs > latestTsMs) {
-          latestTsMs = tsMs;
-          latest = { state: st, busDir: runDir };
-        }
-      } catch {}
-    }
-  }
-  return latest;
-}
-
-function isHeadless(cwd, workspacePaths, cid) {
+function isHeadless(cwd, workspacePaths, cid, deps) {
   if (process.env.CI === "true" || process.env.CI === "1" || process.env.NON_INTERACTIVE === "1" || process.env.HEADLESS === "1") {
     return true;
   }
-  return Boolean(findActiveNightRun(cwd, workspacePaths, cid));
+  return Boolean(findStopRelevantRuns(cwd, workspacePaths, cid, deps).activeNight);
 }
 
 function readGitDirtyFiles(repoRoot) {
@@ -183,17 +150,36 @@ function readGitDirtyFiles(repoRoot) {
   }
 }
 
+function readTailUtf8(filePath, maxBytes = DECISIONS_TAIL_BYTES) {
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size === 0) return "";
+    const length = Math.min(st.size, maxBytes);
+    const position = st.size - length;
+    const buf = Buffer.allocUnsafe(length);
+    let totalRead = 0;
+    while (totalRead < length) {
+      const n = fs.readSync(fd, buf, totalRead, length - totalRead, position + totalRead);
+      if (n <= 0) break;
+      totalRead += n;
+    }
+    return buf.subarray(0, totalRead).toString("utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function hasGateCountersignRationale(busDir) {
   try {
     const tsvPath = path.join(busDir, "decisions.tsv");
-    if (fs.existsSync(tsvPath) && /GATE_CHANGE_RATIONALE/i.test(fs.readFileSync(tsvPath, "utf8"))) {
-      return true;
-    }
+    if (!fs.existsSync(tsvPath)) return false;
+    return /GATE_CHANGE_RATIONALE/i.test(readTailUtf8(tsvPath, DECISIONS_TAIL_BYTES));
   } catch {}
   return false;
 }
 
-function shouldSendOneShotGateReminder(busDir, kind, items) {
+function shouldSendOneShotGateReminder(busDir, kind, items, fsAtomic) {
   const markerPath = path.join(busDir, ".stop-gate-reminded.json");
   const digest = crypto.createHash("sha256").update(JSON.stringify({ kind, items })).digest("hex").slice(0, 16);
   try {
@@ -203,14 +189,46 @@ function shouldSendOneShotGateReminder(busDir, kind, items) {
     }
   } catch {}
   try {
-    atomicWriteJson(markerPath, { kind, digest, remindedAt: new Date().toISOString() });
+    fsAtomic.atomicWriteJson(markerPath, { kind, digest, remindedAt: new Date().toISOString() });
   } catch {}
   return true;
 }
 
-function inspectStopGateViolations(sessionRun, cwd) {
+function scanDiffTextForGaming(diffText, findings) {
+  let curFile = "";
+  let lineNum = 1;
+  let inHunk = false;
+  for (const line of diffText.split(/\r?\n/)) {
+    if (line.startsWith("+++ ")) {
+      inHunk = false;
+      const raw = line.slice(4).trim().replace(/^"|"$/g, "");
+      curFile = raw === "/dev/null" ? "" : raw.replace(/^b\//, "");
+      continue;
+    }
+    if (line.startsWith("@@ ")) {
+      inHunk = true;
+      const m = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+      lineNum = m ? Number(m[1]) || 1 : 1;
+      continue;
+    }
+    if (!inHunk || !curFile || /\.md$/i.test(curFile)) continue;
+    if (line.startsWith("+") && !line.startsWith("+++")) {
+      const added = line.slice(1);
+      for (const pat of STOP_GAMING_PATTERNS) {
+        if (pat.re.test(added) && !/\[REDACTED\]|<REDACTED>/.test(added)) {
+          findings.push(`${pat.ruleId} @ ${curFile}:${lineNum}`);
+        }
+      }
+      lineNum += 1;
+    } else if (line.startsWith(" ")) {
+      lineNum += 1;
+    }
+  }
+}
+
+function inspectStopGateViolations(sessionRun, cwd, { guardCore, fsAtomic, repoUtils }) {
   const { state, busDir } = sessionRun;
-  const repoRoot = String(state?.repoRoot || "").trim() || resolveGitRoot(cwd) || cwd;
+  const repoRoot = String(state?.repoRoot || "").trim() || repoUtils.resolveGitRoot(cwd) || cwd;
   const dirtyEntries = readGitDirtyFiles(repoRoot);
   if (!dirtyEntries || dirtyEntries.length === 0) return null;
 
@@ -222,9 +240,9 @@ function inspectStopGateViolations(sessionRun, cwd) {
   if (statusLow === "planned") {
     const unauthorized = newDirty
       .map((e) => e.file)
-      .filter((rel) => !isWriteAllowedUnderGate(rel, repoRoot, "plan", [busDir]));
-    if (unauthorized.length > 0 && shouldSendOneShotGateReminder(busDir, "planned_dirty", unauthorized)) {
-      appendBusEvent(busDir, { type: "stop_planned_dirty_warning", files: unauthorized });
+      .filter((rel) => !guardCore.isWriteAllowedUnderGate(rel, repoRoot, "plan", [busDir]));
+    if (unauthorized.length > 0 && shouldSendOneShotGateReminder(busDir, "planned_dirty", unauthorized, fsAtomic)) {
+      repoUtils.appendBusEvent(busDir, { type: "stop_planned_dirty_warning", files: unauthorized });
       return `[zee 规划写锁回查] 当前任务 (${state.slug}) 仍处于 planned 只读规划态，检测到非规划白名单越权改动：${unauthorized.slice(0, 5).join(", ")}。请立即回滚越权改动，或在方案获批后先运行 update-state --status running 再修改业务代码。`;
     }
     return null;
@@ -234,53 +252,41 @@ function inspectStopGateViolations(sessionRun, cwd) {
   const countersigned = hasGateCountersignRationale(busDir);
   if (!countersigned) {
     for (const entry of newDirty) {
-      const prot = isProtectedGateOrRiskPath(entry.file, repoRoot);
+      const prot = guardCore.isProtectedGateOrRiskPath(entry.file, repoRoot);
       if (prot?.protected) {
         findings.push(`${prot.ruleId} @ ${prot.relPath}`);
       }
     }
   }
 
-  // 扫描工作区新增行中的测试作弊与硬编码密钥
+  // 扫描工作区新增行中的测试作弊与硬编码密钥（严格限定于非基线已跟踪 newDirty 路径，避免基线脏文件误报）
   try {
-    let hasHead = false;
-    try {
-      execFileSync("git", ["-C", repoRoot, "rev-parse", "--verify", "--quiet", "HEAD"], { stdio: ["ignore", "pipe", "ignore"] });
-      hasHead = true;
-    } catch {}
-    if (hasHead) {
-      const diffText = execFileSync("git", ["-C", repoRoot, "-c", "core.quotepath=false", "diff", "-U0", "HEAD"], {
-        encoding: "utf8",
-        maxBuffer: 5 * 1024 * 1024,
-        stdio: ["ignore", "pipe", "ignore"],
-      });
-      let curFile = "";
-      let lineNum = 1;
-      let inHunk = false;
-      for (const line of diffText.split(/\r?\n/)) {
-        if (line.startsWith("+++ ")) {
-          inHunk = false;
-          const raw = line.slice(4).trim().replace(/^"|"$/g, "");
-          curFile = raw === "/dev/null" ? "" : raw.replace(/^b\//, "");
-          continue;
-        }
-        if (line.startsWith("@@ ")) {
-          inHunk = true;
-          const m = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
-          lineNum = m ? Number(m[1]) || 1 : 1;
-          continue;
-        }
-        if (!inHunk || !curFile || /\.md$/i.test(curFile)) continue;
-        if (line.startsWith("+") && !line.startsWith("+++")) {
-          const added = line.slice(1);
-          for (const pat of STOP_GAMING_PATTERNS) {
-            if (pat.re.test(added) && !/\[REDACTED\]|<REDACTED>/.test(added)) {
-              findings.push(`${pat.ruleId} @ ${curFile}:${lineNum}`);
-            }
-          }
-          lineNum += 1;
-        } else if (line.startsWith(" ")) {
-          lineNum += 1;
+    const trackedNewDirtyPaths = [
+      ...new Set(
+        newDirty
+          .filter((e) => e.statusCode !== "??" && !/\.md$/i.test(e.file))
+          .map((e) => e.file),
+      ),
+    ];
+    if (trackedNewDirtyPaths.length > 0) {
+      let hasHead = false;
+      try {
+        execFileSync("git", ["-C", repoRoot, "rev-parse", "--verify", "--quiet", "HEAD"], { stdio: ["ignore", "pipe", "ignore"] });
+        hasHead = true;
+      } catch {}
+      if (hasHead) {
+        for (let offset = 0; offset < trackedNewDirtyPaths.length; offset += GIT_DIFF_PATH_CHUNK_SIZE) {
+          const chunk = trackedNewDirtyPaths.slice(offset, offset + GIT_DIFF_PATH_CHUNK_SIZE);
+          const diffText = execFileSync(
+            "git",
+            ["-C", repoRoot, "-c", "core.quotepath=false", "diff", "-U0", "HEAD", "--", ...chunk],
+            {
+              encoding: "utf8",
+              maxBuffer: 5 * 1024 * 1024,
+              stdio: ["ignore", "pipe", "ignore"],
+            },
+          );
+          scanDiffTextForGaming(diffText, findings);
         }
       }
     }
@@ -300,51 +306,40 @@ function inspectStopGateViolations(sessionRun, cwd) {
     }
   } catch {}
 
-  if (findings.length > 0 && shouldSendOneShotGateReminder(busDir, "gate_tamper", findings)) {
-    appendBusEvent(busDir, { type: "stop_gate_tamper_warning", findings: findings.slice(0, 10) });
+  if (findings.length > 0 && shouldSendOneShotGateReminder(busDir, "gate_tamper", findings, fsAtomic)) {
+    repoUtils.appendBusEvent(busDir, { type: "stop_gate_tamper_warning", findings: findings.slice(0, 10) });
     return `[zee 门禁防篡改回查] 检测到未会签门禁/高敏路径改动或测试作弊标记（${findings.slice(0, 5).join("; ")}）。请回滚违规修改，或若确属合法门禁演进请在 decisions.tsv 补记 GATE_CHANGE_RATIONALE 并完成跨家族会签。`;
   }
   return null;
 }
 
-function handlePreToolUse(payload, cwd) {
-  if (String(payload?.toolCall?.name || "") !== "run_command") {
-    respond({});
-    return;
-  }
-  const args = payload?.toolCall?.args || {};
-  const cmd = args.CommandLine || args.commandLine || args.command || args.Command || "";
-  if (!cmd) {
-    respond({});
-    return;
-  }
-  const denyReason = checkProjectDenyCommands(cmd, cwd);
+function handlePreToolUse(payload, cwd, cmd, deps) {
+  const { guardCore } = deps;
+  const denyReason = guardCore.checkProjectDenyCommands(cmd, cwd);
   if (denyReason) {
     respond({ decision: "deny", reason: denyReason });
     return;
   }
-  const destructive = evaluateDestructiveCommand(cmd, cwd);
+  const destructive = guardCore.evaluateDestructiveCommand(cmd, cwd);
   if (destructive) {
-    const decision = isHeadless(cwd, payload?.workspacePaths, payload?.conversationId || "") ? "deny" : "force_ask";
+    const decision = isHeadless(cwd, payload?.workspacePaths, payload?.conversationId || "", deps) ? "deny" : "force_ask";
     respond({ decision, reason: `[zee 安全护栏] ${destructive.reason}。请人工确认后方可继续。` });
     return;
   }
   respond({});
 }
 
-function handleStop(payload, cwd) {
-  if (
-    payload?.fullyIdle !== true ||
-    (payload?.terminationReason && payload.terminationReason !== "NO_TOOL_CALL")
-  ) {
-    respond({});
-    return;
-  }
-
+function handleStop(payload, cwd, deps) {
+  const { guardCore } = deps;
   const executionNum = Number(payload?.executionNum) || 0;
-  const activeNight = findActiveNightRun(cwd, payload?.workspacePaths, payload?.conversationId || "");
+  const { activeNight, recentSession } = findStopRelevantRuns(
+    cwd,
+    payload?.workspacePaths,
+    payload?.conversationId || "",
+    deps,
+  );
   if (activeNight) {
-    const cont = evaluateNightContinuation({
+    const cont = guardCore.evaluateNightContinuation({
       busDir: activeNight.busDir,
       state: activeNight.state,
       cwd,
@@ -359,32 +354,68 @@ function handleStop(payload, cwd) {
     return;
   }
 
-  if (!payload?.continuationActive) {
-    const sessionRun = findRecentSessionRun(cwd, payload?.workspacePaths, payload?.conversationId || "");
-    if (sessionRun) {
-      const violationReason = inspectStopGateViolations(sessionRun, cwd);
-      if (violationReason) {
-        respond({ decision: "continue", reason: violationReason });
-        return;
-      }
+  if (!payload?.continuationActive && recentSession) {
+    const violationReason = inspectStopGateViolations(recentSession, cwd, deps);
+    if (violationReason) {
+      respond({ decision: "continue", reason: violationReason });
+      return;
     }
   }
 
   respond({});
 }
 
-function main() {
+async function main() {
   let raw = "";
   try { raw = fs.readFileSync(0, "utf8"); } catch { respond({}); return; }
   if (!raw.trim()) { respond({}); return; }
   let payload;
   try { payload = JSON.parse(raw); } catch { respond({}); return; }
 
-  const cwd = payload?.cwd || (Array.isArray(payload?.workspacePaths) ? payload.workspacePaths[0] : "") || process.cwd();
   const eventName = String(payload?.hookEventName || "");
-  if (eventName === "Stop") handleStop(payload, cwd);
-  else if (eventName === "PreToolUse") handlePreToolUse(payload, cwd);
-  else respond({});
+  if (eventName === "Stop") {
+    if (
+      payload?.fullyIdle !== true ||
+      (payload?.terminationReason && payload.terminationReason !== "NO_TOOL_CALL")
+    ) {
+      respond({});
+      return;
+    }
+  } else if (eventName === "PreToolUse") {
+    if (String(payload?.toolCall?.name || "") !== "run_command") {
+      respond({});
+      return;
+    }
+    const args = payload?.toolCall?.args || {};
+    const cmd = args.CommandLine || args.commandLine || args.command || args.Command || "";
+    if (!cmd) {
+      respond({});
+      return;
+    }
+  } else {
+    respond({});
+    return;
+  }
+
+  const [guardCore, fsAtomic, repoUtils] = await Promise.all([
+    import("../skills/zee/scripts/lib/guard-core.mjs"),
+    import("../skills/zee/scripts/lib/fs-atomic.mjs"),
+    import("../skills/zee/scripts/lib/repo-utils.mjs"),
+  ]);
+
+  const cwd = payload?.cwd || (Array.isArray(payload?.workspacePaths) ? payload.workspacePaths[0] : "") || process.cwd();
+  const deps = { guardCore, fsAtomic, repoUtils };
+
+  if (eventName === "Stop") {
+    handleStop(payload, cwd, deps);
+  } else {
+    const args = payload?.toolCall?.args || {};
+    const cmd = args.CommandLine || args.commandLine || args.command || args.Command || "";
+    handlePreToolUse(payload, cwd, cmd, deps);
+  }
 }
 
-main();
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

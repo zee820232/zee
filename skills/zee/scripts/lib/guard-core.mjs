@@ -27,7 +27,60 @@ import {
 const GUARD_FILE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ZEE_SKILL_ROOT = path.resolve(GUARD_FILE_DIR, "..", "..");
 
-export const RUNS_ROOT = path.join(os.homedir(), ".local", "state", "zee", "runs");
+export function getRunsRoot() {
+  const envRoot = process.env.ZEE_RUNS_ROOT?.trim();
+  return envRoot ? path.resolve(envRoot) : path.join(os.homedir(), ".local", "state", "zee", "runs");
+}
+
+export const RUNS_ROOT = getRunsRoot();
+
+export function resolveDefaultMaxDelegates(mode) {
+  return String(mode || "").toLowerCase() === "night" ? 12 : 40;
+}
+
+const PROJECT_CONFIG_CACHE_MAX = 128;
+const projectConfigCache = new Map();
+
+export function clearGuardCaches() {
+  projectConfigCache.clear();
+}
+
+export function readProjectConfigCached(projFile) {
+  if (!projFile || typeof projFile !== "string") return null;
+  const resolved = path.resolve(projFile);
+  let stat;
+  try {
+    stat = fs.statSync(resolved);
+  } catch {
+    projectConfigCache.delete(resolved);
+    return null;
+  }
+  if (!stat.isFile()) {
+    projectConfigCache.delete(resolved);
+    return null;
+  }
+  const cached = projectConfigCache.get(resolved);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.config;
+  }
+  let parsed = null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(resolved, "utf8"));
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      parsed = raw;
+    }
+  } catch {
+    parsed = null;
+  }
+  if (projectConfigCache.has(resolved)) {
+    projectConfigCache.delete(resolved);
+  } else if (projectConfigCache.size >= PROJECT_CONFIG_CACHE_MAX) {
+    const oldestKey = projectConfigCache.keys().next().value;
+    if (oldestKey !== undefined) projectConfigCache.delete(oldestKey);
+  }
+  projectConfigCache.set(resolved, { mtimeMs: stat.mtimeMs, size: stat.size, config: parsed });
+  return parsed;
+}
 
 export const PROTECTED_PATHS = new Set([
   "/",
@@ -134,12 +187,12 @@ export function isWithinDir(targetPath, parentDir) {
   );
 }
 
-export function isAllowedZeeTmpPath(targetPath, repoCwd = "") {
+export function isAllowedZeeTmpPath(targetPath, repoCwd = "", precomputedRepoRoot = undefined) {
   if (!targetPath) return false;
   const resolved = path.resolve(targetPath);
   if (repoCwd) {
     if (isWithinDir(resolved, repoCwd)) return false;
-    const repoRoot = resolveGitRoot(repoCwd);
+    const repoRoot = precomputedRepoRoot !== undefined ? precomputedRepoRoot : resolveGitRoot(repoCwd);
     if (repoRoot && isWithinDir(resolved, repoRoot)) return false;
   }
 
@@ -176,7 +229,7 @@ export function isReadOnlyRoleWriteAllowed(rawPath, cwd, extraAllowedDirs = []) 
   if (!rawPath) return false;
   const effectiveCwd = cwd || process.cwd();
   const target = normalizeToolPath(rawPath, effectiveCwd);
-  if (isWithinDir(target, RUNS_ROOT)) return true;
+  if (isWithinDir(target, getRunsRoot())) return true;
   if (isAllowedZeeTmpPath(target, effectiveCwd)) return true;
   return extraAllowedDirs.some((dir) => Boolean(dir && isWithinDir(target, dir)));
 }
@@ -186,11 +239,13 @@ export function isWriteAllowedUnderGate(rawPath, cwd, gateMode, extraAllowedDirs
   const effectiveCwd = cwd || process.cwd();
   const target = resolveRealPath(normalizeToolPath(rawPath, effectiveCwd));
 
-  if (isWithinDir(target, RUNS_ROOT)) return true;
-  if (isAllowedZeeTmpPath(target, effectiveCwd)) return true;
+  if (isWithinDir(target, getRunsRoot())) return true;
   if (extraAllowedDirs.some((dir) => Boolean(dir && isWithinDir(target, dir)))) return true;
 
-  const repoRoot = resolveGitRoot(effectiveCwd) || resolveRealPath(effectiveCwd);
+  const gitRoot = resolveGitRoot(effectiveCwd);
+  if (isAllowedZeeTmpPath(target, effectiveCwd, gitRoot)) return true;
+
+  const repoRoot = gitRoot || resolveRealPath(effectiveCwd);
   const docsDir = path.join(repoRoot, "docs");
 
   if ((gateMode === "plan" || gateMode === "review") && pathsEqual(target, path.join(repoRoot, ".agents", "gardening-queue.jsonl"))) {
@@ -292,36 +347,38 @@ export function isProtectedGateOrRiskPath(rawPath, cwd) {
     path.join(repoRoot, ".agents", "zee.project.json"),
     path.join(path.resolve(effectiveCwd), ".agents", "zee.project.json"),
   ];
+  const seenProjFiles = new Set();
   for (const projFile of projCandidates) {
-    if (!fs.existsSync(projFile)) continue;
-    try {
-      const cfg = JSON.parse(fs.readFileSync(projFile, "utf8"));
-      const riskPaths = Array.isArray(cfg?.riskPaths) ? cfg.riskPaths : [];
-      for (const rawEntry of riskPaths) {
-        if (typeof rawEntry !== "string") continue;
-        const cleanRaw = rawEntry.trim().replace(/\\/g, "/").replace(/^\.\//, "");
-        if (!cleanRaw) continue;
-        let prefix = cleanRaw;
-        if (prefix.endsWith("/**")) prefix = prefix.slice(0, -3);
-        else if (prefix.endsWith("/*") && !prefix.slice(0, -2).includes("*")) prefix = prefix.slice(0, -2);
-        prefix = prefix.replace(/\/+$/, "");
-        if (!prefix) continue;
+    const resolvedProj = path.resolve(projFile);
+    if (seenProjFiles.has(resolvedProj)) continue;
+    seenProjFiles.add(resolvedProj);
+    const cfg = readProjectConfigCached(resolvedProj);
+    if (!cfg) continue;
+    const riskPaths = Array.isArray(cfg.riskPaths) ? cfg.riskPaths : [];
+    for (const rawEntry of riskPaths) {
+      if (typeof rawEntry !== "string") continue;
+      const cleanRaw = rawEntry.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+      if (!cleanRaw) continue;
+      let prefix = cleanRaw;
+      if (prefix.endsWith("/**")) prefix = prefix.slice(0, -3);
+      else if (prefix.endsWith("/*") && !prefix.slice(0, -2).includes("*")) prefix = prefix.slice(0, -2);
+      prefix = prefix.replace(/\/+$/, "");
+      if (!prefix) continue;
 
-        if (prefix.includes("*") || prefix.includes("?")) {
-          if (globRiskPatternToRegex(cleanRaw).test(relPath)) {
-            return { protected: true, ruleId: `riskPath:${cleanRaw}`, relPath };
-          }
-          continue;
-        }
-
-        const cmpRel = process.platform === "win32" ? relPath.toLowerCase() : relPath;
-        const cmpPat = process.platform === "win32" ? prefix.toLowerCase() : prefix;
-        if (cmpRel === cmpPat || cmpRel.startsWith(`${cmpPat}/`)) {
+      if (prefix.includes("*") || prefix.includes("?")) {
+        if (globRiskPatternToRegex(cleanRaw).test(relPath)) {
           return { protected: true, ruleId: `riskPath:${cleanRaw}`, relPath };
         }
+        continue;
       }
-      break;
-    } catch {}
+
+      const cmpRel = process.platform === "win32" ? relPath.toLowerCase() : relPath;
+      const cmpPat = process.platform === "win32" ? prefix.toLowerCase() : prefix;
+      if (cmpRel === cmpPat || cmpRel.startsWith(`${cmpPat}/`)) {
+        return { protected: true, ruleId: `riskPath:${cleanRaw}`, relPath };
+      }
+    }
+    break;
   }
 
   return null;
@@ -1209,17 +1266,13 @@ function matchesDenyEntry(segment, rawEntry) {
 export function checkProjectDenyCommands(command, cwd) {
   if (!command || !cwd) return null;
   const repoRoot = resolveGitRoot(cwd) || path.resolve(cwd);
-  const projFile = fs.existsSync(path.join(cwd, ".agents", "zee.project.json"))
-    ? path.join(cwd, ".agents", "zee.project.json")
-    : path.join(repoRoot, ".agents", "zee.project.json");
-  if (!fs.existsSync(projFile)) return null;
-  let denies = [];
-  try {
-    const cfg = JSON.parse(fs.readFileSync(projFile, "utf8"));
-    denies = Array.isArray(cfg.denyCommands) ? cfg.denyCommands : [];
-  } catch {
-    return null;
-  }
+  const cwdProjFile = path.join(path.resolve(cwd), ".agents", "zee.project.json");
+  const rootProjFile = path.join(repoRoot, ".agents", "zee.project.json");
+  const cfg =
+    readProjectConfigCached(cwdProjFile) ||
+    (rootProjFile !== cwdProjFile ? readProjectConfigCached(rootProjFile) : null);
+  if (!cfg) return null;
+  const denies = Array.isArray(cfg.denyCommands) ? cfg.denyCommands : [];
   if (denies.length === 0) return null;
 
   const allCmds = getAllNestedCommands(stripHeredocBodies(String(command || "")), 5);
@@ -1328,7 +1381,12 @@ export function checkBudgetGate(busDir, opts = {}) {
   }
 
   const stBudget = st?.budget && typeof st.budget === "object" && !Array.isArray(st.budget) ? st.budget : {};
-  const maxDelegates = Math.max(1, Number(opts?.maxDelegates ?? stBudget.maxDelegates ?? stBudget.maxSubagents) || 10);
+  const defaultMaxDelegates = resolveDefaultMaxDelegates(opts?.mode ?? st?.mode);
+  const rawMaxDelegates = Number(opts?.maxDelegates ?? stBudget.maxDelegates ?? stBudget.maxSubagents);
+  const maxDelegates = Math.max(
+    1,
+    Number.isFinite(rawMaxDelegates) && rawMaxDelegates > 0 ? rawMaxDelegates : defaultMaxDelegates,
+  );
   const rawMaxCost = opts?.maxCostUsd ?? stBudget.maxCostUsd;
   const maxCostUsd = Number.isFinite(Number(rawMaxCost)) && Number(rawMaxCost) > 0 ? Number(rawMaxCost) : null;
   const rawMaxDur = opts?.maxDurationMinutes ?? stBudget.maxDurationMinutes;
@@ -1628,18 +1686,12 @@ export function assembleRoleBrief({ role, repoRoot, busDir, unit } = {}) {
   const normalizedRole = ROLE_ALIAS_TO_CARD.get(baseRole) || baseRole;
   const expectedReturn = ROLE_EXPECTED_RETURN[normalizedRole] || ROLE_EXPECTED_RETURN.coder;
 
-  const workerCandidates = [
-    path.join(ZEE_SKILL_ROOT, "references", "worker.md"),
-    path.join(ZEE_SKILL_ROOT, "worker.md"),
-  ];
+  const workerPath = path.join(ZEE_SKILL_ROOT, "worker.md");
   let workerText = "[zee-worker]";
-  for (const wp of workerCandidates) {
-    if (fs.existsSync(wp)) {
-      try {
-        workerText = fs.readFileSync(wp, "utf8").trim();
-        break;
-      } catch {}
-    }
+  if (fs.existsSync(workerPath)) {
+    try {
+      workerText = fs.readFileSync(workerPath, "utf8").trim();
+    } catch {}
   }
 
   const roleCardPath = path.join(ZEE_SKILL_ROOT, "roles", `${normalizedRole}.md`);
@@ -1655,19 +1707,16 @@ export function assembleRoleBrief({ role, repoRoot, busDir, unit } = {}) {
 
   if (repoRoot && typeof repoRoot === "string") {
     const resolvedRepo = resolveGitRoot(repoRoot) || path.resolve(repoRoot);
-    const projFile = path.join(resolvedRepo, ".agents", "zee.project.json");
-    if (fs.existsSync(projFile)) {
-      try {
-        const pcfg = JSON.parse(fs.readFileSync(projFile, "utf8"));
-        const denies = Array.isArray(pcfg?.denyCommands) ? pcfg.denyCommands.filter(Boolean) : [];
-        const risks = Array.isArray(pcfg?.riskPaths) ? pcfg.riskPaths.filter(Boolean) : [];
-        if (denies.length > 0 || risks.length > 0) {
-          const lines = ["## 项目安全与门禁红线 (.agents/zee.project.json)"];
-          if (denies.length > 0) lines.push(`- 严禁执行命令 (denyCommands): ${denies.join(" | ")}`);
-          if (risks.length > 0) lines.push(`- 受保护高敏路径 (riskPaths): ${risks.join(", ")}`);
-          sections.push(lines.join("\n"));
-        }
-      } catch {}
+    const pcfg = readProjectConfigCached(path.join(resolvedRepo, ".agents", "zee.project.json"));
+    if (pcfg) {
+      const denies = Array.isArray(pcfg.denyCommands) ? pcfg.denyCommands.filter(Boolean) : [];
+      const risks = Array.isArray(pcfg.riskPaths) ? pcfg.riskPaths.filter(Boolean) : [];
+      if (denies.length > 0 || risks.length > 0) {
+        const lines = ["## 项目安全与门禁红线 (.agents/zee.project.json)"];
+        if (denies.length > 0) lines.push(`- 严禁执行命令 (denyCommands): ${denies.join(" | ")}`);
+        if (risks.length > 0) lines.push(`- 受保护高敏路径 (riskPaths): ${risks.join(", ")}`);
+        sections.push(lines.join("\n"));
+      }
     }
   }
 

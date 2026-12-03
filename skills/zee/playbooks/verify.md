@@ -3,7 +3,7 @@
 适用场景：`/zee-verify init`、`/zee-verify maintain`、`/zee-verify run [--fuzz]`、任意功能/设计改版/过夜合并前门禁。
 
 ## `/zee-verify init`（读仓自建确定性验证入口 + Feature Map 物化记忆）
-1. 运行 `<ZEE_TOOL> doctor --repo <repoRoot>` 读取 `projectProfile`，生成两件套：
+1. 若本会话已跑 `<ZEE_TOOL> doctor --repo <repoRoot>` 直接复用 `projectProfile`（禁止重复执行），否则先跑一次读取 `projectProfile`，生成两件套：
    - **驱动脚本 `.agents/verify-ctl.mjs`**：统一封装 `doctor`（纯只读检查）/ `launch` / `run`（动态空闲端口、隔离临时数据目录、3–5 条用户视角核心路径、`--json` 输出 `{ ok, checks[], cleanupPid }`）/ `cleanup`（按 PID 精确回收，**严禁删除 `<busDir>` 证明产物**），失败必返非 0；
    - **Feature Map `.agents/verify-features/`**：含索引 `README.md` 与 3–5 份核心功能 `.md`，每份固定 4 节 H2（`## Sub-features` / `## 用户入口（全路径）` / `## 驱动与可观测验收` / `## Gotchas`）。多入口须全覆盖，**缺种子数据须判 FAIL 并记入 `Gotchas`，绝不放宽检查**。
 2. **交付前三重验真**：① 真实跑通至少 1 条绿色主链路；② 故意破损验证关键断言“能失败（Able to fail）”；③ 执行 `cleanup` 后实查 `<busDir>` 证据文件依然存活。

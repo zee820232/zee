@@ -1,6 +1,6 @@
 ---
 name: zee-retro
-description: Zee 实证复盘与环境固化飞轮：先实跑核验磁盘真相，聚合跨 Run 决策与园艺队列，按架构/Lint/测试/文档/Skill 逐级固化并做 Bite Proof。仅在用户显式调用 /zee-retro 时激活。
+description: Zee 实证复盘与环境固化：实跑核验磁盘真相，聚合跨 Run 决策与园艺队列，按架构/Lint/测试/文档/Skill 逐级固化并做 Bite Proof。仅 /zee-retro 显式调用。
 disable-model-invocation: true
 ---
 

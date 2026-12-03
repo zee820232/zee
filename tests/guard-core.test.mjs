@@ -9,15 +9,19 @@ import {
   assembleRoleBrief,
   checkBudgetGate,
   checkProjectDenyCommands,
+  clearGuardCaches,
   enforcePiRoleTools,
   evaluateDestructiveCommand,
   evaluateNightContinuation,
   extractModelFamily,
   getAllNestedCommands,
+  getRunsRoot,
   isAllowedZeeTmpPath,
   isProtectedGateOrRiskPath,
   isReadOnlyRoleWriteAllowed,
   isWriteAllowedUnderGate,
+  readProjectConfigCached,
+  resolveDefaultMaxDelegates,
   stripHeredocBodies,
   tokenizeShell,
   verifyWorkerReceipt,
@@ -26,6 +30,7 @@ import { renderCliHudSnapshot } from "../skills/zee/scripts/lib/hud-render.mjs";
 import { recordModelCooldown } from "../skills/zee/scripts/lib/provider-health.mjs";
 import {
   appendBusEvent,
+  clearRepoCaches,
   detectHostConversationId,
   redactSensitiveText,
   repoKeyCandidates,
@@ -541,5 +546,146 @@ test("v5.4.0 isProtectedGateOrRiskPath / checkBudgetGate / evaluateNightContinua
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(busDir, { recursive: true, force: true });
+  }
+});
+
+test("Batch R1: getRunsRoot / resolveDefaultMaxDelegates / readProjectConfigCached / resolveGitRoot 缓存与 worktree 回归", () => {
+  const prevRunsRoot = process.env.ZEE_RUNS_ROOT;
+  const customRuns = makeTempRepo();
+  const repo = makeTempRepo();
+  const worktreeParent = makeTempRepo();
+  const nonGitDir = makeTempRepo();
+  try {
+    // 1. ZEE_RUNS_ROOT 动态覆盖 getRunsRoot() 并生效于读写白名单守卫
+    process.env.ZEE_RUNS_ROOT = customRuns;
+    assert.equal(getRunsRoot(), path.resolve(customRuns));
+    const isolatedBusFile = path.join(customRuns, "run-isolated", "report.md");
+    assert.equal(isReadOnlyRoleWriteAllowed(isolatedBusFile, repo), true);
+    assert.equal(isWriteAllowedUnderGate(isolatedBusFile, repo, "review"), true);
+
+    delete process.env.ZEE_RUNS_ROOT;
+    assert.equal(getRunsRoot(), path.join(os.homedir(), ".local", "state", "zee", "runs"));
+
+    // 2. resolveDefaultMaxDelegates 统一默认配额（night: 12 / 其余: 40）并在 checkBudgetGate 中生效
+    assert.equal(resolveDefaultMaxDelegates("night"), 12);
+    assert.equal(resolveDefaultMaxDelegates("NIGHT"), 12);
+    assert.equal(resolveDefaultMaxDelegates("standard"), 40);
+    assert.equal(resolveDefaultMaxDelegates(""), 40);
+    assert.equal(resolveDefaultMaxDelegates(undefined), 40);
+
+    const now = Date.now();
+    const nightOk = checkBudgetGate(null, {
+      now,
+      state: { mode: "night", createdAt: new Date(now).toISOString(), delegatesDispatched: 11 },
+    });
+    assert.equal(nightOk.metrics.maxDelegates, 12);
+    assert.equal(nightOk.allowed, true);
+    assert.equal(nightOk.warning, true);
+
+    const nightBlocked = checkBudgetGate(null, {
+      now,
+      state: { mode: "night", createdAt: new Date(now).toISOString(), delegatesDispatched: 12 },
+    });
+    assert.equal(nightBlocked.metrics.maxDelegates, 12);
+    assert.equal(nightBlocked.allowed, false);
+
+    const stdOk = checkBudgetGate(null, {
+      now,
+      state: { mode: "standard", createdAt: new Date(now).toISOString(), delegatesDispatched: 12 },
+    });
+    assert.equal(stdOk.metrics.maxDelegates, 40);
+    assert.equal(stdOk.allowed, true);
+    assert.equal(stdOk.warning, false);
+
+    const stdBlocked = checkBudgetGate(null, {
+      now,
+      state: { mode: "standard", createdAt: new Date(now).toISOString(), delegatesDispatched: 40 },
+    });
+    assert.equal(stdBlocked.metrics.maxDelegates, 40);
+    assert.equal(stdBlocked.allowed, false);
+
+    // 3. readProjectConfigCached mtime 缓存命中、变更失效、非法 JSON 与 clearGuardCaches()
+    clearGuardCaches();
+    const projFile = path.join(repo, ".agents", "zee.project.json");
+    assert.equal(readProjectConfigCached(projFile), null);
+
+    fs.mkdirSync(path.dirname(projFile), { recursive: true });
+    fs.writeFileSync(projFile, JSON.stringify({ denyCommands: ["npm publish"], riskPaths: ["src/core/"] }), "utf8");
+    const cfg1 = readProjectConfigCached(projFile);
+    const cfg2 = readProjectConfigCached(projFile);
+    assert.deepEqual(cfg1, { denyCommands: ["npm publish"], riskPaths: ["src/core/"] });
+    assert.equal(cfg1, cfg2, "相同 mtime/size 应命中缓存对象");
+
+    // 修改文件并推进 mtime，应立即刷新缓存
+    fs.writeFileSync(projFile, JSON.stringify({ denyCommands: ["npm publish", "deploy-prod"] }), "utf8");
+    const futureSec = (Date.now() + 5000) / 1000;
+    fs.utimesSync(projFile, futureSec, futureSec);
+    const cfg3 = readProjectConfigCached(projFile);
+    assert.deepEqual(cfg3, { denyCommands: ["npm publish", "deploy-prod"] });
+    assert.notEqual(cfg3, cfg1);
+
+    clearGuardCaches();
+    const cfg4 = readProjectConfigCached(projFile);
+    assert.deepEqual(cfg4, cfg3);
+    assert.notEqual(cfg4, cfg3, "clearGuardCaches 后应重新读取磁盘");
+
+    fs.writeFileSync(projFile, "{ invalid json", "utf8");
+    const futureSec2 = (Date.now() + 10000) / 1000;
+    fs.utimesSync(projFile, futureSec2, futureSec2);
+    assert.equal(readProjectConfigCached(projFile), null);
+
+    // 恢复合法配置用于后续性能检查
+    fs.writeFileSync(projFile, JSON.stringify({ denyCommands: ["npm publish"] }), "utf8");
+    const futureSec3 = (Date.now() + 15000) / 1000;
+    fs.utimesSync(projFile, futureSec3, futureSec3);
+
+    // 4. resolveGitRoot 快速路径、worktree gitfile 回退、clearRepoCaches() 与高频热路径性能
+    clearRepoCaches();
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "z@e.c"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "z"], { cwd: repo });
+    const subDir = path.join(repo, "packages", "api");
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.writeFileSync(path.join(subDir, "index.js"), "export const ok = 1;\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: repo });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: repo });
+
+    assert.equal(resolveGitRoot(subDir), resolveRealPath(repo));
+    assert.equal(resolveGitRoot(path.join(subDir, "index.js")), resolveRealPath(repo));
+    assert.equal(isAllowedZeeTmpPath(path.join(repo, "src", "evil.ts"), subDir, resolveRealPath(repo)), false);
+    assert.equal(isAllowedZeeTmpPath(path.join(os.tmpdir(), "zee-ok-r1", "note.md"), subDir, resolveRealPath(repo)), true);
+
+    // worktree (.git 为文件而非目录) 应回退 git rev-parse 并准确返回 worktree 根路径
+    const wtDir = path.join(worktreeParent, "wt-branch");
+    execFileSync("git", ["worktree", "add", "-q", "-b", "wt-r1", wtDir], { cwd: repo });
+    const wtSubDir = path.join(wtDir, "packages", "api");
+    assert.equal(fs.lstatSync(path.join(wtDir, ".git")).isFile(), true);
+    assert.equal(resolveGitRoot(wtSubDir), resolveRealPath(wtDir));
+
+    // non-git -> git init + clearRepoCaches()
+    assert.equal(resolveGitRoot(nonGitDir), null);
+    execFileSync("git", ["init", "-q"], { cwd: nonGitDir });
+    clearRepoCaches();
+    assert.equal(resolveGitRoot(nonGitDir), resolveRealPath(nonGitDir));
+
+    // 高频 checkProjectDenyCommands 热路径应走缓存，无反复 git 子进程开销
+    const t0 = performance.now();
+    for (let i = 0; i < 50; i++) {
+      assert.equal(checkProjectDenyCommands("npm run test", subDir), null);
+    }
+    const avgMs = (performance.now() - t0) / 50;
+    assert.ok(avgMs < 2.0, `缓存命中后 checkProjectDenyCommands 平均耗时应远低于 2ms/call，实际 ${avgMs.toFixed(3)}ms`);
+  } finally {
+    if (prevRunsRoot === undefined) delete process.env.ZEE_RUNS_ROOT;
+    else process.env.ZEE_RUNS_ROOT = prevRunsRoot;
+    clearRepoCaches();
+    clearGuardCaches();
+    try {
+      execFileSync("git", ["worktree", "prune"], { cwd: repo, stdio: "ignore" });
+    } catch {}
+    fs.rmSync(customRuns, { recursive: true, force: true });
+    fs.rmSync(worktreeParent, { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(nonGitDir, { recursive: true, force: true });
   }
 });

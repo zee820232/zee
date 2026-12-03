@@ -76,13 +76,52 @@ export function findDuplicateSkillDirs(rootDir, repoRoot = REPO_ROOT) {
   const dups = [];
   for (const name of SKILL_NAMES) {
     const candidate = path.join(rootDir, name);
-    if (fs.existsSync(candidate)) {
+    let existsOrBrokenLink = false;
+    try {
+      fs.lstatSync(candidate);
+      existsOrBrokenLink = true;
+    } catch {}
+    if (existsOrBrokenLink) {
       try {
         if (fs.realpathSync(candidate) !== fs.realpathSync(path.join(repoRoot, "skills", name))) dups.push(candidate);
-      } catch { dups.push(candidate); }
+      } catch {
+        // 悬空/损坏符号链接或目标不可读 -> 视为过期副本一并清理
+        dups.push(candidate);
+      }
     }
   }
   return dups;
+}
+
+export function findDanglingZeeSymlinks(rootDir) {
+  const dangling = [];
+  for (const name of SKILL_NAMES) {
+    const candidate = path.join(rootDir, name);
+    try {
+      const st = fs.lstatSync(candidate);
+      if (st.isSymbolicLink() && !fs.existsSync(candidate)) {
+        dangling.push(candidate);
+      }
+    } catch {}
+  }
+  return dangling;
+}
+
+export function cleanDanglingZeeSymlinks(roots, dryRun = false) {
+  const dangling = roots.flatMap((r) => findDanglingZeeSymlinks(r));
+  for (const d of dangling) {
+    if (dryRun) console.log(`[dry-run] 将清理失效软链: ${d}`);
+    else fs.rmSync(d, { recursive: true, force: true });
+  }
+  return dangling;
+}
+
+export function getCrossHostSkillRoots(homeDir = HOME) {
+  return [
+    path.join(homeDir, ".agents", "skills"),
+    path.join(homeDir, ".claude", "skills"),
+    path.join(homeDir, ".codex", "skills"),
+  ];
 }
 
 export function runCrossPlatformCmd(cmd, args, dryRun = false) {
@@ -128,10 +167,14 @@ export function cleanDups(roots, dryRun, repoRoot = REPO_ROOT) {
 
 function warnSharedSkillsIfPresent(dryRun, cleanShared) {
   const sharedRoot = path.join(HOME, ".agents", "skills");
-  const sharedDups = findDuplicateSkillDirs(sharedRoot);
+  const danglingSet = new Set(cleanDanglingZeeSymlinks(getCrossHostSkillRoots(HOME), dryRun));
+  const sharedDups = findDuplicateSkillDirs(sharedRoot).filter((d) => !danglingSet.has(d));
   if (sharedDups.length === 0) return;
   if (cleanShared) {
-    cleanDups([sharedRoot], dryRun);
+    for (const d of sharedDups) {
+      if (dryRun) console.log(`[dry-run] 将删除旧副本: ${d}`);
+      else fs.rmSync(d, { recursive: true, force: true });
+    }
   } else {
     console.log(`ℹ 保留跨宿主共享目录 ${sharedRoot} 中的 ${sharedDups.length} 项技能（供 Codex/Claude Code/T3 共存；如需清理请附加 --clean-shared-skills）。`);
   }
@@ -175,6 +218,7 @@ function installUniversalSkills(dryRun, useRemote) {
     process.exitCode = 1;
     return false;
   }
+  cleanDanglingZeeSymlinks(getCrossHostSkillRoots(HOME), dryRun);
   const source = useRemote ? GITHUB_HTTPS : REPO_ROOT;
   runCrossPlatformCmd("npx", ["--yes", "skills", "add", source, "-g", "-s", "*", "-y"], dryRun);
   console.log("✅ 通用 Agent Skills 全局安装完成！零配置单兵开箱可用。");

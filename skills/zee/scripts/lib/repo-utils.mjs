@@ -107,6 +107,25 @@ export function resolveRepoRunDir(runsRoot, repoPath) {
   return path.join(runsRoot, keys[0]);
 }
 
+const GIT_ROOT_CACHE_TTL_MS = 5000;
+const GIT_ROOT_CACHE_MAX = 128;
+const gitRootCache = new Map();
+
+export function clearRepoCaches() {
+  gitRootCache.clear();
+}
+
+function setGitRootCache(key, root, now) {
+  if (gitRootCache.has(key)) {
+    gitRootCache.delete(key);
+  } else if (gitRootCache.size >= GIT_ROOT_CACHE_MAX) {
+    const oldestKey = gitRootCache.keys().next().value;
+    if (oldestKey !== undefined) gitRootCache.delete(oldestKey);
+  }
+  gitRootCache.set(key, { root, ts: now });
+  return root;
+}
+
 export function resolveGitRoot(dirPath) {
   if (!dirPath) return null;
   let cur = path.resolve(dirPath);
@@ -117,20 +136,56 @@ export function resolveGitRoot(dirPath) {
   } catch {
     return null;
   }
+
+  const hasGitEnv = Boolean(process.env.GIT_DIR || process.env.GIT_WORK_TREE);
+  const now = Date.now();
+  if (!hasGitEnv) {
+    const cached = gitRootCache.get(cur);
+    if (cached && now - cached.ts < GIT_ROOT_CACHE_TTL_MS) {
+      return cached.root;
+    }
+  }
+
+  if (!hasGitEnv) {
+    let walk = resolveRealPath(cur);
+    for (let i = 0; i < 32; i++) {
+      const dotGit = path.join(walk, ".git");
+      try {
+        const st = fs.lstatSync(dotGit);
+        if (st.isDirectory()) {
+          return setGitRootCache(cur, resolveRealPath(walk), now);
+        }
+        // .git 是 worktree/submodule gitfile 或软链时交由 git rev-parse 精确解析
+        break;
+      } catch {}
+      const parent = path.dirname(walk);
+      if (parent === walk) break;
+      walk = parent;
+    }
+  }
+
   try {
     const top = execFileSync("git", ["-C", cur, "rev-parse", "--show-toplevel"], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
-    if (top) return resolveRealPath(top);
+    if (top) {
+      const resolved = resolveRealPath(top);
+      return hasGitEnv ? resolved : setGitRootCache(cur, resolved, now);
+    }
   } catch {}
+
+  let fallback = cur;
   for (let i = 0; i < 32; i++) {
-    if (fs.existsSync(path.join(cur, ".git"))) return resolveRealPath(cur);
-    const parent = path.dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
+    if (fs.existsSync(path.join(fallback, ".git"))) {
+      const resolved = resolveRealPath(fallback);
+      return hasGitEnv ? resolved : setGitRootCache(cur, resolved, now);
+    }
+    const parent = path.dirname(fallback);
+    if (parent === fallback) break;
+    fallback = parent;
   }
-  return null;
+  return hasGitEnv ? null : setGitRootCache(cur, null, now);
 }
 
 export function resolveSafeWorktreeBranch(absRepo, rawBranch) {

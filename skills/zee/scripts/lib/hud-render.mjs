@@ -5,6 +5,8 @@
  * 输出与 Pi `/zee-hud status` 同构的紧凑仪表面板。
  */
 
+import { resolveDefaultMaxDelegates } from "./guard-core.mjs";
+
 const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 
 function codePointWidth(cp) {
@@ -122,7 +124,7 @@ export function renderCliHudSnapshot({ state = null, decisions = [], events = []
 
   const budget = state.budget && typeof state.budget === "object" ? state.budget : {};
   const dispatched = Number(state.delegatesDispatched) || 0;
-  const maxDelegates = Math.max(1, Number(budget.maxDelegates ?? budget.maxSubagents) || 10);
+  const maxDelegates = Math.max(1, Number(budget.maxDelegates ?? budget.maxSubagents) || resolveDefaultMaxDelegates(mode));
   const cutoffRatio = Math.min(0.95, Math.max(0.5, Number(budget.cutoffRatio) || 0.7));
   const cutoffAt = Math.max(1, Math.ceil(maxDelegates * cutoffRatio));
   const costUsd = Number(state.usage?.costUsd ?? state.usage?.cost ?? 0) || 0;

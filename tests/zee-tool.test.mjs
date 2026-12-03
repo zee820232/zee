@@ -3,19 +3,27 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
 import { withFileLock } from "../skills/zee/scripts/lib/fs-atomic.mjs";
+import { renderCliHudSnapshot } from "../skills/zee/scripts/lib/hud-render.mjs";
 import { sanitizeSlug } from "../skills/zee/scripts/lib/repo-utils.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ZEE_TOOL = path.join(REPO_ROOT, "skills", "zee", "scripts", "zee-tool.mjs");
+const TEST_RUNS_ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "zee-tool-runs-")));
+process.env.ZEE_RUNS_ROOT = TEST_RUNS_ROOT;
+const cleanupTestRunsRoot = () => {
+  try { fs.rmSync(TEST_RUNS_ROOT, { recursive: true, force: true }); } catch {}
+};
+after(cleanupTestRunsRoot);
+process.on("exit", cleanupTestRunsRoot);
 
 function runTool(args, { env = {}, allowFail = false, input = undefined } = {}) {
   const res = spawnSync(process.execPath, [ZEE_TOOL, ...args], {
     encoding: "utf8",
     input,
-    env: { ...process.env, ...env },
+    env: { ...process.env, ZEE_RUNS_ROOT: TEST_RUNS_ROOT, ...env },
   });
   if (!allowFail) {
     assert.equal(res.status, 0, `zee-tool ${args.join(" ")} 失败:\nstdout=${res.stdout}\nstderr=${res.stderr}`);
@@ -1421,6 +1429,235 @@ test("v5.4.0 P0-1 / P0-4 / P0-5 / P1-1..3：完成硬闸门、最小图防撞、
     if (busDir) fs.rmSync(path.dirname(busDir), { recursive: true, force: true });
     fs.rmSync(txDir, { recursive: true, force: true });
     fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Batch R3：并行 --unit 原子 role-brief 隔离、--dry 零写盘、sandbox-export --mount-node-modules、doctor --repo 去重、patch-id 批处理、v2 reviewers[1..3] 切备与默认预算统一", async () => {
+  const repo = initGitRepo("zee-r3-");
+  const nonGitDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-r3-nongit-"));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zee-r3-tmp-"));
+  const cfgPath = path.join(tmp, "zee-config.json");
+  const healthPath = path.join(tmp, "provider-health.json");
+  let busDir = "";
+  let stdBusDir = "";
+  try {
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        version: 3,
+        harnesses: {
+          pi: {
+            slots: {
+              fast: { prefer: { providerInstanceId: "magpie", model: "auto/gemini-4-hydrogen", family: "gemini" } },
+              workhorse: { prefer: { providerInstanceId: "magpie", model: "auto/gpt-6.2-astra", family: "openai" } },
+              adversary: { prefer: { providerInstanceId: "magpie", model: "magpie-2/vm/claude-sonnet-5-5", family: "claude" } },
+            },
+          },
+        },
+      }),
+      "utf8",
+    );
+    const env = { ZEE_CONFIG_PATH: cfgPath, ZEE_PROVIDER_HEALTH_PATH: healthPath };
+
+    // 1. init-run 默认预算按 mode 统一（night=12, standard=40），且 renderCliHudSnapshot 对齐默认预算
+    const nightInit = JSON.parse(runTool(["init-run", repo, "r3-night", "--mode", "night"], { env }).stdout);
+    busDir = nightInit.busDir;
+    assert.equal(path.dirname(path.dirname(busDir)), TEST_RUNS_ROOT, "init-run 必须尊重 ZEE_RUNS_ROOT");
+    const nightState0 = JSON.parse(fs.readFileSync(nightInit.statePath, "utf8"));
+    assert.equal(nightState0.budget?.maxDelegates, 12);
+
+    const stdInit = JSON.parse(runTool(["init-run", repo, "r3-std"], { env }).stdout);
+    stdBusDir = stdInit.busDir;
+    const stdState0 = JSON.parse(fs.readFileSync(stdInit.statePath, "utf8"));
+    assert.equal(stdState0.budget?.maxDelegates, 40);
+
+    const hudNightDefault = renderCliHudSnapshot({ state: { slug: "n1", mode: "night", status: "running", delegatesDispatched: 0 } }).join("\n");
+    const hudStdDefault = renderCliHudSnapshot({ state: { slug: "s1", mode: "standard", status: "running", delegatesDispatched: 0 } }).join("\n");
+    assert.match(hudNightDefault, /0\/12/);
+    assert.match(hudStdDefault, /0\/40/);
+
+    // 兼容 --budget '{"maxSubagents": 6}' 覆盖默认 maxDelegates
+    const subBudget = JSON.parse(runTool(["update-state", stdBusDir, "--budget", JSON.stringify({ maxSubagents: 6 })]).stdout);
+    assert.equal(subBudget.state.budget.maxDelegates, 6);
+
+    runTool([
+      "update-state",
+      busDir,
+      "--status",
+      "running",
+      "--units",
+      JSON.stringify([
+        { id: "U1", title: "Alpha auth unit", status: "pending", files: ["src/alpha.ts"] },
+        { id: "U2", title: "Beta billing unit", status: "pending", files: ["src/beta.ts"] },
+      ]),
+    ]);
+
+    // 2. (b) resolve-model --bus ... --dry 严格零写盘（不写 briefFile，不改 state.json，不追加 events.jsonl）
+    const artDir = path.join(busDir, "artifacts");
+    const stateBeforeDry = fs.readFileSync(path.join(busDir, "state.json"), "utf8");
+    const eventsPath = path.join(busDir, "events.jsonl");
+    const eventsBeforeDry = fs.existsSync(eventsPath) ? fs.readFileSync(eventsPath, "utf8") : "";
+    assert.deepEqual(fs.readdirSync(artDir), []);
+
+    const dryRes = JSON.parse(
+      runTool(
+        ["resolve-model", "--harness", "pi", "--role", "coder", "--bus", busDir, "--unit", "U1", "--delegate-id", "dry-1", "--dry"],
+        { env },
+      ).stdout,
+    );
+    assert.equal(dryRes.ok, true);
+    assert.equal(dryRes.briefFile, undefined);
+    assert.equal(dryRes.resolved.briefFile, undefined);
+    assert.deepEqual(fs.readdirSync(artDir), [], "--dry 不得向 artifacts 目录写入任何文件");
+    assert.equal(fs.readFileSync(path.join(busDir, "state.json"), "utf8"), stateBeforeDry, "--dry 不得修改 state.json");
+    assert.equal(fs.existsSync(eventsPath) ? fs.readFileSync(eventsPath, "utf8") : "", eventsBeforeDry, "--dry 不得追加 events.jsonl");
+
+    // 3. (a) 并行 --unit U1 与 --unit U2 生成独立 role-brief-<role>-<unit>.md 且互不覆盖、无临时文件残留
+    const spawnResolveAsync = (args) =>
+      new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [ZEE_TOOL, ...args], {
+          stdio: ["ignore", "pipe", "pipe"],
+          env: { ...process.env, ZEE_RUNS_ROOT: TEST_RUNS_ROOT, ...env },
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (d) => (stdout += d));
+        child.stderr.on("data", (d) => (stderr += d));
+        child.on("close", (code) => (code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(`exit=${code}: ${stderr}`))));
+      });
+
+    const [resU1, resU2] = await Promise.all([
+      spawnResolveAsync(["resolve-model", "--harness", "pi", "--role", "coder", "--bus", busDir, "--unit", "U1", "--delegate-id", "par-u1"]),
+      spawnResolveAsync(["resolve-model", "--harness", "pi", "--role", "coder", "--bus", busDir, "--unit", "U2", "--delegate-id", "par-u2"]),
+    ]);
+    assert.ok(resU1.briefFile && resU2.briefFile);
+    assert.notEqual(resU1.briefFile, resU2.briefFile, "不同 --unit 必须产出互异的 briefFile 路径");
+    assert.equal(path.basename(resU1.briefFile), "role-brief-coder-u1.md");
+    assert.equal(path.basename(resU2.briefFile), "role-brief-coder-u2.md");
+    assert.match(fs.readFileSync(resU1.briefFile, "utf8"), /Alpha auth unit/);
+    assert.match(fs.readFileSync(resU2.briefFile, "utf8"), /Beta billing unit/);
+    assert.equal(fs.readdirSync(artDir).some((n) => n.includes(".tmp.")), false, "原子写入后不得遗留 .tmp 文件");
+
+    // 4. (c) sandbox-export --mount-node-modules 挂载软链/junction 不复制文件，且 sandbox-clean 不删源仓 node_modules
+    fs.mkdirSync(path.join(repo, "node_modules", "sample-pkg"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "node_modules", "sample-pkg", "index.js"), "module.exports = 42;\n", "utf8");
+    const sbxMount = JSON.parse(
+      runTool(["sandbox-export", "--repo", repo, "--working-tree", "--prefix", "probe", "--mount-node-modules"]).stdout,
+    );
+    assert.equal(sbxMount.ok, true);
+    assert.equal(sbxMount.mountedNodeModules, true);
+    const mountedNm = path.join(sbxMount.sandboxDir, "node_modules");
+    assert.equal(fs.lstatSync(mountedNm).isSymbolicLink(), true, "--mount-node-modules 必须创建符号链接/junction 而非深拷贝");
+    assert.equal(fs.realpathSync(mountedNm), fs.realpathSync(path.join(repo, "node_modules")));
+    assert.equal(fs.readFileSync(path.join(mountedNm, "sample-pkg", "index.js"), "utf8"), "module.exports = 42;\n");
+
+    runTool(["sandbox-clean", sbxMount.sandboxDir]);
+    assert.equal(fs.existsSync(sbxMount.sandboxDir), false);
+    assert.equal(
+      fs.existsSync(path.join(repo, "node_modules", "sample-pkg", "index.js")),
+      true,
+      "sandbox-clean 严禁破坏源仓 node_modules",
+    );
+
+    // 非 Git 目录同样支持 --mount-node-modules，且默认不带该参数时不挂载
+    fs.writeFileSync(path.join(nonGitDir, "app.js"), "console.log(1);\n", "utf8");
+    fs.mkdirSync(path.join(nonGitDir, "node_modules", "ng-pkg"), { recursive: true });
+    fs.writeFileSync(path.join(nonGitDir, "node_modules", "ng-pkg", "index.js"), "module.exports = 7;\n", "utf8");
+    const ngNoMount = JSON.parse(runTool(["sandbox-export", "--repo", nonGitDir, "--working-tree", "--prefix", "probe"]).stdout);
+    assert.equal(ngNoMount.mountedNodeModules, false);
+    assert.equal(fs.existsSync(path.join(ngNoMount.sandboxDir, "node_modules")), false);
+    runTool(["sandbox-clean", ngNoMount.sandboxDir]);
+
+    const ngMount = JSON.parse(
+      runTool(["sandbox-export", "--repo", nonGitDir, "--working-tree", "--prefix", "probe", "--mount-node-modules"]).stdout,
+    );
+    assert.equal(ngMount.mountedNodeModules, true);
+    assert.equal(fs.lstatSync(path.join(ngMount.sandboxDir, "node_modules")).isSymbolicLink(), true);
+    runTool(["sandbox-clean", ngMount.sandboxDir]);
+    assert.equal(fs.existsSync(path.join(nonGitDir, "node_modules", "ng-pkg", "index.js")), true);
+
+    // 5. (d) doctor --repo 精简 repoStatus 冗余字段，同时保留顶层 activeRuns / systemicFindings / hudLines 与 repoStatus.hasHeadCommit
+    for (let i = 0; i < 3; i++) {
+      runTool(["finding", "add", "--repo", repo, "--pattern", "dup-check", "--summary", `issue ${i}`]);
+    }
+    const docCompact = JSON.parse(runTool(["doctor", "--repo", repo, "--hud"], { env }).stdout);
+    assert.equal(docCompact.ok, true);
+    assert.equal(docCompact.runsRoot, TEST_RUNS_ROOT);
+    assert.equal(docCompact.repoStatus.hasHeadCommit, true);
+    assert.ok(docCompact.activeRuns.some((r) => r.slug === "r3-night"));
+    assert.ok(docCompact.systemicFindings.some((f) => f.pattern === "dup-check"));
+    assert.ok(Array.isArray(docCompact.hudLines) && docCompact.hudLines.length >= 4);
+    for (const droppedKey of ["activeRuns", "systemicFindings", "hudLines", "verifyCtlPath", "verifyFeaturesMap", "isGitRepo", "dirtyFilesCount"]) {
+      assert.equal(Object.hasOwn(docCompact.repoStatus, droppedKey), false, `repoStatus 不应再重复包含 ${droppedKey}`);
+    }
+    assert.equal(docCompact.projectProfile.isGitRepo, true);
+    assert.equal(typeof docCompact.projectProfile.dirtyFilesCount, "number");
+
+    // 6. 批处理 isSquashMergedByPatchId：squash-merge 后的分支 worktree 必须被识别为 squash-patch-id 并安全回收
+    const sqWt = JSON.parse(runTool(["worktree-create", repo, "r3-sq", "sq-lane", "HEAD", "--branch", "feat-squash"]).stdout);
+    fs.writeFileSync(path.join(sqWt.worktreePath, "feature.txt"), "squash feature line 1\n", "utf8");
+    execFileSync("git", ["-C", sqWt.worktreePath, "add", "feature.txt"]);
+    execFileSync("git", ["-C", sqWt.worktreePath, "commit", "-qm", "feat commit 1"]);
+    fs.appendFileSync(path.join(sqWt.worktreePath, "feature.txt"), "squash feature line 2\n", "utf8");
+    execFileSync("git", ["-C", sqWt.worktreePath, "add", "feature.txt"]);
+    execFileSync("git", ["-C", sqWt.worktreePath, "commit", "-qm", "feat commit 2"]);
+
+    // 主分支先有其他提交，再 squash-merge feat-squash，再追加一个提交
+    fs.writeFileSync(path.join(repo, "main-only.txt"), "unrelated\n", "utf8");
+    execFileSync("git", ["-C", repo, "add", "main-only.txt"]);
+    execFileSync("git", ["-C", repo, "commit", "-qm", "main commit"]);
+    execFileSync("git", ["-C", repo, "merge", "--squash", "feat-squash"]);
+    execFileSync("git", ["-C", repo, "commit", "-qm", "squash feat-squash"]);
+    fs.writeFileSync(path.join(repo, "after-squash.txt"), "after\n", "utf8");
+    execFileSync("git", ["-C", repo, "add", "after-squash.txt"]);
+    execFileSync("git", ["-C", repo, "commit", "-qm", "post squash"]);
+
+    const sqClean = JSON.parse(runTool(["cleanup-worktrees", repo, "--prune-safe"]).stdout);
+    const sqInfo = sqClean.worktrees.find((w) => w.path === sqWt.worktreePath);
+    assert.equal(sqInfo?.mergeMethod, "squash-patch-id");
+    assert.equal(sqInfo?.pruned, true);
+    assert.equal(fs.existsSync(sqWt.worktreePath), false);
+
+    // 7. legacy v2 roles.reviewers[1..3] 异构与冷却回退迭代
+    const v2CfgPath = path.join(tmp, "v2-config.json");
+    fs.writeFileSync(
+      v2CfgPath,
+      JSON.stringify({
+        version: 2,
+        roles: {
+          coder: {
+            standard: { family: "openai", bindings: { pi: { providerInstanceId: "magpie", model: "auto/gpt-6.2-astra" } } },
+          },
+          reviewers: [
+            { family: "openai", bindings: { pi: { providerInstanceId: "magpie", model: "auto/gpt-6.2-astra" } } },
+            { family: "claude", bindings: { pi: { providerInstanceId: "magpie", model: "magpie-2/vm/claude-sonnet-5-5" } } },
+            { family: "gemini", bindings: { pi: { providerInstanceId: "magpie", model: "auto/gemini-4-neon" } } },
+          ],
+        },
+      }),
+      "utf8",
+    );
+    const v2Env = { ZEE_CONFIG_PATH: v2CfgPath, ZEE_PROVIDER_HEALTH_PATH: healthPath };
+    // reviewers[0] 与 authorFamily=openai 同家族 -> 切到 reviewers[1] (claude)
+    const v2Cross = JSON.parse(
+      runTool(["resolve-model", "--harness", "pi", "--role", "reviewer", "--author-family", "openai"], { env: v2Env }).stdout,
+    );
+    assert.equal(v2Cross.resolved.family, "claude");
+    assert.equal(v2Cross.resolved.binding.model, "magpie-2/vm/claude-sonnet-5-5");
+
+    // 冷却 reviewers[1] (claude) -> 继续迭代切到 reviewers[2] (gemini)
+    runTool(["provider-health", "--record", "magpie/magpie-2/vm/claude-sonnet-5-5", "--kind", "rate_limit"], { env: v2Env });
+    const v2SkipCooled = JSON.parse(
+      runTool(["resolve-model", "--harness", "pi", "--role", "reviewer", "--author-family", "openai"], { env: v2Env }).stdout,
+    );
+    assert.equal(v2SkipCooled.resolved.family, "gemini");
+    assert.equal(v2SkipCooled.resolved.binding.model, "auto/gemini-4-neon");
+  } finally {
+    if (busDir) fs.rmSync(path.dirname(busDir), { recursive: true, force: true });
+    if (stdBusDir) fs.rmSync(path.dirname(stdBusDir), { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(nonGitDir, { recursive: true, force: true });
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

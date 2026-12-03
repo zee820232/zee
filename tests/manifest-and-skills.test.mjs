@@ -247,6 +247,97 @@ test("skills/zee 体积控制在 <= 4KB，9 份剧本/原则/角色卡契约完�
   assert.match(catchupSkill, /绝不编造/);
 });
 
+test("R6 技能/剧本/规则契约一致性：渐进加载、预算与外层上限、DAG 调度与规范去漂移", () => {
+  const read = (rel) => fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
+
+  // 1. 主入口与常驻规则：体积、快轨、7 验、recall、--bus 与 briefFile
+  const mainSkill = read("skills/zee/SKILL.md");
+  assert.match(mainSkill, /小改直通快轨/);
+  assert.match(mainSkill, /7 验/);
+  assert.doesNotMatch(mainSkill, /5 验/);
+  assert.match(mainSkill, /recall --repo/);
+  assert.match(mainSkill, /resolve-model[\s\S]*--bus/);
+  assert.match(mainSkill, /briefFile/);
+  assert.match(mainSkill, /Workspace:"share"\\\|"branch"/);
+  const agyRulesSize = fs.statSync(path.join(REPO_ROOT, "rules", "AGENTS.md")).size;
+  assert.ok(agyRulesSize <= 900, `rules/AGENTS.md 应保持极薄（<= 900B），实际 ${agyRulesSize}B`);
+
+  // 2. 所有技能 frontmatter 清理移植来源噪音
+  for (const name of EXPECTED_SKILLS) {
+    const fm = read(`skills/${name}/SKILL.md`).match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] || "";
+    assert.doesNotMatch(fm, /移植自\s*pstack/, `${name}/SKILL.md frontmatter 不应含来源噪音`);
+  }
+
+  // 3. 渐进加载与单事实源去重
+  const planSkill = read("skills/zee-plan/SKILL.md");
+  assert.doesNotMatch(planSkill, /skills\/zee\/SKILL\.md/, "zee-plan 不应要求加载无关主路由 SKILL.md");
+  const catchupSkill = read("skills/zee-catchup/SKILL.md");
+  assert.doesNotMatch(catchupSkill, /zee-unslop/, "zee-catchup 应内联去套话规则，不强制加载 5KB zee-unslop");
+  const reframeSkill = read("skills/zee-reframe/SKILL.md");
+  assert.doesNotMatch(reframeSkill, /zee-unslop\/SKILL\.md/, "zee-reframe 应内联去套话规则，不强制加载 5KB zee-unslop");
+  assert.doesNotMatch(reframeSkill, /playbooks\/plan\.md/, "zee-reframe 应内联 GLOSSARY 示例，不强制加载 plan.md");
+  assert.match(reframeSkill, /curl/, "zee-reframe 引用核验须给出跨宿主工具/curl 兜底");
+
+  // 4. 派发接入 --bus / briefFile 与外层循环上限
+  for (const rel of [
+    "skills/zee/playbooks/feature.md",
+    "skills/zee/playbooks/design.md",
+    "skills/zee/playbooks/overnight.md",
+    "skills/zee-review/SKILL.md",
+    "skills/zee-arena/SKILL.md",
+    "skills/zee-interrogate/SKILL.md",
+  ]) {
+    const txt = read(rel);
+    assert.match(txt, /resolve-model[^\n]*--bus/, `${rel} 须向 resolve-model 传 --bus 激活预算与简报装配`);
+    assert.match(txt, /briefFile/, `${rel} 须消费 resolve-model 产出的 briefFile`);
+  }
+  const featurePb = read("skills/zee/playbooks/feature.md");
+  const designPb = read("skills/zee/playbooks/design.md");
+  const overnightPb = read("skills/zee/playbooks/overnight.md");
+  const reviewSk = read("skills/zee-review/SKILL.md");
+  assert.match(featurePb, /maxReviewRounds\s*=\s*2/);
+  assert.match(featurePb, /maxVerifyRounds\s*=\s*2/);
+  assert.match(designPb, /maxReviewRounds\s*=\s*2/);
+  assert.match(designPb, /maxVerifyRounds\s*=\s*2/);
+  assert.match(reviewSk, /maxReviewRounds\s*=\s*2/);
+  assert.match(overnightPb, /maxCostUsd/);
+  assert.match(overnightPb, /maxDurationMinutes/);
+  assert.match(overnightPb, /repoStatus\.verifyCtl/);
+
+  // 5. DAG 依赖、effectiveTrust、非 Pi 防失忆与 riskPaths 边界
+  const planPb = read("skills/zee/playbooks/plan.md");
+  const archRole = read("skills/zee/roles/architect.md");
+  assert.match(planPb, /dependsOn/);
+  assert.match(planPb, /readyParallelBatch/);
+  assert.doesNotMatch(planPb, /--sharpen/, "plan.md 不应引用不存在的 --sharpen 参数");
+  assert.match(archRole, /dependsOn/);
+  assert.match(archRole, /readyParallelBatch/);
+  assert.match(featurePb, /readyParallelBatch/);
+  assert.match(featurePb, /allRemainingBlocked/);
+  assert.match(featurePb, /T1[\s\S]*T2[\s\S]*T3/);
+  assert.match(overnightPb, /readyParallelBatch/);
+  assert.match(overnightPb, /allRemainingBlocked/);
+  assert.match(overnightPb, /T1[\s\S]*T2[\s\S]*T3/);
+  assert.match(read("skills/zee/roles/coder.md"), /riskPaths/);
+  assert.match(read("skills/zee/roles/ui.md"), /riskPaths/);
+
+  // 6. interrogate / arena 资源放大控制与前缀顺序
+  const interrogateSk = read("skills/zee-interrogate/SKILL.md");
+  assert.match(interrogateSk, /--mount-node-modules/);
+  assert.ok(
+    interrogateSk.indexOf("1. 静态契约") > 0 && interrogateSk.indexOf("1. 静态契约") < interrogateSk.indexOf("3. 每席动态变量"),
+    "interrogate 须静态契约在前、每席动态 sandboxDir 在后",
+  );
+  const arenaSk = read("skills/zee-arena/SKILL.md");
+  assert.match(arenaSk, /最多回第 5 步返工 1 次/);
+  assert.match(arenaSk, /git diff --stat/);
+
+  // 7. 规范计数一致性
+  assert.match(read(".agents/verify-features/install-and-harnesses.md"), /14 项技能/);
+  assert.doesNotMatch(read(".agents/verify-features/install-and-harnesses.md"), /7 项技能/);
+  assert.match(read("skills/zee-retro/agents/openai.yaml"), /4\+1 级/);
+});
+
 test("install.mjs 辅助函数、Windows 安全参数转义、--target auto/all 与 strict 参数拦截正确工作", () => {
   assert.equal(isEphemeralSource(true, REPO_ROOT), true);
   assert.equal(isEphemeralSource(false, REPO_ROOT), false);

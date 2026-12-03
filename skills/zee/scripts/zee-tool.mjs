@@ -11,7 +11,7 @@
  *   finding <add|list|resolve> --repo <path> [--pattern <slug>] [--summary <text>] [--file <path>] [--severity P2|P1] [--note <text>] [--include-resolved]
  *   worktree-create <repoRoot> <slug> <lane> <baseRef> [--branch <name>] [--bus <busDir>] [--delegate-id <id>]
  *   cleanup-worktrees [repoRoot] [--base <ref>] [--prune-safe]
- *   sandbox-export --repo <repoRoot> [--sha <sha> | --working-tree] [--prefix rev|mut|probe|sim|retro|verify]
+ *   sandbox-export --repo <repoRoot> [--sha <sha> | --working-tree] [--prefix rev|mut|probe|sim|retro|verify] [--mount-node-modules]
  *   sandbox-clean <sandboxDir>
  *   gate-tamper-diff --repo <repoRoot> [--base <ref>] [--head <ref> | --working-tree]
  *   recommend-models [--harness pi|t3|agy|codex|claude] [--budget large|medium|small] [--prefer-provider <id>] [--models '<json>'] [--models-file <path>]
@@ -30,8 +30,10 @@ import {
   assembleRoleBrief,
   checkBudgetGate,
   extractModelFamily,
+  getRunsRoot,
   isAllowedZeeTmpPath,
   isProtectedGateOrRiskPath,
+  resolveDefaultMaxDelegates,
   verifyWorkerReceipt,
 } from "./lib/guard-core.mjs";
 import { atomicWriteJson, cleanStaleTempFiles, withFileLock } from "./lib/fs-atomic.mjs";
@@ -41,6 +43,7 @@ import {
   getModelCooldown,
   listActiveCooldowns,
   mapRoleToSlotName,
+  readProviderHealth,
   recordModelCooldown,
   resolveProviderHealthPath,
 } from "./lib/provider-health.mjs";
@@ -52,6 +55,7 @@ import {
   redactSensitiveValue,
   repoKeyCandidates,
   resolveGitRoot,
+  resolveRealPath,
   resolveRepoRunDir,
   resolveSafeWorktreeBranch,
   sanitizeSlug,
@@ -64,7 +68,6 @@ const HOME = os.homedir();
 const DEFAULT_CONFIG = path.join(HOME, ".agents", "zee-config.json");
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SOURCE_SKILLS_DIR = path.resolve(SCRIPT_DIR, "..", "..");
-const RUNS_ROOT = path.join(HOME, ".local", "state", "zee", "runs");
 const SANDBOX_MARKER_FILE = ".zee-sandbox-marker";
 const PROJECT_SKILLS_SUBDIRS = [
   path.join(".agents", "skills"),
@@ -149,7 +152,7 @@ export const SUBCOMMAND_SCHEMAS = {
   },
   "sandbox-export": {
     valueFlags: ["repo", "sha", "prefix"],
-    booleanFlags: ["working-tree", "help"],
+    booleanFlags: ["working-tree", "mount-node-modules", "help"],
     maxPositional: 1,
   },
   "sandbox-clean": {
@@ -383,7 +386,7 @@ function usage() {
   finding <add|list|resolve> --repo <path> [--pattern <slug>] [--summary <text>] [--file <path>] [--severity P2|P1] [--note <text>] [--include-resolved]
   worktree-create <repoRoot> <slug> <lane> <baseRef> [--branch <name>] [--bus <busDir>] [--delegate-id <id>]
   cleanup-worktrees [repoRoot] [--base <ref>] [--prune-safe]
-  sandbox-export --repo <repoRoot> [--sha <sha> | --working-tree] [--prefix rev|mut|probe|sim|retro|verify]
+  sandbox-export --repo <repoRoot> [--sha <sha> | --working-tree] [--prefix rev|mut|probe|sim|retro|verify] [--mount-node-modules]
   sandbox-clean <sandboxDir>
   gate-tamper-diff --repo <repoRoot> [--base <ref>] [--head <ref> | --working-tree]
   recommend-models [--harness pi|t3|agy|codex|claude] [--budget large|medium|small] [--prefer-provider <id>] [--models '<json>'] [--models-file <path>]
@@ -724,7 +727,7 @@ function cmdInitRun(args) {
     gitBootstrap = ensureGitBaseline(absRepo);
   }
   const cleanSlug = sanitizeSlug(slug);
-  const busDir = path.join(resolveRepoRunDir(RUNS_ROOT, absRepo), cleanSlug);
+  const busDir = path.join(resolveRepoRunDir(getRunsRoot(), absRepo), cleanSlug);
   fs.mkdirSync(path.join(busDir, "artifacts"), { recursive: true });
   fs.mkdirSync(path.join(busDir, "screenshots"), { recursive: true });
 
@@ -757,6 +760,7 @@ function cmdInitRun(args) {
         level: typeof flags.level === "string" ? flags.level : null,
         predicate: typeof flags.predicate === "string" ? flags.predicate : null,
         resumeNext: null,
+        budget: { maxDelegates: resolveDefaultMaxDelegates(mode) },
         units: [],
         readyParallelBatch: [],
         allRemainingBlocked: false,
@@ -902,6 +906,7 @@ async function cmdUpdateState(args) {
   const st = withFileLock(statePath, () => {
     cleanStaleTempFiles(busDir);
     const next = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    const prevMode = next.mode;
     if (typeof flags.status === "string") next.status = flags.status;
     if (typeof flags.mode === "string") next.mode = flags.mode;
     if (typeof flags.level === "string") next.level = flags.level;
@@ -940,7 +945,16 @@ async function cmdUpdateState(args) {
     }
     if (flags["inc-aborted"]) next.abortedDelegates = (Number(next.abortedDelegates) || 0) + (Number(flags["inc-aborted"]) || 1);
     if (budgetObj) {
-      next.budget = { ...(next.budget && typeof next.budget === "object" ? next.budget : {}), ...budgetObj };
+      const mergedBudget = { ...(next.budget && typeof next.budget === "object" ? next.budget : {}), ...budgetObj };
+      if (budgetObj.maxSubagents !== undefined && budgetObj.maxDelegates === undefined) {
+        mergedBudget.maxDelegates = budgetObj.maxSubagents;
+      }
+      next.budget = mergedBudget;
+    } else if (typeof flags.mode === "string" && flags.mode !== prevMode) {
+      const curMax = next.budget?.maxDelegates;
+      if (curMax === undefined || curMax === resolveDefaultMaxDelegates(prevMode)) {
+        next.budget = { ...(next.budget && typeof next.budget === "object" ? next.budget : {}), maxDelegates: resolveDefaultMaxDelegates(next.mode) };
+      }
     }
 
     const fallbacks = Array.isArray(flags.fallback) ? flags.fallback : typeof flags.fallback === "string" ? [flags.fallback] : [];
@@ -1187,7 +1201,8 @@ function readEventsFromRun(runDir, maxEvents = 20) {
 }
 
 function findActiveRunsForRepo(repoPath, maxAgeMs = 24 * 60 * 60 * 1000) {
-  if (!repoPath || !fs.existsSync(RUNS_ROOT)) return [];
+  const runsRoot = getRunsRoot();
+  if (!repoPath || !fs.existsSync(runsRoot)) return [];
   const resolved = path.resolve(repoPath);
   const gitTop = resolveGitRoot(resolved);
   const keySet = new Set(repoKeyCandidates(resolved));
@@ -1199,7 +1214,7 @@ function findActiveRunsForRepo(repoPath, maxAgeMs = 24 * 60 * 60 * 1000) {
   const TERMINAL_STATUSES = new Set(["completed", "done", "failed"]);
 
   for (const key of keySet) {
-    const rDir = path.join(RUNS_ROOT, key);
+    const rDir = path.join(runsRoot, key);
     if (!fs.existsSync(rDir) || !fs.statSync(rDir).isDirectory()) continue;
     for (const slug of fs.readdirSync(rDir)) {
       const runDir = path.join(rDir, slug);
@@ -1252,7 +1267,8 @@ function cmdListRuns(args) {
   const maxWidth = Math.max(36, Number(flags["max-width"]) || 88);
   const limit = Math.max(1, Math.min(200, Number(flags.limit) || 40));
 
-  if (!fs.existsSync(RUNS_ROOT)) {
+  const runsRoot = getRunsRoot();
+  if (!fs.existsSync(runsRoot)) {
     const hudLines = wantHud ? renderCliHudSnapshot({ state: null, maxWidth }) : undefined;
     console.log(
       JSON.stringify(
@@ -1276,9 +1292,9 @@ function cmdListRuns(args) {
     const gitTop = resolveGitRoot(resolved);
     const keySet = new Set(repoKeyCandidates(resolved));
     if (gitTop) repoKeyCandidates(gitTop).forEach((k) => keySet.add(k));
-    repoDirs = [...keySet].map((k) => path.join(RUNS_ROOT, k));
+    repoDirs = [...keySet].map((k) => path.join(runsRoot, k));
   } else {
-    repoDirs = fs.readdirSync(RUNS_ROOT).map((d) => path.join(RUNS_ROOT, d));
+    repoDirs = fs.readdirSync(runsRoot).map((d) => path.join(runsRoot, d));
   }
 
   const runs = [];
@@ -1587,8 +1603,9 @@ function cmdRecall(args) {
   const decisions = [];
   let supersededDecisionCount = 0;
   const seenBusDirs = new Set();
+  const runsRoot = getRunsRoot();
   for (const key of repoKeyCandidates(repoRoot)) {
-    const rDir = path.join(RUNS_ROOT, key);
+    const rDir = path.join(runsRoot, key);
     if (!fs.existsSync(rDir)) continue;
     for (const slug of fs.readdirSync(rDir)) {
       const runDir = path.join(rDir, slug);
@@ -1848,10 +1865,11 @@ function cmdWorktreeCreate(args) {
 
   const cleanSlug = sanitizeSlug(slug);
   const cleanLane = sanitizeSlug(lane);
+  const runsRoot = getRunsRoot();
   const targetBusDir =
     typeof flags.bus === "string" && flags.bus.trim()
       ? path.resolve(flags.bus.trim())
-      : path.join(resolveRepoRunDir(RUNS_ROOT, absRepo), cleanSlug);
+      : path.join(resolveRepoRunDir(runsRoot, absRepo), cleanSlug);
   const delegateId =
     typeof flags["delegate-id"] === "string" && flags["delegate-id"].trim()
       ? flags["delegate-id"].trim()
@@ -1867,7 +1885,7 @@ function cmdWorktreeCreate(args) {
     }
   }
 
-  const wtRoot = path.join(resolveRepoRunDir(RUNS_ROOT, absRepo), cleanSlug, "worktrees");
+  const wtRoot = resolveRealPath(path.join(resolveRepoRunDir(runsRoot, absRepo), cleanSlug, "worktrees"));
   const wtPath = path.join(wtRoot, cleanLane);
   fs.mkdirSync(wtRoot, { recursive: true });
 
@@ -1944,15 +1962,27 @@ function isSquashMergedByPatchId(absRepo, baseRef, branchRef) {
   try {
     const mergeBase = execFileSync("git", ["-C", absRepo, "merge-base", baseRef, branchRef], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
     if (!mergeBase) return false;
-    const branchDiff = execFileSync("git", ["-C", absRepo, "diff", `${mergeBase}..${branchRef}`], { encoding: "utf8", maxBuffer: 10 * 1024 * 1024 });
+    const branchDiff = execFileSync("git", ["-C", absRepo, "diff", "--no-color", `${mergeBase}..${branchRef}`], { encoding: "utf8", maxBuffer: 10 * 1024 * 1024 });
     if (!branchDiff.trim()) return true;
     const targetPatchId = (spawnSync("git", ["patch-id", "--stable"], { input: branchDiff, encoding: "utf8" }).stdout || "").trim().split(/\s+/)[0];
     if (!targetPatchId) return false;
 
-    const logShas = execFileSync("git", ["-C", absRepo, "rev-list", "--max-count=50", `${mergeBase}..${baseRef}`], { encoding: "utf8" }).trim().split(/\r?\n/).filter(Boolean);
-    for (const sha of logShas) {
-      const commitDiff = execFileSync("git", ["-C", absRepo, "show", "--format=", sha], { encoding: "utf8", maxBuffer: 10 * 1024 * 1024 });
-      const pid = (spawnSync("git", ["patch-id", "--stable"], { input: commitDiff, encoding: "utf8" }).stdout || "").trim().split(/\s+/)[0];
+    const logRes = spawnSync(
+      "git",
+      ["-C", absRepo, "log", "-p", "--no-color", "--format=commit %H", "-n", "50", `${mergeBase}..${baseRef}`],
+      { encoding: "utf8", maxBuffer: 50 * 1024 * 1024 },
+    );
+    if (logRes.status !== 0 || !logRes.stdout) return false;
+
+    const patchRes = spawnSync("git", ["patch-id", "--stable"], {
+      input: logRes.stdout,
+      encoding: "utf8",
+      maxBuffer: 10 * 1024 * 1024,
+    });
+    if (patchRes.status !== 0 || !patchRes.stdout) return false;
+
+    for (const line of patchRes.stdout.split(/\r?\n/)) {
+      const pid = line.trim().split(/\s+/)[0];
       if (pid && pid === targetPatchId) return true;
     }
     return false;
@@ -2123,6 +2153,27 @@ function writeSandboxMarker(sandboxDir, repoRoot) {
   );
 }
 
+function mountSandboxNodeModules(repoRoot, sandboxDir) {
+  const src = path.join(repoRoot, "node_modules");
+  const dst = path.join(sandboxDir, "node_modules");
+  if (!fs.existsSync(src)) return false;
+  try {
+    if (!fs.statSync(src).isDirectory()) return false;
+  } catch {
+    return false;
+  }
+  try {
+    fs.lstatSync(dst);
+    return false;
+  } catch {}
+  try {
+    fs.symlinkSync(src, dst, process.platform === "win32" ? "junction" : "dir");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function cmdSandboxExport(args) {
   const { flags, positional } = parseCommandFlags("sandbox-export", args);
   if (flags.help) { usage(); return; }
@@ -2132,6 +2183,7 @@ function cmdSandboxExport(args) {
     process.exit(1);
   }
   const workingTree = Boolean(flags["working-tree"]);
+  const mountNodeModules = Boolean(flags["mount-node-modules"]);
   const ALLOWED_PREFIXES = new Set(["rev", "mut", "probe", "sim", "retro", "verify"]);
   const rawPrefix = typeof flags.prefix === "string" ? flags.prefix.trim().toLowerCase() : "mut";
   const prefix = ALLOWED_PREFIXES.has(rawPrefix) ? rawPrefix : "mut";
@@ -2151,10 +2203,12 @@ function cmdSandboxExport(args) {
     const sandboxDir = fs.mkdtempSync(path.join(os.tmpdir(), `zee-${prefix}-`));
     try {
       copyDirectoryTreeSkippingHeavy(repoRoot, sandboxDir);
+      const mountedNodeModules = mountNodeModules ? mountSandboxNodeModules(repoRoot, sandboxDir) : false;
       writeSandboxMarker(sandboxDir, repoRoot);
-      console.log(JSON.stringify({ ok: true, sandboxDir, mode: "working-tree", nonGit: true, ref: "WORKING_TREE", sha: null }, null, 2));
+      console.log(JSON.stringify({ ok: true, sandboxDir, mode: "working-tree", nonGit: true, ref: "WORKING_TREE", sha: null, mountedNodeModules }, null, 2));
       return;
     } catch (e) {
+      unmountNodeModulesLink(sandboxDir);
       fs.rmSync(sandboxDir, { recursive: true, force: true });
       console.error(JSON.stringify({ ok: false, error: `sandbox-export 失败：${e.message}` }));
       process.exit(1);
@@ -2233,12 +2287,17 @@ function cmdSandboxExport(args) {
       }
       const untrackedRaw = execFileSync("git", ["-C", repoRoot, "ls-files", "--others", "--exclude-standard", "-z"], { encoding: "utf8" });
       for (const rel of untrackedRaw.split("\0").filter(Boolean)) {
+        if (mountNodeModules && (rel === "node_modules" || rel.startsWith("node_modules/") || rel.startsWith("node_modules\\"))) {
+          continue;
+        }
         copyRelFileOrLink(repoRoot, sandboxDir, rel);
       }
     }
+    const mountedNodeModules = mountNodeModules ? mountSandboxNodeModules(repoRoot, sandboxDir) : false;
     writeSandboxMarker(sandboxDir, repoRoot);
-    console.log(JSON.stringify({ ok: true, sandboxDir, mode: workingTree ? "working-tree" : "sha", ref: workingTree ? "WORKING_TREE" : targetRef, sha: resolvedSha }, null, 2));
+    console.log(JSON.stringify({ ok: true, sandboxDir, mode: workingTree ? "working-tree" : "sha", ref: workingTree ? "WORKING_TREE" : targetRef, sha: resolvedSha, mountedNodeModules }, null, 2));
   } catch (e) {
+    unmountNodeModulesLink(sandboxDir);
     fs.rmSync(sandboxDir, { recursive: true, force: true });
     console.error(JSON.stringify({ ok: false, error: `sandbox-export 失败：${e.message}` }));
     process.exit(1);
@@ -2269,6 +2328,7 @@ function cmdSandboxClean(args) {
   if (relCwd === "" || (!relCwd.startsWith("..") && !path.isAbsolute(relCwd))) {
     try { process.chdir(os.tmpdir()); } catch {}
   }
+  unmountNodeModulesLink(sandboxDir);
   fs.rmSync(sandboxDir, { recursive: true, force: true });
   console.log(JSON.stringify({ ok: true, removed: true, sandboxDir }, null, 2));
 }
@@ -2812,7 +2872,10 @@ function getSlotFromConfig(cfg, rawRole, harness) {
   const roles = cfg?.roles || {};
   if (r === "scout" || r === "fast") return { slotName: "scout", slot: roles.scout, source: "roles" };
   if (r === "architect" || r === "architect.primary") return { slotName: "architect.primary", slot: roles.architect?.primary, source: "roles" };
-  if (r === "judge") return { slotName: "judge", slot: roles.judge || (Array.isArray(roles.reviewers) ? roles.reviewers[0] : null), source: "roles" };
+  if (r === "judge") {
+    const judgePrimary = Array.isArray(roles.judge) ? roles.judge[0] || null : roles.judge;
+    return { slotName: "judge", slot: judgePrimary || (Array.isArray(roles.reviewers) ? roles.reviewers[0] : null), source: "roles" };
+  }
   if (r === "ui" || r === "ui.standard") return { slotName: "ui.standard", slot: roles.ui?.standard, source: "roles" };
   if (r === "ui.heavy") return { slotName: "ui.heavy", slot: roles.ui?.heavy, source: "roles" };
   if (r === "coder" || r === "coder.standard" || r === "workhorse") return { slotName: "coder.standard", slot: roles.coder?.standard, source: "roles" };
@@ -2918,8 +2981,15 @@ function prepareBriefForResolvedModel({ targetBusDir, role, repoRoot, unitId }) 
   });
   const artDir = path.join(targetBusDir, "artifacts");
   fs.mkdirSync(artDir, { recursive: true });
-  const briefFile = path.join(artDir, `role-brief-${sanitizeSlug(role)}.md`);
-  fs.writeFileSync(briefFile, `${text}\n`, "utf8");
+  const unitSuffix = unitId ? `-${sanitizeSlug(unitId)}` : "";
+  const briefFile = path.join(artDir, `role-brief-${sanitizeSlug(role)}${unitSuffix}.md`);
+  const tmpFile = `${briefFile}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
+  try {
+    fs.writeFileSync(tmpFile, `${text}\n`, "utf8");
+    fs.renameSync(tmpFile, briefFile);
+  } finally {
+    try { fs.rmSync(tmpFile, { force: true }); } catch {}
+  }
   return { briefFile, expectedReturn };
 }
 
@@ -2976,7 +3046,10 @@ function cmdResolveModel(args) {
   }
 
   const finalizeAndPrint = (payload, standalone = false) => {
-    const briefInfo = targetBusDir ? prepareBriefForResolvedModel({ targetBusDir, role, repoRoot: explicitRepo, unitId }) : null;
+    const briefInfo =
+      targetBusDir && !isDryRun
+        ? prepareBriefForResolvedModel({ targetBusDir, role, repoRoot: explicitRepo, unitId })
+        : null;
     let postBudget = null;
     if (hasBusState && !isDryRun && !ignoreBudget) {
       recordDispatchInState(targetBusDir, delegateId);
@@ -3086,11 +3159,19 @@ function cmdResolveModel(args) {
   const initialFam = getCandidateFamily(activeSpec, activeBinding);
   const initialSameFamilyConflict = Boolean(needsCrossFamily && !allowSingleFamily && initialFam && initialFam === authorFam);
 
+  const healthNow = Date.now();
+  let cachedProviderHealth = null;
+  const checkModelCooldown = (provider, model) => {
+    if (ignoreCooldown || !model || isParentAlias(model)) return { active: false };
+    if (!cachedProviderHealth) cachedProviderHealth = readProviderHealth(undefined, healthNow);
+    return getModelCooldown(provider, model, healthNow, undefined, cachedProviderHealth);
+  };
+
   const initialCd =
     !ignoreCooldown && !isParentAlias(initialModelRef)
       ? (() => {
           const mId = activeBinding?.model || activeSpec?.modelHint || activeSpec?.swarmModel;
-          return mId ? getModelCooldown(activeBinding?.providerInstanceId, mId) : { active: false };
+          return checkModelCooldown(activeBinding?.providerInstanceId, mId);
         })()
       : { active: false };
 
@@ -3114,6 +3195,42 @@ function cmdResolveModel(args) {
         if (extraSlot.backup) candidateSpecs.push({ spec: extraSlot.backup, bind: extractBindingPair(extraSlot.backup, harness) });
       }
     }
+    if (source === "roles" && cfg?.roles && typeof cfg.roles === "object") {
+      const pushRoleSlotCandidates = (entry) => {
+        if (!entry || typeof entry !== "object" || entry === slot) return;
+        const prefSpec = entry.prefer || entry;
+        const prefBind = extractBindingPair(prefSpec, harness) || extractBindingPair(entry, harness)?.prefer || extractBindingPair(entry, harness);
+        if (prefSpec) candidateSpecs.push({ spec: prefSpec, bind: prefBind });
+        if (entry.backup) {
+          candidateSpecs.push({
+            spec: entry.backup,
+            bind: extractBindingPair(entry.backup, harness) || extractBindingPair(entry, harness)?.backup,
+          });
+        }
+      };
+      if (role === "reviewer" || role === "adversary" || role.startsWith("reviewer.")) {
+        if (Array.isArray(cfg.roles.reviewers)) {
+          for (const rev of cfg.roles.reviewers) pushRoleSlotCandidates(rev);
+        }
+      } else if (role === "judge") {
+        if (Array.isArray(cfg.roles.judge)) {
+          for (const j of cfg.roles.judge) pushRoleSlotCandidates(j);
+        } else if (cfg.roles.judge) {
+          pushRoleSlotCandidates(cfg.roles.judge);
+        }
+        if (Array.isArray(cfg.roles.reviewers)) {
+          for (const rev of cfg.roles.reviewers) pushRoleSlotCandidates(rev);
+        }
+      } else if (role === "coder" || role === "coder.standard" || role === "workhorse") {
+        pushRoleSlotCandidates(cfg.roles.coder?.heavy);
+      } else if (role === "coder.heavy") {
+        pushRoleSlotCandidates(cfg.roles.coder?.standard);
+      } else if (role === "ui" || role === "ui.standard") {
+        pushRoleSlotCandidates(cfg.roles.ui?.heavy);
+      } else if (role === "ui.heavy") {
+        pushRoleSlotCandidates(cfg.roles.ui?.standard);
+      }
+    }
     let switched = false;
     for (const cand of candidateSpecs) {
       const bSpec = cand.spec;
@@ -3122,7 +3239,7 @@ function cmdResolveModel(args) {
       if (!bModelId) continue;
       const bFam = getCandidateFamily(bSpec, bBind);
       if (needsCrossFamily && !allowSingleFamily && bFam && bFam === authorFam) continue;
-      const bCd = !ignoreCooldown && !isParentAlias(bModelId) ? getModelCooldown(bBind?.providerInstanceId, bModelId) : { active: false };
+      const bCd = checkModelCooldown(bBind?.providerInstanceId, bModelId);
       if (bCd.active) continue;
       if (initialCd.active) {
         cooldownFallback = { skippedKey: initialCd.key, reason: initialCd.entry?.reason || "cooldown", remainingSec: initialCd.remainingSec };
@@ -4066,10 +4183,11 @@ function cmdDoctor(args) {
     }
   }
 
+  const runsRoot = getRunsRoot();
   let busWritable = false;
   try {
-    fs.mkdirSync(RUNS_ROOT, { recursive: true });
-    const p = path.join(RUNS_ROOT, `.probe-${process.pid}`);
+    fs.mkdirSync(runsRoot, { recursive: true });
+    const p = path.join(runsRoot, `.probe-${process.pid}`);
     fs.writeFileSync(p, "ok\n", "utf8");
     fs.unlinkSync(p);
     busWritable = true;
@@ -4077,6 +4195,9 @@ function cmdDoctor(args) {
 
   let repoStatus = null;
   let projectProfile = null;
+  let topActiveRuns = [];
+  let topSystemicFindings = [];
+  let topHudLines = null;
   if (targetRepo) {
     if (!fs.existsSync(targetRepo)) {
       errors.push(`目标仓库路径不存在：${targetRepo}`);
@@ -4126,7 +4247,7 @@ function cmdDoctor(args) {
         );
       }
       const rawActiveRuns = findActiveRunsForRepo(targetRepo, 24 * 60 * 60 * 1000);
-      const activeRuns = rawActiveRuns.slice(0, 3).map(({ state: st, busDir }) => ({
+      topActiveRuns = rawActiveRuns.slice(0, 3).map(({ state: st, busDir }) => ({
         slug: st.slug || path.basename(busDir),
         status: st.status || "unknown",
         mode: st.mode || "standard",
@@ -4137,9 +4258,9 @@ function cmdDoctor(args) {
         allRemainingBlocked: Boolean(st.allRemainingBlocked),
         unitsCount: Array.isArray(st.units) ? st.units.length : 0,
       }));
-      const systemicFindings = collectSystemicFindingsForRepo(targetRepo, 5);
+      topSystemicFindings = collectSystemicFindingsForRepo(targetRepo, 5);
       const hudSourceRun = rawActiveRuns[0] || null;
-      const hudLines = wantHud
+      topHudLines = wantHud
         ? renderCliHudSnapshot({
             state: hudSourceRun ? hudSourceRun.state : null,
             decisions: hudSourceRun ? readDecisionsFromRun(hudSourceRun.busDir, hudSourceRun.state?.slug || "run") : [],
@@ -4150,28 +4271,16 @@ function cmdDoctor(args) {
 
       repoStatus = {
         repoRoot: targetRepo,
-        isGitRepo: projectProfile.isGitRepo,
         projectJson,
         verifyCtl: Boolean(verifyCtlPath),
-        verifyCtlPath,
         verifySkill,
-        verifyFeaturesMap: projectProfile.verifyFeaturesMap,
         hasHeadCommit: projectProfile.hasHeadCommit,
-        dirtyFilesCount: projectProfile.dirtyFilesCount,
-        activeRuns,
-        systemicFindings,
       };
-      if (hudLines) {
-        repoStatus.hudLines = hudLines;
-      }
     }
   }
 
   const cooldowns = listActiveCooldowns();
   const ok = errors.length === 0 && busWritable;
-  const topActiveRuns = repoStatus?.activeRuns || [];
-  const topSystemicFindings = repoStatus?.systemicFindings || [];
-  let topHudLines = repoStatus?.hudLines || null;
   if (wantHud && !topHudLines) {
     topHudLines = renderCliHudSnapshot({ state: null, maxWidth });
   }
@@ -4185,7 +4294,7 @@ function cmdDoctor(args) {
     configuredHarnesses,
     activeHarnessConfigured,
     busWritable,
-    runsRoot: RUNS_ROOT,
+    runsRoot,
     errors,
     warnings,
     repoStatus,

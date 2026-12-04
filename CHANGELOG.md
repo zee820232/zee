@@ -29,6 +29,13 @@
   - `update-state` 内置 `dependsOn` 悬空/环硬拦截、同波次 `files[]` 重叠告警、`readyParallelBatch` 与 `allRemainingBlocked` 计算（全阻塞时 AGY `Stop` 立即转 `handoff`）；`doctor --repo` 输出 24h `activeRuns` 与高频 `systemicFindings`；Pi 监听 `session_compact` 注入 `nextTurn` 总线胶囊。
 - **[P1-3] 全链路写前敏感信息脱敏 `redactSensitiveText`、`<busDir>/events.jsonl` 与跨宿主 CLI HUD（`repo-utils.mjs`, `provider-health.mjs`, `hud-render.mjs`, `zee-tool.mjs`, `pi-extension/index.ts`）**：
   - 在 `decisions.tsv`、`state.json`、`provider-health.json`、`partial-*.md` 与 `<busDir>/events.jsonl` 写盘前统一强制脱敏密钥与凭证；`init-run` 记录 `runId`、`zeeVersion` 与 `skillsDigest`；`list-runs --hud` 与 `doctor --repo --hud` 输出与 Pi `/zee-hud` 同构的终端面板。
+- **破坏命令检测补漏（`guard-core.mjs`, `worker-guard.ts`）**：跨家族审查实测发现的漏拦与误拦，全部先写红灯测试再修：
+  - 拦截删除会话目录或仓库根（`rm -rf ./*`、`rm -rf "$PWD"`、`cd .. && rm -rf <仓库>`），`rm -rf ./dist` 这类子目录清理照常放行；
+  - 识别 `command`/`exec`/`nohup`/`time`/`nice`/`timeout` 包装前缀，`find -delete` / `-exec rm`（带 `-name`、`-mtime` 等收窄条件时放行），以及 `echo`/`printf … | xargs rm -rf`；
+  - 展开双引号内的 `$()`、未加引号 heredoc 正文里的命令替换、喂给 shell 的 heredoc 与 here-string；喂给数据库客户端的 heredoc 正文检查 `DROP DATABASE`；
+  - `git push --mirror` 视为强推；Windows 下 `/c/…`、`/cygdrive/c/…` 路径按盘符路径判断；
+  - 修复误拦：`psql -c "SELECT 1" | grep "DROP DATABASE prod"` 不再拦截（DROP 文本须在数据库客户端本身或其上游）；
+  - 残留风险：解释器内的删除（`node -e`、`python -c`）和经变量间接引用的目标仍不在检测范围；这层守卫只防误操作，不是沙箱。
 
 ### Added — 专项技能与 HUD 扩展能力
 - 从 `cursor/plugins/pstack`（commit `4d5593e`）移植 3 个专项技能，全部只能显式调用：

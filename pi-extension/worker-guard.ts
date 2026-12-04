@@ -18,7 +18,6 @@ import {
 	isReadOnlyRoleWriteAllowed,
 	isWithinDir,
 	splitShellSegments,
-	stripHeredocBodies,
 	tokenizeShell,
 } from "./lib-bridge.ts";
 
@@ -355,7 +354,8 @@ export function detectProtectedPathBashWrite(
 ): { protected: true; ruleId: string; relPath: string } | null {
 	const trimmed = String(command || "").trim();
 	if (!trimmed) return null;
-	const allCmds = getAllNestedCommands(stripHeredocBodies(trimmed), 5);
+	// getAllNestedCommands 会展开喂给 shell 的 heredoc 正文，其余 heredoc 正文按数据丢弃
+	const allCmds = getAllNestedCommands(trimmed, 5);
 	for (const cmd of allCmds) {
 		for (const seg of splitShellSegments(cmd)) {
 			const candidates = collectCandidateWriteTargetsFromSegment(seg, cwd);

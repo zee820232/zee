@@ -584,7 +584,7 @@ export function splitShellSegments(command, { keepPipes = false } = {}) {
   return segments;
 }
 
-function extractCommandSubstitutions(command) {
+function extractCommandSubstitutions(command, { quotesAreLiteral = false } = {}) {
   const subs = [];
   let quote = null;
   let escaping = false;
@@ -620,11 +620,12 @@ function extractCommandSubstitutions(command) {
       }
       continue;
     }
-    if (quote === '"') {
-      if (ch === '"') quote = null;
+    // 双引号内的 $( ) 仍会执行，只有单引号内才是字面量；quotesAreLiteral 用于未加引号的 heredoc 正文
+    if (quote === '"' && ch === '"') {
+      quote = null;
       continue;
     }
-    if (ch === "'" || ch === '"') {
+    if (!quote && !quotesAreLiteral && (ch === "'" || ch === '"')) {
       quote = ch;
       continue;
     }
@@ -658,6 +659,13 @@ function extractCommandSubstitutions(command) {
 
 const SUDO_VALUE_OPTS = new Set(["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U"]);
 const ENV_VALUE_OPTS = new Set(["-u", "-C", "-S", "--unset", "--chdir", "--split-string"]);
+const WRAPPER_VALUE_OPTS = new Map([
+  ["exec", new Set(["-a"])],
+  ["nohup", new Set()],
+  ["time", new Set(["-f", "--format", "-o", "--output"])],
+  ["nice", new Set(["-n", "--adjustment"])],
+  ["timeout", new Set(["-s", "--signal", "-k", "--kill-after"])],
+]);
 
 function stripLeadingEnvAssignments(tokens) {
   let idx = 0;
@@ -693,117 +701,241 @@ function stripLeadingEnvAssignments(tokens) {
       }
       continue;
     }
+    // 只改变执行方式、不改变被执行命令的包装前缀
+    if (tokens[idx] === "command" || tokens[idx] === "builtin") {
+      idx += 1;
+      while (idx < tokens.length && tokens[idx].startsWith("-")) {
+        const opt = tokens[idx];
+        idx += 1;
+        // command -v / -V 只查询命令位置，不执行
+        if (opt === "-v" || opt === "-V") return [];
+        if (opt === "--") break;
+      }
+      continue;
+    }
+    const wrapperValueOpts = WRAPPER_VALUE_OPTS.get(tokens[idx]);
+    if (wrapperValueOpts) {
+      const isTimeout = tokens[idx] === "timeout";
+      idx += 1;
+      while (idx < tokens.length && tokens[idx].startsWith("-")) {
+        if (tokens[idx] === "--") { idx += 1; break; }
+        idx += wrapperValueOpts.has(tokens[idx]) ? 2 : 1;
+      }
+      // timeout 的第一个位置参数是时长
+      if (isTimeout && idx < tokens.length) idx += 1;
+      continue;
+    }
     break;
   }
   return tokens.slice(idx);
 }
 
-export function getAllNestedCommands(command, maxDepth = 5) {
-  const results = [String(command || "")];
-  if (maxDepth <= 0 || !command) return results;
+const SHELL_NAMES = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
+const SHELL_VALUE_OPTS = new Set(["-o", "+o", "-O", "+O", "--rcfile", "--init-file"]);
+const REDIRECT_OP_RE = /^\d*(?:<<<|<<-?|<>|<&|>&|>>|&>>|&>|<|>)/;
 
-  for (const sub of extractCommandSubstitutions(command)) {
-    results.push(...getAllNestedCommands(sub, maxDepth - 1));
-  }
-
-  for (const seg of splitShellSegments(command)) {
-    const tokens = stripLeadingEnvAssignments(tokenizeShell(seg));
-    if (tokens.length < 2) continue;
-    const verb = exeBasename(tokens[0]);
-
-    if (["sh", "bash", "zsh", "dash", "ksh"].includes(verb)) {
-      let j = 1;
-      while (j < tokens.length) {
-        const opt = tokens[j];
-        if (opt === "--") break;
-        if (opt === "-c" || (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(opt) && !opt.startsWith("--"))) {
-          if (j + 1 < tokens.length) results.push(...getAllNestedCommands(tokens[j + 1], maxDepth - 1));
-          break;
-        }
-        if ((opt === "-o" || opt === "+o") && j + 1 < tokens.length) { j += 2; continue; }
-        if (opt.startsWith("-") || opt.startsWith("+")) { j += 1; continue; }
-        break;
-      }
-    } else if (verb === "eval") {
-      results.push(...getAllNestedCommands(tokens.slice(1).join(" "), maxDepth - 1));
-    } else if (verb === "cmd") {
-      let j = 1;
-      while (j < tokens.length) {
-        const optLow = tokens[j].toLowerCase();
-        if (optLow === "/c" || optLow === "/k") {
-          const payload = tokens.slice(j + 1).join(" ").trim();
-          if (payload) results.push(...getAllNestedCommands(payload, maxDepth - 1));
-          break;
-        }
-        if (optLow.startsWith("/")) { j += 1; continue; }
-        break;
-      }
-    } else if (verb === "powershell" || verb === "pwsh") {
-      let j = 1;
-      while (j < tokens.length) {
-        const optLow = tokens[j].toLowerCase();
-        if (optLow === "-c" || optLow === "-command" || optLow === "/c" || optLow === "/command") {
-          const payload = tokens.slice(j + 1).join(" ").trim();
-          if (payload) results.push(...getAllNestedCommands(payload, maxDepth - 1));
-          break;
-        }
-        if (["-executionpolicy", "-ep", "-windowstyle", "-w", "-workingdirectory", "-wd"].includes(optLow)) {
-          j += 2;
-          continue;
-        }
-        if (optLow.startsWith("-") || optLow.startsWith("/")) { j += 1; continue; }
-        break;
-      }
+// shell 是否从标准输入读取脚本：没有 -c、没有脚本文件参数，或显式给出 -s / -
+function readsScriptFromStdin(tokens) {
+  if (tokens.length === 0 || !SHELL_NAMES.has(exeBasename(tokens[0]))) return false;
+  let endOfOpts = false;
+  for (let j = 1; j < tokens.length; j++) {
+    const t = tokens[j];
+    const redirect = t.match(REDIRECT_OP_RE);
+    if (redirect) {
+      if (redirect[0].length === t.length) j += 1;
+      continue;
     }
+    if (t === "-") return true;
+    if (!endOfOpts && (t.startsWith("-") || t.startsWith("+"))) {
+      if (t === "--") endOfOpts = true;
+      else if (SHELL_VALUE_OPTS.has(t)) j += 1;
+      else if (/^-[a-zA-Z]+$/.test(t) && t.includes("c")) return false;
+      else if (/^-[a-zA-Z]+$/.test(t) && t.includes("s")) return true;
+      continue;
+    }
+    return false;
   }
-  return results;
+  return true;
 }
 
-export function stripHeredocBodies(command) {
+// 扫描一行里的 heredoc 操作符；跳过 <<< here-string、(( )) 算术与引号内文本。
+// 双引号里的 $( ) 是新的命令上下文：git commit -m "$(cat <<'EOF' ...)" 的 heredoc 同样要识别
+function scanHeredocOperators(line) {
+  const ops = [];
+  const stack = [];
+  let escaping = false;
+  for (let j = 0; j < line.length; j++) {
+    const ch = line[j];
+    const ctx = stack[stack.length - 1];
+    if (escaping) { escaping = false; continue; }
+    if (ctx === "'") { if (ch === "'") stack.pop(); continue; }
+    if (ch === "\\" && isShellEscapeTarget(line[j + 1])) { escaping = true; continue; }
+    const opensSubst = ch === "$" && line[j + 1] === "(" && line[j + 2] !== "(";
+    if (ctx === '"') {
+      if (ch === '"') stack.pop();
+      else if (opensSubst) { stack.push("$("); j += 1; }
+      continue;
+    }
+    if (ch === "'" || ch === '"') { stack.push(ch); continue; }
+    if (opensSubst) { stack.push("$("); j += 1; continue; }
+    // $( ) 里的普通圆括号要配对，避免提前退出命令替换
+    if ((ctx === "$(" || ctx === "(") && ch === "(") { stack.push("("); continue; }
+    if ((ctx === "$(" || ctx === "(") && ch === ")") { stack.pop(); continue; }
+    if (ch === "(" && line[j + 1] === "(") {
+      const close = line.indexOf("))", j + 2);
+      if (close >= 0) { j = close + 1; continue; }
+    }
+    if (ch !== "<" || line[j + 1] !== "<") continue;
+    if (line[j + 2] === "<") { j += 2; continue; }
+    let k = j + 2;
+    const stripTabs = line[k] === "-";
+    if (stripTabs) k += 1;
+    while (k < line.length && (line[k] === " " || line[k] === "\t")) k += 1;
+    const m = line.slice(k).match(/^(?:'([^']+)'|"([^"]+)"|\\([A-Za-z0-9_.-]+)|([A-Za-z0-9_.-]+))/);
+    if (m) {
+      ops.push({ delim: m[1] || m[2] || m[3] || m[4], stripTabs, quoted: m[4] === undefined });
+      j = k + m[0].length - 1;
+    }
+  }
+  return ops;
+}
+
+// heredoc 接收方：所在阶段或同一管道的下游是从标准输入读脚本的 shell → "shell"，是数据库客户端 → "db"
+function resolveHeredocReceivers(line, expected) {
+  const receivers = [];
+  for (const pipeline of splitShellSegments(line, { keepPipes: true })) {
+    const stages = splitShellSegments(pipeline).map((stage) => ({
+      count: scanHeredocOperators(stage).length,
+      tokens: stripLeadingEnvAssignments(tokenizeShell(stage)),
+    }));
+    stages.forEach((stage, idx) => {
+      if (stage.count === 0) return;
+      let kind = "other";
+      for (const consumer of stages.slice(idx)) {
+        if (readsScriptFromStdin(consumer.tokens)) { kind = "shell"; break; }
+        if (segmentInvokesDbClient(consumer.tokens)) { kind = "db"; break; }
+      }
+      for (let k = 0; k < stage.count; k++) receivers.push(kind);
+    });
+  }
+  return receivers.length === expected ? receivers : [];
+}
+
+// 解析 heredoc：stripped 是去掉正文后的命令文本；heredocs 记录正文、分隔符是否加引号与接收方
+export function parseHeredocs(command) {
   const lines = String(command || "").split(/\r?\n/);
   const out = [];
+  const heredocs = [];
   let i = 0;
-
   while (i < lines.length) {
     const line = lines[i];
     out.push(line);
-
-    let quote = null;
-    let escaping = false;
-    const delims = [];
-    for (let j = 0; j < line.length; j++) {
-      const ch = line[j];
-      if (escaping) { escaping = false; continue; }
-      if (quote === "'") { if (ch === "'") quote = null; continue; }
-      if (quote === '"') {
-        if (ch === "\\" && isShellEscapeTarget(line[j + 1])) escaping = true;
-        else if (ch === '"') quote = null;
-        continue;
+    i += 1;
+    const ops = scanHeredocOperators(line);
+    if (ops.length === 0) continue;
+    const receivers = resolveHeredocReceivers(line, ops.length);
+    ops.forEach((op, idx) => {
+      const body = [];
+      while (i < lines.length) {
+        const candidate = op.stripTabs ? lines[i].replace(/^\t+/, "") : lines[i];
+        i += 1;
+        if (candidate === op.delim) break;
+        body.push(candidate);
       }
-      if (ch === "\\" && isShellEscapeTarget(line[j + 1])) { escaping = true; continue; }
-      if (ch === "'" || ch === '"') { quote = ch; continue; }
-      if (ch === "<" && line[j + 1] === "<" && line[j + 2] !== "<") {
-        let k = j + 2;
-        const stripTabs = line[k] === "-";
-        if (stripTabs) k += 1;
-        while (k < line.length && (line[k] === " " || line[k] === "\t")) k += 1;
-        const m = line.slice(k).match(/^(?:'([^']+)'|"([^"]+)"|\\([A-Za-z0-9_.-]+)|([A-Za-z0-9_.-]+))/);
-        if (m) {
-          delims.push({ delim: m[1] || m[2] || m[3] || m[4], stripTabs });
-          j = k + m[0].length - 1;
+      heredocs.push({ quoted: op.quoted, receiver: receivers[idx] || "other", body: body.join("\n") });
+    });
+  }
+  return { stripped: out.join("\n"), heredocs };
+}
+
+export function stripHeredocBodies(command) {
+  return parseHeredocs(command).stripped;
+}
+
+// 收集命令实际会执行的全部命令文本：命令替换、shell -c / eval / cmd /c / powershell -c 载荷、
+// 喂给 shell 的 heredoc 与 here-string；喂给数据库客户端的 heredoc 正文单独放进 sqlBodies
+export function collectExecutedCommands(command, maxDepth = 5) {
+  const commands = [];
+  const sqlBodies = [];
+  const visit = (cmd, depth) => {
+    const { stripped, heredocs } = parseHeredocs(cmd);
+    commands.push(stripped);
+    for (const doc of heredocs) {
+      if (doc.receiver === "db") sqlBodies.push(doc.body);
+    }
+    if (depth <= 0 || !stripped) return;
+    for (const doc of heredocs) {
+      if (doc.receiver === "shell") visit(doc.body, depth - 1);
+      // 分隔符未加引号时，正文会先做命令替换；正文里的引号只是字面量
+      if (!doc.quoted) {
+        for (const sub of extractCommandSubstitutions(doc.body, { quotesAreLiteral: true })) visit(sub, depth - 1);
+      }
+    }
+    for (const sub of extractCommandSubstitutions(stripped)) visit(sub, depth - 1);
+    for (const seg of splitShellSegments(stripped)) {
+      const tokens = stripLeadingEnvAssignments(tokenizeShell(seg));
+      if (tokens.length < 2) continue;
+      const verb = exeBasename(tokens[0]);
+
+      if (SHELL_NAMES.has(verb)) {
+        let j = 1;
+        while (j < tokens.length) {
+          const opt = tokens[j];
+          if (opt === "--") break;
+          if (opt === "-c" || (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(opt) && !opt.startsWith("--"))) {
+            if (j + 1 < tokens.length) visit(tokens[j + 1], depth - 1);
+            break;
+          }
+          if ((opt === "-o" || opt === "+o") && j + 1 < tokens.length) { j += 2; continue; }
+          if (opt.startsWith("-") || opt.startsWith("+")) { j += 1; continue; }
+          break;
+        }
+        // here-string 喂给 shell：bash <<< "cmd"
+        if (readsScriptFromStdin(tokens)) {
+          for (let k = 1; k < tokens.length; k++) {
+            if (tokens[k] === "<<<" && k + 1 < tokens.length) visit(tokens[k + 1], depth - 1);
+            else if (tokens[k].startsWith("<<<") && tokens[k].length > 3) visit(tokens[k].slice(3), depth - 1);
+          }
+        }
+      } else if (verb === "eval") {
+        visit(tokens.slice(1).join(" "), depth - 1);
+      } else if (verb === "cmd") {
+        let j = 1;
+        while (j < tokens.length) {
+          const optLow = tokens[j].toLowerCase();
+          if (optLow === "/c" || optLow === "/k") {
+            const payload = tokens.slice(j + 1).join(" ").trim();
+            if (payload) visit(payload, depth - 1);
+            break;
+          }
+          if (optLow.startsWith("/")) { j += 1; continue; }
+          break;
+        }
+      } else if (verb === "powershell" || verb === "pwsh") {
+        let j = 1;
+        while (j < tokens.length) {
+          const optLow = tokens[j].toLowerCase();
+          if (optLow === "-c" || optLow === "-command" || optLow === "/c" || optLow === "/command") {
+            const payload = tokens.slice(j + 1).join(" ").trim();
+            if (payload) visit(payload, depth - 1);
+            break;
+          }
+          if (["-executionpolicy", "-ep", "-windowstyle", "-w", "-workingdirectory", "-wd"].includes(optLow)) {
+            j += 2;
+            continue;
+          }
+          if (optLow.startsWith("-") || optLow.startsWith("/")) { j += 1; continue; }
+          break;
         }
       }
     }
-    i += 1;
-    for (const { delim, stripTabs } of delims) {
-      while (i < lines.length) {
-        const candidate = stripTabs ? lines[i].replace(/^\t+/, "") : lines[i];
-        i += 1;
-        if (candidate === delim) break;
-      }
-    }
-  }
-  return out.join("\n");
+  };
+  visit(String(command || ""), maxDepth);
+  return { commands, sqlBodies };
+}
+
+export function getAllNestedCommands(command, maxDepth = 5) {
+  return collectExecutedCommands(command, maxDepth).commands;
 }
 
 function isWindowsProtectedLiteral(clean) {
@@ -824,21 +956,56 @@ function isWindowsProtectedLiteral(clean) {
   return false;
 }
 
-function isProtectedTarget(arg, cwd) {
+// 末段是纯通配（*、*/、.*、**）时，删除目标视为其父目录：rm -rf ./* 等于清空当前目录
+const GLOB_ONLY_SEGMENT_RE = /^[*?.]*\*[*?.]*$/;
+
+function resolveDeleteCandidate(target) {
+  const trimmed = target.replace(/[\\/]+$/, "");
+  const lastSep = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  if (!GLOB_ONLY_SEGMENT_RE.test(trimmed.slice(lastSep + 1))) return target;
+  const parent = lastSep < 0 ? "." : trimmed.slice(0, lastSep) || "/";
+  return /^[a-zA-Z]:$/.test(parent) ? `${parent}/` : parent;
+}
+
+// shell 语境的路径：$PWD / ${PWD}、裸 $HOME，以及 Windows 上 Git Bash / Cygwin 的 /c/... 盘符写法
+function normalizeShellPath(rawPath, cwd) {
+  let cleaned = String(rawPath || "").trim();
+  const base = cwd || process.cwd();
+  const pwd = cleaned.match(/^(?:\$PWD|\$\{PWD\})(?=$|[\\/])/);
+  if (pwd) cleaned = base + cleaned.slice(pwd[0].length);
+  else if (cleaned === "$HOME" || cleaned === "${HOME}") cleaned = os.homedir();
+  if (process.platform === "win32") {
+    const drive = cleaned.match(/^\/(?:cygdrive\/)?([a-zA-Z])(?=$|\/)/);
+    if (drive) cleaned = `${drive[1].toUpperCase()}:/${cleaned.slice(drive[0].length).replace(/^\/+/, "")}`;
+  }
+  return normalizeToolPath(cleaned, base);
+}
+
+// 递归删除的项目级保护根：会话目录与它所在的 git 仓库根（目标是它们本身或祖先目录即命中）
+function computeGuardRoots(cwd) {
+  const roots = [path.resolve(cwd)];
+  const gitRoot = resolveGitRoot(cwd);
+  if (gitRoot) roots.push(gitRoot);
+  return roots;
+}
+
+function isProtectedTarget(arg, cwd, guardRoots = []) {
   const clean = String(arg || "").trim();
   if (!clean) return false;
   if (PROTECTED_PATHS.has(clean)) return true;
   if (isWindowsProtectedLiteral(clean)) return true;
   if ((clean.endsWith("/*") || clean.endsWith("\\*")) && PROTECTED_PATHS.has(clean.slice(0, -2))) return true;
-  const candidate = clean.endsWith("/*") || clean.endsWith("\\*") ? clean.slice(0, -2) || "/" : clean;
+  const candidate = resolveDeleteCandidate(clean);
+  if (PROTECTED_PATHS.has(candidate)) return true;
   try {
-    const resolved = normalizeToolPath(candidate, cwd || process.cwd());
+    const resolved = normalizeShellPath(candidate, cwd || process.cwd());
     if (resolved === "/" || pathsEqual(resolved, path.resolve(os.homedir()))) return true;
     const parsed = path.parse(resolved);
     if (parsed.root && pathsEqual(resolved, parsed.root)) return true;
     if (process.platform === "win32" && isWindowsProtectedLiteral(resolved)) return true;
     const PROTECTED_ABS = ["/etc", "/usr", "/bin", "/sbin", "/var", "/lib", "/boot", "/dev", "/home", "/root", "/System", "/Applications"];
-    return PROTECTED_ABS.some((p) => resolved === p || pathsEqual(resolved, path.resolve(p)));
+    if (PROTECTED_ABS.some((p) => resolved === p || pathsEqual(resolved, path.resolve(p)))) return true;
+    return guardRoots.some((root) => isWithinDir(root, resolved));
   } catch {
     return false;
   }
@@ -855,95 +1022,175 @@ function getCurrentGitBranch(cwd) {
   }
 }
 
+const FIND_NARROWING_PREDICATES = new Set([
+  "-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex", "-lname", "-ilname",
+  "-empty", "-mtime", "-mmin", "-atime", "-amin", "-ctime", "-cmin", "-used", "-size", "-user", "-group",
+  "-nouser", "-nogroup", "-uid", "-gid", "-perm", "-links", "-inum", "-samefile",
+]);
+const FIND_EXEC_ACTIONS = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
+const FIND_EXEC_DELETE_VERBS = new Set(["rm", "rmdir", "unlink", "shred"]);
+const XARGS_VALUE_OPTS = new Set([
+  "-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a",
+  "--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-lines", "--max-chars", "--eof", "--replace",
+]);
+
+function parseRmInvocation(tokens) {
+  let hasR = false;
+  let hasF = false;
+  let hasNoPreserve = false;
+  const targets = [];
+  let endOfOpts = false;
+  for (let i = 1; i < tokens.length; i++) {
+    const arg = tokens[i];
+    const low = arg.toLowerCase();
+    if (arg === "--") { endOfOpts = true; continue; }
+    if (!endOfOpts && arg.startsWith("-")) {
+      if (low === "--no-preserve-root") hasNoPreserve = true;
+      else if (low === "--recursive" || low === "-recurse" || low === "-rec") hasR = true;
+      else if (low === "--force" || low === "-force" || low === "-fo") hasF = true;
+      else if (low === "-path" || low === "-literalpath") {
+        if (i + 1 < tokens.length) { targets.push(tokens[i + 1]); i += 1; }
+      } else if (!arg.startsWith("--") && /^-[a-zA-Z]+$/.test(arg)) {
+        if (/[rR]/.test(arg)) hasR = true;
+        if (/[fF]/.test(arg)) hasF = true;
+      }
+    } else {
+      targets.push(arg);
+    }
+  }
+  return { hasR, hasF, hasNoPreserve, targets };
+}
+
+function matchDeleteCommand(verb, tokens, guarded) {
+  if (verb === "rm" || verb === "remove-item" || verb === "ri") {
+    const { hasR, hasF, hasNoPreserve, targets } = parseRmInvocation(tokens);
+    if (hasNoPreserve) return "检测到 rm --no-preserve-root 极端破坏性删除命令";
+    if (hasR && hasF && targets.some(guarded)) {
+      return `检测到针对系统保护目录、盘符根、家目录或项目根的递归强制删除命令 (${verb})`;
+    }
+    return null;
+  }
+
+  if (verb === "rd" || verb === "rmdir") {
+    let hasS = false;
+    const targets = [];
+    for (let i = 1; i < tokens.length; i++) {
+      const arg = tokens[i];
+      const low = arg.toLowerCase();
+      if (low === "/s" || low === "-r" || low === "--recursive" || low === "-recurse" || low === "-rec") hasS = true;
+      else if (low === "-path" || low === "-literalpath") {
+        if (i + 1 < tokens.length) { targets.push(tokens[i + 1]); i += 1; }
+      } else if (low.startsWith("/") && low.length <= 3) continue;
+      else if (low.startsWith("-")) {
+        if (!arg.startsWith("--") && /^-[a-zA-Z]+$/.test(arg) && /[rR]/.test(arg)) hasS = true;
+        continue;
+      } else targets.push(arg);
+    }
+    if (hasS && targets.some(guarded)) {
+      return `检测到针对系统保护目录、盘符根、家目录或项目根的递归删除命令 (${verb})`;
+    }
+    return null;
+  }
+
+  if (verb === "del" || verb === "erase") {
+    let hasS = false;
+    let hasF = false;
+    const targets = [];
+    for (let i = 1; i < tokens.length; i++) {
+      const arg = tokens[i];
+      const low = arg.toLowerCase();
+      if (low === "/s" || low === "--recursive" || low === "-recurse" || low === "-rec") hasS = true;
+      else if (low === "/f" || low === "/q" || low === "--force" || low === "-force" || low === "-fo") hasF = true;
+      else if (low === "-path" || low === "-literalpath") {
+        if (i + 1 < tokens.length) { targets.push(tokens[i + 1]); i += 1; }
+      } else if (low.startsWith("/") && low.length <= 3) continue;
+      else if (low.startsWith("-")) {
+        if (!arg.startsWith("--") && /^-[a-zA-Z]+$/.test(arg)) {
+          if (/[rR]/.test(arg)) hasS = true;
+          if (/[fF]/.test(arg)) hasF = true;
+        }
+      } else targets.push(arg);
+    }
+    if (hasS && hasF && targets.some(guarded)) {
+      return `检测到针对系统保护目录、盘符根、家目录或项目根的强制递归删除命令 (${verb})`;
+    }
+  }
+  return null;
+}
+
+// find 批量删除：-delete 或 -exec rm 等；带 -name/-path/-empty 等收窄条件时视为有针对性的清理而放行
+function matchFindDelete(tokens, guarded) {
+  let i = 1;
+  while (i < tokens.length) {
+    const t = tokens[i];
+    if (t === "-H" || t === "-L" || t === "-P" || /^-O\d*$/.test(t)) { i += 1; continue; }
+    if (t === "-D" && i + 1 < tokens.length) { i += 2; continue; }
+    break;
+  }
+  const starts = [];
+  while (i < tokens.length && !/^[-(!),]/.test(tokens[i])) { starts.push(tokens[i]); i += 1; }
+  let deletes = false;
+  let narrowed = false;
+  for (let j = i; j < tokens.length; j++) {
+    const t = tokens[j];
+    if (t === "-delete") deletes = true;
+    else if (FIND_EXEC_ACTIONS.has(t) && FIND_EXEC_DELETE_VERBS.has(exeBasename(tokens[j + 1] || ""))) deletes = true;
+    else if ((FIND_NARROWING_PREDICATES.has(t) || t.startsWith("-newer")) && tokens[j - 1] !== "!" && tokens[j - 1] !== "-not") {
+      narrowed = true;
+    }
+  }
+  if (!deletes || narrowed) return null;
+  return (starts.length > 0 ? starts : ["."]).some(guarded)
+    ? "检测到针对系统保护目录、家目录或项目根的 find 批量删除命令 (find -delete / -exec rm)"
+    : null;
+}
+
+// xargs 把上游输出追加为删除目标；上游是 echo / printf 字面参数时可以静态判断
+function matchXargsDelete(tokens, upstreamStages, guarded) {
+  let i = 1;
+  while (i < tokens.length && tokens[i].startsWith("-")) i += XARGS_VALUE_OPTS.has(tokens[i]) ? 2 : 1;
+  const inner = stripLeadingEnvAssignments(tokens.slice(i));
+  const verb = exeBasename(inner[0] || "");
+  if (verb !== "rm" && verb !== "remove-item" && verb !== "ri") return null;
+  const { hasR, hasF, hasNoPreserve, targets } = parseRmInvocation(inner);
+  if (hasNoPreserve) return "检测到 rm --no-preserve-root 极端破坏性删除命令";
+  if (!hasR || !hasF) return null;
+  const piped = [];
+  for (const stage of upstreamStages) {
+    const upstreamVerb = exeBasename(stage[0] || "");
+    if (upstreamVerb === "echo") piped.push(...stage.slice(1).filter((a) => !/^-[neE]+$/.test(a)));
+    else if (upstreamVerb === "printf") piped.push(...stage.slice(2));
+  }
+  return [...targets, ...piped].some(guarded)
+    ? `检测到经 xargs 对系统保护目录、家目录或项目根执行递归强制删除 (${verb})`
+    : null;
+}
+
 function checkRootDeletion(allCmds, cwd) {
   const effectiveCwd = cwd || process.cwd();
+  let guardRoots = null;
   for (const cmd of allCmds) {
     let virtualCwd = effectiveCwd;
-    for (const seg of splitShellSegments(cmd)) {
-      const tokens = stripLeadingEnvAssignments(tokenizeShell(seg));
-      if (tokens.length === 0) continue;
-      const verb = exeBasename(tokens[0]);
-      if (verb === "cd" || verb === "set-location" || verb === "sl") {
-        const dirArg = tokens[1] && !tokens[1].startsWith("-") ? tokens[1] : os.homedir();
-        if (dirArg !== "-") virtualCwd = normalizeToolPath(dirArg, virtualCwd);
-        continue;
-      }
-
-      if (verb === "rm" || verb === "remove-item" || verb === "ri") {
-        let hasR = false;
-        let hasF = false;
-        let hasNoPreserve = false;
-        const targets = [];
-        let endOfOpts = false;
-
-        for (let i = 1; i < tokens.length; i++) {
-          const arg = tokens[i];
-          const low = arg.toLowerCase();
-          if (arg === "--") { endOfOpts = true; continue; }
-          if (!endOfOpts && arg.startsWith("-")) {
-            if (low === "--no-preserve-root") hasNoPreserve = true;
-            else if (low === "--recursive" || low === "-recurse" || low === "-rec") hasR = true;
-            else if (low === "--force" || low === "-force" || low === "-fo") hasF = true;
-            else if (low === "-path" || low === "-literalpath") {
-              if (i + 1 < tokens.length) { targets.push(tokens[i + 1]); i += 1; }
-            } else if (!arg.startsWith("--") && /^-[a-zA-Z]+$/.test(arg)) {
-              if (/[rR]/.test(arg)) hasR = true;
-              if (/[fF]/.test(arg)) hasF = true;
-            }
-          } else {
-            targets.push(arg);
-          }
+    const guarded = (target) => {
+      if (!guardRoots) guardRoots = computeGuardRoots(effectiveCwd);
+      return isProtectedTarget(target, virtualCwd, guardRoots);
+    };
+    for (const pipeline of splitShellSegments(cmd, { keepPipes: true })) {
+      const stages = splitShellSegments(pipeline).map((seg) => stripLeadingEnvAssignments(tokenizeShell(seg)));
+      for (let s = 0; s < stages.length; s++) {
+        const tokens = stages[s];
+        if (tokens.length === 0) continue;
+        const verb = exeBasename(tokens[0]);
+        if (verb === "cd" || verb === "set-location" || verb === "sl") {
+          const dirArg = tokens[1] && !tokens[1].startsWith("-") ? tokens[1] : os.homedir();
+          if (dirArg !== "-") virtualCwd = normalizeShellPath(dirArg, virtualCwd);
+          continue;
         }
-        if (hasNoPreserve) return "检测到 rm --no-preserve-root 极端破坏性删除命令";
-        if (hasR && hasF && targets.some((t) => isProtectedTarget(t, virtualCwd))) {
-          return `检测到针对系统保护目录、盘符根或家目录的递归强制删除命令 (${verb})`;
-        }
-        continue;
-      }
-
-      if (verb === "rd" || verb === "rmdir") {
-        let hasS = false;
-        const targets = [];
-        for (let i = 1; i < tokens.length; i++) {
-          const arg = tokens[i];
-          const low = arg.toLowerCase();
-          if (low === "/s" || low === "-r" || low === "--recursive" || low === "-recurse" || low === "-rec") hasS = true;
-          else if (low === "-path" || low === "-literalpath") {
-            if (i + 1 < tokens.length) { targets.push(tokens[i + 1]); i += 1; }
-          } else if (low.startsWith("/") && low.length <= 3) continue;
-          else if (low.startsWith("-")) {
-            if (!arg.startsWith("--") && /^-[a-zA-Z]+$/.test(arg) && /[rR]/.test(arg)) hasS = true;
-            continue;
-          } else targets.push(arg);
-        }
-        if (hasS && targets.some((t) => isProtectedTarget(t, virtualCwd))) {
-          return `检测到针对系统保护目录或盘符根的递归删除命令 (${verb})`;
-        }
-        continue;
-      }
-
-      if (verb === "del" || verb === "erase") {
-        let hasS = false;
-        let hasF = false;
-        const targets = [];
-        for (let i = 1; i < tokens.length; i++) {
-          const arg = tokens[i];
-          const low = arg.toLowerCase();
-          if (low === "/s" || low === "--recursive" || low === "-recurse" || low === "-rec") hasS = true;
-          else if (low === "/f" || low === "/q" || low === "--force" || low === "-force" || low === "-fo") hasF = true;
-          else if (low === "-path" || low === "-literalpath") {
-            if (i + 1 < tokens.length) { targets.push(tokens[i + 1]); i += 1; }
-          } else if (low.startsWith("/") && low.length <= 3) continue;
-          else if (low.startsWith("-")) {
-            if (!arg.startsWith("--") && /^-[a-zA-Z]+$/.test(arg)) {
-              if (/[rR]/.test(arg)) hasS = true;
-              if (/[fF]/.test(arg)) hasF = true;
-            }
-          } else targets.push(arg);
-        }
-        if (hasS && hasF && targets.some((t) => isProtectedTarget(t, virtualCwd))) {
-          return `检测到针对系统保护目录、盘符根或家目录的强制递归删除命令 (${verb})`;
-        }
+        const hit =
+          matchDeleteCommand(verb, tokens, guarded) ||
+          (verb === "find" ? matchFindDelete(tokens, guarded) : null) ||
+          (verb === "xargs" ? matchXargsDelete(tokens, stages.slice(0, s), guarded) : null);
+        if (hit) return hit;
       }
     }
   }
@@ -976,6 +1223,7 @@ function checkTrunkForcePush(allCmds, cwd) {
 
       let isForce = false;
       let isAllOrMirror = false;
+      let isMirror = false;
       const positionals = [];
       const pushArgs = tokens.slice(subIdx + 1);
       for (let i = 0; i < pushArgs.length; i++) {
@@ -987,6 +1235,7 @@ function checkTrunkForcePush(allCmds, cwd) {
           isForce = true;
         } else if (a === "--all" || a === "--mirror") {
           isAllOrMirror = true;
+          if (a === "--mirror") isMirror = true;
         } else if (GIT_PUSH_VALUE_OPTS.has(a)) {
           i += 1;
         } else if (!a.startsWith("-")) {
@@ -995,6 +1244,8 @@ function checkTrunkForcePush(allCmds, cwd) {
       }
       const refspecs = positionals.slice(1);
       if (refspecs.some((s) => s.startsWith("+"))) isForce = true;
+      // --mirror 本身就会强制覆盖并删除远端多余分支，不需要 --force
+      if (isMirror) return "检测到镜像推送 (git push --mirror)，会强制覆盖或删除远端全部分支";
       if (!isForce) continue;
 
       if (isAllOrMirror) {
@@ -1031,15 +1282,17 @@ function segmentInvokesDbClient(tokens) {
   return false;
 }
 
-function checkDropDatabase(allCmds) {
+function checkDropDatabase(allCmds, sqlBodies = []) {
+  const reason = "检测到通过数据库客户端执行 DROP DATABASE 破坏性删库命令";
+  if (sqlBodies.some((body) => DROP_DB_RE.test(body))) return reason;
   for (const cmd of allCmds) {
     for (const pipeline of splitShellSegments(cmd, { keepPipes: true })) {
       if (!DROP_DB_RE.test(pipeline)) continue;
+      // DROP 文本须出现在数据库客户端自身或其上游阶段；下游的 grep 等只是读取客户端输出
+      let dropUpstream = false;
       for (const stage of splitShellSegments(pipeline)) {
-        const tokens = stripLeadingEnvAssignments(tokenizeShell(stage));
-        if (segmentInvokesDbClient(tokens)) {
-          return "检测到通过数据库客户端执行 DROP DATABASE 破坏性删库命令";
-        }
+        if (DROP_DB_RE.test(stage)) dropUpstream = true;
+        if (dropUpstream && segmentInvokesDbClient(stripLeadingEnvAssignments(tokenizeShell(stage)))) return reason;
       }
     }
   }
@@ -1049,12 +1302,12 @@ function checkDropDatabase(allCmds) {
 export function evaluateDestructiveCommand(command, cwd) {
   const trimmed = String(command || "").trim();
   if (!trimmed) return null;
-  const allCmds = getAllNestedCommands(stripHeredocBodies(trimmed), 5);
+  const { commands: allCmds, sqlBodies } = collectExecutedCommands(trimmed, 5);
   const rootDel = checkRootDeletion(allCmds, cwd);
   if (rootDel) return { level: "destructive", reason: rootDel };
   const forcePush = checkTrunkForcePush(allCmds, cwd);
   if (forcePush) return { level: "destructive", reason: forcePush };
-  const dropDb = checkDropDatabase(allCmds);
+  const dropDb = checkDropDatabase(allCmds, sqlBodies);
   if (dropDb) return { level: "destructive", reason: dropDb };
   return null;
 }
@@ -1159,7 +1412,7 @@ export function checkProjectDenyCommands(command, cwd) {
   const denies = Array.isArray(cfg.denyCommands) ? cfg.denyCommands : [];
   if (denies.length === 0) return null;
 
-  const allCmds = getAllNestedCommands(stripHeredocBodies(String(command || "")), 5);
+  const allCmds = getAllNestedCommands(String(command || ""), 5);
   const segments = [];
   for (const c of allCmds) {
     for (const seg of splitShellSegments(c)) {

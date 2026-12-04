@@ -162,6 +162,75 @@ test("evaluateDestructiveCommand 识别 POSIX 与 Windows 高危删除、嵌套 
   }
 });
 
+test("evaluateDestructiveCommand 拦截项目根、包装前缀、find、双引号替换、heredoc 正文与 mirror 推送，且防误拦", () => {
+  const repo = makeTempRepo();
+  try {
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repo });
+    fs.mkdirSync(path.join(repo, "dist"), { recursive: true });
+    const sub = path.join(repo, "packages", "web");
+    fs.mkdirSync(sub, { recursive: true });
+    const repoSlash = repo.replace(/\\/g, "/");
+    const mustBlock = [
+      "rm -rf ./*",
+      "rm -rf *",
+      "rm -rf .",
+      `rm -rf "${repoSlash}"`,
+      `cd .. && rm -rf ${path.basename(repo)}`,
+      'rm -rf "$PWD"',
+      "rm -rf ${PWD}/*",
+      'command rm -rf "$HOME"',
+      "exec rm -rf ~",
+      "nohup rm -rf ~",
+      "time rm -rf ~",
+      "nice -n 5 rm -rf ~",
+      "timeout -s KILL 30 rm -rf ~",
+      'find "$HOME" -delete',
+      "find ~ -exec rm -rf {} +",
+      "find . -delete",
+      "find / -mindepth 1 -delete",
+      'echo "$(rm -rf "$HOME")"',
+      'cat <<EOF\n$(rm -rf "$HOME")\nEOF',
+      "cat <<EOF > note.md\n'`rm -rf ~`'\nEOF",
+      "bash <<'EOF'\nrm -rf \"$HOME\"\nEOF",
+      "cat <<'EOF' | sudo bash -s\nrm -rf ~\nEOF",
+      "psql <<'SQL'\nDROP DATABASE prod;\nSQL",
+      "git push --mirror origin",
+    ];
+    if (process.platform === "win32") mustBlock.push("rm -rf /c/", "rm -rf /c/Windows", "rm -rf /cygdrive/c/Users");
+    for (const cmd of mustBlock) assert.ok(evaluateDestructiveCommand(cmd, repo), `必须拦截: ${cmd}`);
+    assert.ok(evaluateDestructiveCommand("rm -rf ./*", sub), "会话目录本身也受保护");
+    assert.ok(evaluateDestructiveCommand("rm -rf ../..", sub), "会话目录的祖先（仓库根）受保护");
+
+    const mustAllow = [
+      "rm -rf ./dist",
+      "rm -rf dist/*",
+      "rm -rf node_modules",
+      "rm -rf ../other-worktree",
+      "cd dist && rm -rf ./*",
+      "find . -name '*.pyc' -delete",
+      "find . -type d -empty -delete",
+      "find ~ -name '*.tmp' -delete",
+      "git push --all origin",
+      "command -v rm",
+      "echo '$(rm -rf ~)'",
+      "cat <<EOF > note.md\nrm -rf ~ 只是文本\nEOF",
+      "cat <<'EOF'\n$(rm -rf ~)\nEOF",
+      "bash scripts/build.sh <<EOF\nrm -rf ~\nEOF",
+      'psql -c "SELECT 1" | grep "DROP DATABASE prod"',
+    ];
+    for (const cmd of mustAllow) assert.equal(evaluateDestructiveCommand(cmd, repo), null, `不得误拦: ${cmd}`);
+
+    fs.mkdirSync(path.join(repo, ".agents"), { recursive: true });
+    fs.writeFileSync(path.join(repo, ".agents", "zee.project.json"), JSON.stringify({ denyCommands: ["npm publish"] }), "utf8");
+    assert.ok(checkProjectDenyCommands("bash <<'EOF'\nnpm publish\nEOF", repo));
+    assert.ok(checkProjectDenyCommands("timeout 60 npm publish", repo));
+    assert.ok(checkProjectDenyCommands('echo "$(npm publish)"', repo));
+    assert.equal(checkProjectDenyCommands("cat <<'EOF' > RELEASE.md\nnpm publish\nEOF", repo), null);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test("checkProjectDenyCommands 按词法边界拦截绝对路径与插旗绕过，且不误拦只读命令", () => {
   const repo = makeTempRepo();
   try {

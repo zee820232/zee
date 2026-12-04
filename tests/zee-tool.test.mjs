@@ -122,6 +122,57 @@ test("worktree-create 重复覆盖含 node_modules junction 不崩溃，cleanup-
   }
 });
 
+test("cleanup-worktrees 与 worktree-create 覆盖不删除被忽略的本地数据与被配置隐藏的未跟踪文件", () => {
+  const repo = initGitRepo("zee-wt-unsaved-");
+  try {
+    fs.writeFileSync(path.join(repo, ".gitignore"), "local-data/\n*.sqlite\ndist/\n", "utf8");
+    execFileSync("git", ["add", ".gitignore"], { cwd: repo });
+    execFileSync("git", ["commit", "-qm", "ignore"], { cwd: repo });
+    const create = (lane) => JSON.parse(runTool(["worktree-create", repo, "s-unsaved", lane, "HEAD"]).stdout).worktreePath;
+
+    // 1. 被忽略但不可再生的本地数据
+    const wtData = create("data");
+    const dataFile = path.join(wtData, "local-data", "db.sqlite");
+    fs.mkdirSync(path.dirname(dataFile), { recursive: true });
+    fs.writeFileSync(dataFile, "precious\n", "utf8");
+    // 2. 只有可再生的构建产物
+    const wtDist = create("dist");
+    fs.mkdirSync(path.join(wtDist, "dist"), { recursive: true });
+    fs.writeFileSync(path.join(wtDist, "dist", "bundle.js"), "built\n", "utf8");
+    // 3. 被 status.showUntrackedFiles=no 隐藏的未跟踪文件
+    const wtHidden = create("hidden");
+    const hiddenFile = path.join(wtHidden, "notes.txt");
+    fs.writeFileSync(hiddenFile, "draft\n", "utf8");
+    execFileSync("git", ["config", "status.showUntrackedFiles", "no"], { cwd: repo });
+
+    const cleaned = JSON.parse(runTool(["cleanup-worktrees", repo, "--prune-safe"]).stdout);
+    const info = (p) => cleaned.worktrees.find((w) => w.path === p);
+    assert.equal(fs.existsSync(dataFile), true, "被忽略的本地数据严禁被 --prune-safe 删除");
+    assert.equal(info(wtData)?.bucket, "keep_dirty");
+    assert.ok(info(wtData)?.ignoredFiles >= 1, "应报告被忽略的本地数据数量");
+    assert.equal(fs.existsSync(hiddenFile), true, "被配置隐藏的未跟踪文件严禁被 --prune-safe 删除");
+    assert.equal(info(wtHidden)?.bucket, "keep_dirty");
+    assert.equal(fs.existsSync(wtDist), false, "只有可再生构建产物的已合并 worktree 应被回收");
+
+    // 4. worktree-create 覆盖同一 lane 时同样拒绝
+    for (const [lane, file] of [["data", dataFile], ["hidden", hiddenFile]]) {
+      const res = runTool(["worktree-create", repo, "s-unsaved", lane, "HEAD"], { allowFail: true });
+      assert.notEqual(res.status, 0, `覆盖 lane ${lane} 必须被拒绝`);
+      assert.match(res.stderr, /拒绝覆盖/);
+      assert.equal(fs.existsSync(file), true);
+    }
+  } finally {
+    try {
+      const listed = execFileSync("git", ["-C", repo, "worktree", "list", "--porcelain"], { encoding: "utf8" });
+      for (const line of listed.split(/\r?\n/)) {
+        const wt = line.startsWith("worktree ") ? path.resolve(line.slice(9).trim()) : "";
+        if (wt && wt.toLowerCase() !== path.resolve(repo).toLowerCase()) fs.rmSync(wt, { recursive: true, force: true });
+      }
+    } catch {}
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test("sandbox-export 与 sandbox-clean 支持 .agents/zee.project.json、export-ignore、无 HEAD 空仓与非 Git 目录", () => {
   const repo = initGitRepo("zee-sbx-");
   const nonGitDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-nongit-"));

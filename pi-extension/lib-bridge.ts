@@ -104,6 +104,7 @@ export const {
 	appendBusEvent,
 	ensureNodeModulesMount,
 	killProcessTree,
+	listUnsavedWorktreeEntries,
 	redactSensitiveText,
 	repoKeyCandidates,
 	resolveGitRoot,

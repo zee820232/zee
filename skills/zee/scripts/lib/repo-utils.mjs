@@ -239,6 +239,66 @@ export function resolveSafeWorktreeBranch(absRepo, rawBranch) {
   return { branch: candidate, flattened };
 }
 
+// 被忽略但可以重新生成的内容：删除 worktree 时不算需要保留的数据
+const REGENERABLE_IGNORED_SEGMENTS = new Set([
+  "node_modules", "dist", "build", "out", "coverage", ".next", ".nuxt", ".svelte-kit", ".turbo", ".cache",
+  ".parcel-cache", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "target", ".gradle", ".venv", "venv",
+]);
+const REGENERABLE_IGNORED_FILE_RE = /(?:\.(?:log|tmp|pyc|pyo|tsbuildinfo)|^\.DS_Store|^Thumbs\.db)$/i;
+
+function isRegenerableIgnoredPath(relPath) {
+  const parts = relPath.replace(/\\/g, "/").split("/").filter(Boolean);
+  if (parts.some((p) => REGENERABLE_IGNORED_SEGMENTS.has(p))) return true;
+  return REGENERABLE_IGNORED_FILE_RE.test(parts[parts.length - 1] || "");
+}
+
+function isMountedNodeModules(wtPath, relPath) {
+  if (!/^node_modules\/?$/.test(relPath)) return false;
+  try {
+    return fs.lstatSync(path.join(wtPath, "node_modules")).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 删除或覆盖 worktree 前，列出会丢失的条目：
+ * - changed：已跟踪改动与未跟踪文件（不受 status.showUntrackedFiles 配置影响）；
+ * - ignored：被忽略且不可重新生成的文件（如 .env、本地数据库）。
+ * 返回 null 表示无法读取 git 状态且目录里有内容，调用方必须按"有未保存数据"处理。
+ */
+export function listUnsavedWorktreeEntries(wtPath) {
+  let raw;
+  try {
+    raw = execFileSync(
+      "git",
+      ["-C", wtPath, "-c", "core.quotepath=false", "status", "--porcelain", "--untracked-files=normal", "--ignored=matching"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+    );
+  } catch {
+    let names;
+    try {
+      names = fs.readdirSync(wtPath);
+    } catch {
+      return { changed: [], ignored: [] };
+    }
+    const leftovers = names.filter((name) => !isMountedNodeModules(wtPath, name));
+    return leftovers.length === 0 ? { changed: [], ignored: [] } : null;
+  }
+  const changed = [];
+  const ignored = [];
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const rel = line.slice(3).replace(/^"|"$/g, "");
+    if (line.startsWith("!! ")) {
+      if (!isRegenerableIgnoredPath(rel)) ignored.push(rel);
+    } else if (!(line.startsWith("?? ") && isMountedNodeModules(wtPath, rel))) {
+      changed.push(line);
+    }
+  }
+  return { changed, ignored };
+}
+
 export function unmountNodeModulesLink(wtPath) {
   if (!wtPath) return false;
   const nmLink = path.join(wtPath, "node_modules");

@@ -40,6 +40,7 @@
   - 只读/门禁角色（scout / architect / judge / verifier / reviewer）的终端写入（重定向、`cp`/`mv`/`rm`/`touch`/`sed -i`、PowerShell 写文件 cmdlet）与 `write` 工具同一规则：只允许写总线、运行根与 `/tmp/zee-*`；
   - 受保护门禁与 riskPaths 判断补上 `mv -t`、`cd`/`pushd`/`Set-Location` 之后的相对路径、PowerShell `New-Item`/`Rename-Item`/`Tee-Object`；
   - 拦截删除远端受保护主干分支（`git push --delete origin main`、`git push origin :main`）。
+- **worktree 清理不再丢本地数据（`repo-utils.mjs`, `zee-tool.mjs`, `index.ts`）**：新增 `listUnsavedWorktreeEntries`，`cleanup-worktrees --prune-safe`、`worktree-create` 与 Pi 覆盖同名 lane 时，把被忽略但不可重新生成的文件（如 `.env`、本地数据库）和被 `status.showUntrackedFiles=no` 隐藏的未跟踪文件算作未保存数据，分到 `keep_dirty` 或拒绝覆盖；`node_modules`、`dist`、`*.log` 等可重新生成的内容不阻塞回收；读不到 git 状态时一律保留。输出新增 `ignoredFiles`、`statusUnknown` 字段。
 
 ### Added — 专项技能与 HUD 扩展能力
 - 从 `cursor/plugins/pstack`（commit `4d5593e`）移植 3 个专项技能，全部只能显式调用：

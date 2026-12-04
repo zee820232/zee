@@ -49,6 +49,7 @@ import {
 	makeModelHealthKey,
 	mapRoleToSlotName,
 	recordModelCooldown,
+	listUnsavedWorktreeEntries,
 	redactSensitiveText,
 	repoKeyCandidates,
 	resolveDefaultMaxDelegates,
@@ -577,9 +578,10 @@ function prepareAtomicWorktree(spec: { repoRoot: string; slug: string; lane: str
 		if (isWorktreeActiveLocked(wtPath)) {
 			throw new Error(`worktree 正被活跃子代理占用，拒绝覆盖：${wtPath}`);
 		}
-		let dirty = "";
-		try { dirty = execFileSync("git", ["-C", wtPath, "status", "--porcelain"], { encoding: "utf8" }).trim(); } catch {}
-		if (dirty) throw new Error(`worktree 目录存在未提交改动，拒绝覆盖：${wtPath}`);
+		const unsaved = listUnsavedWorktreeEntries(wtPath);
+		if (!unsaved || unsaved.changed.length > 0 || unsaved.ignored.length > 0) {
+			throw new Error(`worktree 目录存在未提交改动或被忽略的本地数据，拒绝覆盖：${wtPath}`);
+		}
 		unmountNodeModulesLink(wtPath);
 		try { execFileSync("git", ["-C", absRepo, "worktree", "remove", "--force", wtPath], { stdio: "ignore" }); }
 		catch { fs.rmSync(wtPath, { recursive: true, force: true }); }
@@ -619,7 +621,7 @@ function removeWorktreeActiveLock(lockPath: string | undefined): void {
 export function readGitSnapshot(cwd: string): { isGit: boolean; head: string; statusLines: string[] } {
 	let statusLines: string[] = [];
 	try {
-		const statusRaw = execFileSync("git", ["-C", cwd, "-c", "core.quotepath=false", "status", "--porcelain"], {
+		const statusRaw = execFileSync("git", ["-C", cwd, "-c", "core.quotepath=false", "status", "--porcelain", "--untracked-files=normal"], {
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "ignore"],
 		});
@@ -2362,7 +2364,9 @@ export default function zeeExtension(pi: ExtensionAPI) {
 					details.worktreePreservedReason = "commits_present";
 				} else {
 					const shouldCleanup = params.worktree.autoCleanup ?? !params.worktree.branch;
-					if (shouldCleanup && (!curSnap.isGit || curSnap.statusLines.length === 0)) {
+					// 子代理的未提交改动（含被配置隐藏的未跟踪文件）必须保留；读不到状态时也保留
+					const unsaved = shouldCleanup ? listUnsavedWorktreeEntries(createdWorktreePath) : null;
+					if (unsaved && unsaved.changed.length === 0) {
 						unmountNodeModulesLink(createdWorktreePath);
 						try {
 							execFileSync("git", ["-C", path.resolve(params.worktree.repoRoot), "worktree", "remove", "--force", createdWorktreePath], { stdio: "ignore" });

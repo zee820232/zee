@@ -51,6 +51,7 @@ import {
   appendBusEvent,
   detectHostConversationId,
   ensureNodeModulesMount,
+  listUnsavedWorktreeEntries,
   redactSensitiveText,
   redactSensitiveValue,
   repoKeyCandidates,
@@ -1878,10 +1879,12 @@ function cmdWorktreeCreate(args) {
       console.error(JSON.stringify({ ok: false, error: `拒绝覆盖：目标 worktree 正被活跃子代理锁定：${wtPath}` }));
       process.exit(1);
     }
-    let st = "";
-    try { st = execFileSync("git", ["-C", wtPath, "status", "--porcelain"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch {}
-    if (st) {
-      console.error(JSON.stringify({ ok: false, error: `拒绝覆盖：目标 worktree 存在未提交改动：${wtPath}` }));
+    const unsaved = listUnsavedWorktreeEntries(wtPath);
+    if (!unsaved || unsaved.changed.length > 0 || unsaved.ignored.length > 0) {
+      const detail = unsaved
+        ? `未提交改动 ${unsaved.changed.length} 项，被忽略的本地数据 ${unsaved.ignored.length} 项`
+        : "无法读取 git 状态";
+      console.error(JSON.stringify({ ok: false, error: `拒绝覆盖：目标 worktree 存在未保存的数据（${detail}）：${wtPath}` }));
       process.exit(1);
     }
     unmountNodeModulesLink(wtPath);
@@ -2023,11 +2026,11 @@ function cmdCleanupWorktrees(args) {
     if (!rawWtPath) return;
     const wtPath = path.resolve(rawWtPath);
 
-    let dirtyFiles = 0;
-    try {
-      const st = execFileSync("git", ["-C", wtPath, "status", "--porcelain"], { encoding: "utf8" }).trim();
-      if (st) dirtyFiles = st.split(/\r?\n/).length;
-    } catch {}
+    // 未跟踪文件不受 status.showUntrackedFiles 影响；被忽略但不可重新生成的本地数据同样要保留
+    const unsaved = listUnsavedWorktreeEntries(wtPath);
+    const statusUnknown = unsaved === null;
+    const dirtyFiles = unsaved ? unsaved.changed.length : 0;
+    const ignoredFiles = unsaved ? unsaved.ignored.length : 0;
 
     let isMerged = false;
     let mergeMethod = null;
@@ -2050,7 +2053,7 @@ function cmdCleanupWorktrees(args) {
     let bucket = "primary";
     if (!isPrimary) {
       if (isActiveLocked) bucket = "active_hold";
-      else if (dirtyFiles > 0) bucket = "keep_dirty";
+      else if (dirtyFiles > 0 || ignoredFiles > 0 || statusUnknown) bucket = "keep_dirty";
       else if (isMerged) bucket = "safe_to_prune";
       else if (isDetached) bucket = "review_unmerged_detached";
       else bucket = "review_unmerged";
@@ -2068,7 +2071,8 @@ function cmdCleanupWorktrees(args) {
     }
 
     worktrees.push({
-      path: wtPath, branch, head: head?.slice(0, 10) || null, dirtyFiles,
+      path: wtPath, branch, head: head?.slice(0, 10) || null, dirtyFiles, ignoredFiles,
+      ...(statusUnknown ? { statusUnknown: true } : {}),
       mergedIntoBase: isMerged, mergedInto, mergeMethod, activeLocked: isActiveLocked, bucket, pruned: prunedNow,
     });
   });

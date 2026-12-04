@@ -29,18 +29,35 @@ function isPidAlive(pid) {
   }
 }
 
-function tryAtomicReclaim(lockPath) {
+function tryAtomicReclaim(lockPath, expectedRaw) {
   const reclaimPath = `${lockPath}.reclaim.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
   try {
     fs.renameSync(lockPath, reclaimPath);
-    try {
-      fs.rmSync(reclaimPath, { force: true });
-    } catch {}
-    return true;
   } catch (e) {
     return Boolean(e && e.code === "ENOENT");
   }
+  let freed = true;
+  if (expectedRaw !== undefined) {
+    let movedRaw = null;
+    try {
+      movedRaw = fs.readFileSync(reclaimPath, "utf8");
+    } catch {}
+    if (movedRaw !== null && movedRaw !== expectedRaw) {
+      // 读锁与改名之间锁已被他人重新持有：尽力放回原位
+      try {
+        fs.linkSync(reclaimPath, lockPath);
+      } catch {}
+      freed = false;
+    }
+  }
+  try {
+    fs.rmSync(reclaimPath, { force: true });
+  } catch {}
+  return freed;
 }
+
+// 持有者进程存活时，只有锁的年龄远超正常持锁时间才回收（防 PID 被系统复用后锁永久卡死）
+const LIVE_HOLDER_MIN_RECLAIM_MS = 5 * 60 * 1000;
 
 function tryReclaimStaleLock(lockPath, staleMs) {
   try {
@@ -48,10 +65,13 @@ function tryReclaimStaleLock(lockPath, staleMs) {
     const data = JSON.parse(raw);
     const ts = Number(data?.ts) || 0;
     const pid = Number(data?.pid);
-    const expired = ts > 0 && Date.now() - ts > staleMs;
-    const dead = pid > 0 && !isPidAlive(pid);
-    if (expired || dead) {
-      return tryAtomicReclaim(lockPath);
+    const ageMs = ts > 0 ? Date.now() - ts : 0;
+    const reclaim =
+      pid > 0
+        ? !isPidAlive(pid) || ageMs > Math.max(staleMs * 20, LIVE_HOLDER_MIN_RECLAIM_MS)
+        : ts > 0 && ageMs > staleMs;
+    if (reclaim) {
+      return tryAtomicReclaim(lockPath, raw);
     }
   } catch (e) {
     if (e && e.code === "ENOENT") return true;

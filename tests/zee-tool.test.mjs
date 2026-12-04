@@ -752,6 +752,36 @@ test("recommend-models 剥离 ANSI/警告行、对齐能力梯队与预算阶梯
   }
 });
 
+test("withFileLock 不回收持有者进程仍存活的锁，持有者退出后立即回收", async () => {
+  const lockDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-lock-live-"));
+  const target = path.join(lockDir, "state.json");
+  const lockPath = `${target}.lock`;
+  const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+  const writeLock = (data) => fs.writeFileSync(lockPath, JSON.stringify(data) + "\n", "utf8");
+  try {
+    // 1. 持有者存活、锁已超过 staleMs：不得抢锁
+    writeLock({ pid: holder.pid, ts: Date.now() - 60_000, token: "holder" });
+    assert.throws(() => withFileLock(target, () => "stolen", { timeoutMs: 300, staleMs: 1000 }), /获取文件锁超时/);
+    assert.equal(JSON.parse(fs.readFileSync(lockPath, "utf8")).token, "holder", "存活持有者的锁不得被回收");
+    // 2. 持有者存活但锁年龄远超上限（疑似 PID 被系统复用）：回收
+    writeLock({ pid: holder.pid, ts: Date.now() - 3_600_000, token: "holder" });
+    assert.equal(withFileLock(target, () => "reused", { timeoutMs: 300, staleMs: 1000 }), "reused");
+    // 3. 持有者已退出：立即回收
+    writeLock({ pid: holder.pid, ts: Date.now(), token: "holder" });
+    const exited = new Promise((resolve) => holder.once("exit", resolve));
+    holder.kill();
+    await exited;
+    assert.equal(withFileLock(target, () => "dead", { timeoutMs: 1000, staleMs: 60_000 }), "dead");
+    // 4. 旧格式锁（没有 pid）：仍按 staleMs 回收
+    writeLock({ ts: Date.now() - 5000 });
+    assert.equal(withFileLock(target, () => "legacy", { timeoutMs: 300, staleMs: 1000 }), "legacy");
+    assert.equal(fs.existsSync(lockPath), false);
+  } finally {
+    holder.kill();
+    fs.rmSync(lockDir, { recursive: true, force: true });
+  }
+});
+
 test("v5.2.0 基础设施加固：sanitizeSlug、UUID 锁防误删、update-state 锁不泄漏、init-run --ensure-git 与 finding 园艺队列", async () => {
   // 1. sanitizeSlug 防路径穿越、纯中文碰撞、尾点与 Windows 保留字
   assert.notEqual(sanitizeSlug(".."), "..");

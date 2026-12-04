@@ -47,6 +47,9 @@
 - **AGY Stop 钩子不再接管其他会话的夜间运行（`agy-guard.mjs`）**：请求没有 `conversationId` 时，原先会匹配任意会话的夜间运行，并可能把它改成 `handoff`。现在先用 `ANTIGRAVITY_CONVERSATION_ID` / `PI_SESSION_ID` / `T3CODE_THREAD_ID` 补上会话 ID；仍没有时只匹配未绑定会话的运行，与 Pi 端规则一致。PreToolUse 的无人值守判断同步。
 - **审查员简报写明作者与审查模型家族（`guard-core.mjs`, `index.ts`, `zee-tool.mjs`）**：`authorFamily` 原先只用于选模型和跨家族拦截，不进入审查员提示；审查员不知道自己是否跨家族，只能按角色卡保守地标 `[单家族降级]`。现在 reviewer / judge 简报加「跨家族审查上下文」段，写明作者家族、审查模型家族，以及报告首行要不要标 `[单家族降级]`；Pi `zee_subagent` 与 `resolve-model --bus` 生成的简报规则一致。
 - **worktree 锁判断统一（`repo-utils.mjs`）**：CLI 和 Pi 各有一份 `isWorktreeActiveLocked`，锁里没有 pid 时 CLI 视为占用（2h 内），Pi 视为空闲并可能覆盖目录。现在两端共用 `repo-utils.mjs` 的同一实现，按 CLI 规则处理。
+- **写入检测与删除检测共用同一套命令前缀与切目录解析（`guard-core.mjs`, `worker-guard.ts`）**：
+  - `worker-guard.ts` 原先自己剥前缀，只认 `VAR=`、`env`、`sudo`、`command`，`nohup`/`time`/`timeout`/`exec`/`nice` 开头的命令能改受保护门禁与 riskPaths；现在改用 `guard-core.mjs` 的 `stripLeadingEnvAssignments`；
+  - 删除检测原先只跟踪 `cd`/`Set-Location`/`sl`，`pushd .. && rm -rf <项目目录>` 放行，`pushd dist && rm -rf ./*` 反而误拦；现在两处共用新增的 `parseCdCommand`（`cd`/`pushd`/`chdir`/`Set-Location`/`Push-Location`，支持 `-Path:` 写法，`cd -`、`pushd -n` 保持当前目录）。
 
 ### Added — 专项技能与 HUD 扩展能力
 - 从 `cursor/plugins/pstack`（commit `4d5593e`）移植 3 个专项技能，全部只能显式调用：

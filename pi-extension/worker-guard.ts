@@ -18,7 +18,9 @@ import {
 	isReadOnlyRoleWriteAllowed,
 	isWithinDir,
 	normalizeShellPath,
+	parseCdCommand,
 	splitShellSegments,
+	stripLeadingEnvAssignments,
 	tokenizeShell,
 } from "./lib-bridge.ts";
 
@@ -48,28 +50,12 @@ const PS_VALUE_PARAMS = new Set([
 	"-delimiter", "-stream", "-credential", "-variable", "-erroraction", "-ea", "-warningaction", "-wa",
 	"-outvariable", "-ov", "-errorvariable", "-ev",
 ]);
-const CD_PROGS = new Set(["cd", "pushd", "chdir", "set-location", "sl", "push-location"]);
 const NULL_SINK_RE = /^(?:\/dev\/(?:null|stdin|stdout|stderr|tty|fd\/\d+)|nul|con|\$null)$/i;
 const INLINE_WRITE_RE =
 	/\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|rmSync|unlinkSync|unlink|renameSync|rename|truncateSync|truncate|write_text|write_bytes|os\.remove|os\.unlink|shutil\.(?:copy|move|rmtree)|Path\([^)]+\)\.unlink)\b|\bopen\s*\([^)]*['"][^'"]*[wax+][^'"]*['"]/i;
 
 function exeBasename(token: string): string {
 	return path.posix.basename(String(token || "").replace(/\\/g, "/")).toLowerCase().replace(/\.(?:exe|cmd|bat|ps1)$/i, "");
-}
-
-function stripLeadingEnv(tokens: string[]): string[] {
-	let idx = 0;
-	while (idx < tokens.length) {
-		const t = tokens[idx];
-		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) { idx += 1; continue; }
-		if (t === "env" || t === "sudo" || t === "command") {
-			idx += 1;
-			while (idx < tokens.length && (tokens[idx].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx]))) idx += 1;
-			continue;
-		}
-		break;
-	}
-	return tokens.slice(idx);
 }
 
 function normalizeCandidateTokenPath(raw: string): string {
@@ -133,7 +119,8 @@ function extractShellRedirectTargets(segment: string): string[] {
 
 function collectCandidateWriteTargetsFromSegment(segment: string, cwd?: string): string[] {
 	const targets: string[] = [...extractShellRedirectTargets(segment)];
-	const tokens = stripLeadingEnv(tokenizeShell(segment));
+	// 与删除检测共用同一套前缀剥离：VAR=、env、sudo、command、exec、nohup、time、nice、timeout
+	const tokens = stripLeadingEnvAssignments(tokenizeShell(segment));
 	if (tokens.length < 2) return targets;
 
 	const verb = exeBasename(tokens[0]);
@@ -417,10 +404,9 @@ function collectBashWriteTargets(command: string, cwd: string): { raw: string; a
 	for (const cmd of getAllNestedCommands(trimmed, 5)) {
 		let virtualCwd = cwd || process.cwd();
 		for (const seg of splitShellSegments(cmd)) {
-			const tokens = stripLeadingEnv(tokenizeShell(seg));
-			if (tokens.length > 0 && CD_PROGS.has(exeBasename(tokens[0]))) {
-				const dirArg = tokens.slice(1).find((t) => !t.startsWith("-")) ?? (tokens.length === 1 ? "~" : "");
-				if (dirArg) virtualCwd = resolveCandidatePath(dirArg, virtualCwd);
+			const cd = parseCdCommand(stripLeadingEnvAssignments(tokenizeShell(seg)));
+			if (cd) {
+				if (cd.dir) virtualCwd = resolveCandidatePath(cd.dir, virtualCwd);
 				continue;
 			}
 			for (const raw of collectCandidateWriteTargetsFromSegment(seg, virtualCwd)) {

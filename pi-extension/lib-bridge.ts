@@ -80,8 +80,10 @@ export const {
 	isWithinDir,
 	isWriteAllowedUnderGate,
 	normalizeShellPath,
+	parseCdCommand,
 	splitShellSegments,
 	stripHeredocBodies,
+	stripLeadingEnvAssignments,
 	tokenizeShell,
 	verifyWorkerReceipt,
 } = guardCoreMod;

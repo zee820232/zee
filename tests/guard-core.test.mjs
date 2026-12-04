@@ -891,3 +891,30 @@ test("isWorktreeActiveLocked：CLI 与 Pi 共用同一套锁判断", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("evaluateDestructiveCommand 跟踪 pushd、chdir、Push-Location 之后的目录", () => {
+  const repo = makeTempRepo();
+  const name = path.basename(repo);
+  try {
+    for (const cmd of [
+      `pushd .. && rm -rf ${name}`,
+      `chdir .. && rm -rf ${name}`,
+      `Push-Location ..; Remove-Item -Recurse -Force ${name}`,
+      `Push-Location -Path:..; Remove-Item -Recurse -Force ${name}`,
+      `cd -P .. && rm -rf ${name}`,
+    ]) {
+      assert.ok(evaluateDestructiveCommand(cmd, repo), `必须拦截: ${cmd}`);
+    }
+    fs.mkdirSync(path.join(repo, "dist"), { recursive: true });
+    for (const cmd of [
+      "pushd dist && rm -rf ./*",
+      "Push-Location dist; Remove-Item -Recurse -Force ./*",
+      // pushd -n 只改目录栈，不切目录
+      `pushd -n .. && rm -rf ${name}`,
+    ]) {
+      assert.equal(evaluateDestructiveCommand(cmd, repo), null, `不得误拦: ${cmd}`);
+    }
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

@@ -667,7 +667,7 @@ const WRAPPER_VALUE_OPTS = new Map([
   ["timeout", new Set(["-s", "--signal", "-k", "--kill-after"])],
 ]);
 
-function stripLeadingEnvAssignments(tokens) {
+export function stripLeadingEnvAssignments(tokens) {
   let idx = 0;
   if (tokens[idx] === "export" || tokens[idx] === "local" || tokens[idx] === "readonly") {
     let j = idx + 1;
@@ -981,6 +981,40 @@ export function normalizeShellPath(rawPath, cwd) {
   return normalizeToolPath(cleaned, base);
 }
 
+// 切换当前目录的命令（POSIX 与 PowerShell）；删除检测与 worker-guard 写入检测共用
+const CD_COMMANDS = new Set(["cd", "pushd", "chdir", "set-location", "sl", "push-location"]);
+const PS_CD_COMMANDS = new Set(["set-location", "sl", "push-location"]);
+const PS_CD_PATH_PARAMS = new Set(["-path", "-literalpath", "-lp", "-pspath"]);
+
+/**
+ * 解析切换目录的命令。不是切目录命令返回 null；否则返回 { dir }，dir 是新目录的原始写法，
+ * 静态无法确定新目录时（cd -、pushd -n、pushd +N、无参数 pushd）为 ""，表示保持当前目录。
+ */
+export function parseCdCommand(tokens) {
+  if (!Array.isArray(tokens) || tokens.length === 0) return null;
+  const verb = exeBasename(tokens[0]);
+  if (!CD_COMMANDS.has(verb)) return null;
+  const goesHomeWithoutArg = verb === "cd" || verb === "chdir";
+  for (let i = 1; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (PS_CD_COMMANDS.has(verb) && t.startsWith("-")) {
+      const colon = t.indexOf(":");
+      const param = (colon > 0 ? t.slice(0, colon) : t).toLowerCase();
+      if (PS_CD_PATH_PARAMS.has(param)) return { dir: colon > 0 ? t.slice(colon + 1) : tokens[i + 1] || "" };
+      if (colon < 0 && param === "-stackname") i += 1;
+      continue;
+    }
+    if (t === "-") return { dir: "" };
+    if (t === "--") return { dir: tokens[i + 1] || (goesHomeWithoutArg ? "~" : "") };
+    if (verb === "pushd" && (t === "-n" || /^[+-]\d+$/.test(t))) return { dir: "" };
+    // cmd.exe 的 cd /d <路径>；单独的 /d 在 Git Bash 里是 D 盘根目录
+    if (goesHomeWithoutArg && t.toLowerCase() === "/d" && i + 1 < tokens.length) continue;
+    if (t.startsWith("-")) continue;
+    return { dir: t };
+  }
+  return { dir: goesHomeWithoutArg ? "~" : "" };
+}
+
 // 递归删除的项目级保护根：会话目录与它所在的 git 仓库根（目标是它们本身或祖先目录即命中）
 function computeGuardRoots(cwd) {
   const roots = [path.resolve(cwd)];
@@ -1180,12 +1214,12 @@ function checkRootDeletion(allCmds, cwd) {
       for (let s = 0; s < stages.length; s++) {
         const tokens = stages[s];
         if (tokens.length === 0) continue;
-        const verb = exeBasename(tokens[0]);
-        if (verb === "cd" || verb === "set-location" || verb === "sl") {
-          const dirArg = tokens[1] && !tokens[1].startsWith("-") ? tokens[1] : os.homedir();
-          if (dirArg !== "-") virtualCwd = normalizeShellPath(dirArg, virtualCwd);
+        const cd = parseCdCommand(tokens);
+        if (cd) {
+          if (cd.dir) virtualCwd = normalizeShellPath(cd.dir, virtualCwd);
           continue;
         }
+        const verb = exeBasename(tokens[0]);
         const hit =
           matchDeleteCommand(verb, tokens, guarded) ||
           (verb === "find" ? matchFindDelete(tokens, guarded) : null) ||

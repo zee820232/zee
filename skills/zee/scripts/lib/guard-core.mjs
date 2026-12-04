@@ -463,7 +463,7 @@ export function tokenizeShell(segment) {
   return tokens;
 }
 
-export function splitShellSegments(command) {
+export function splitShellSegments(command, { keepPipes = false } = {}) {
   const segments = [];
   let current = "";
   let quote = null;
@@ -566,6 +566,11 @@ export function splitShellSegments(command) {
     if (ch === "|" || ch === "&") {
       const next = command[i + 1];
       if (ch === "&" && command[i - 1] === ">") {
+        current += ch;
+        continue;
+      }
+      // keepPipes：单个 | 不切分，整条管道保留为一段（DROP DATABASE 检测需要 `echo ... | psql` 整体匹配）
+      if (keepPipes && ch === "|" && next !== "|") {
         current += ch;
         continue;
       }
@@ -1026,130 +1031,9 @@ function segmentInvokesDbClient(tokens) {
   return false;
 }
 
-function splitShellPipelines(command) {
-  const pipelines = [];
-  let current = "";
-  let quote = null;
-  let escaping = false;
-  let substParenDepth = 0;
-  let substBraceDepth = 0;
-  let quoteStartIdx = -1;
-
-  const flush = () => {
-    if (current.trim()) pipelines.push(current.trim());
-    current = "";
-  };
-
-  for (let i = 0; i < command.length; i++) {
-    const ch = command[i];
-    if (escaping) {
-      current += ch;
-      escaping = false;
-      continue;
-    }
-    if (quote === "'") {
-      current += ch;
-      if (ch === "'") { quote = null; quoteStartIdx = -1; }
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === "\\") {
-        const insideQuote = quoteStartIdx >= 0 ? command.slice(quoteStartIdx + 1, i) : "";
-        const nextCh = command[i + 1];
-        if (looksLikeWindowsPathPrefix(insideQuote) && nextCh === '"') {
-          current += ch;
-          continue;
-        }
-        if (isShellEscapeTarget(nextCh)) {
-          current += ch;
-          escaping = true;
-          continue;
-        }
-      }
-      current += ch;
-      if (ch === '"') { quote = null; quoteStartIdx = -1; }
-      continue;
-    }
-    if (ch === "\\") {
-      const lastWord = current.split(/\s+/).pop() || "";
-      if (!looksLikeWindowsPathPrefix(lastWord) && isShellEscapeTarget(command[i + 1])) {
-        current += ch;
-        escaping = true;
-        continue;
-      }
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      quoteStartIdx = i;
-      current += ch;
-      continue;
-    }
-    if (ch === "$" && command[i + 1] === "(") {
-      substParenDepth += 1;
-      current += "$(";
-      i += 1;
-      continue;
-    }
-    if (substParenDepth > 0) {
-      if (ch === "(") substParenDepth += 1;
-      else if (ch === ")") substParenDepth -= 1;
-      current += ch;
-      continue;
-    }
-    if (ch === "$" && command[i + 1] === "{") {
-      substBraceDepth += 1;
-      current += "${";
-      i += 1;
-      continue;
-    }
-    if (substBraceDepth > 0) {
-      if (ch === "{") substBraceDepth += 1;
-      else if (ch === "}") substBraceDepth -= 1;
-      current += ch;
-      continue;
-    }
-    if (ch === "(" || ch === ")") {
-      flush();
-      continue;
-    }
-    if (ch === "{" || ch === "}") {
-      const prev = command[i - 1];
-      const next = command[i + 1];
-      const prevBoundary = prev === undefined || /[\s;|&(\n{]/.test(prev);
-      const nextBoundary = next === undefined || /[\s;|&)\n};]/.test(next);
-      if (prevBoundary && nextBoundary) {
-        flush();
-        continue;
-      }
-    }
-    if (ch === ";" || ch === "\n") {
-      flush();
-      continue;
-    }
-    if (ch === "|" && command[i + 1] === "|") {
-      flush();
-      i += 1;
-      continue;
-    }
-    if (ch === "&") {
-      const next = command[i + 1];
-      if (command[i - 1] === ">") {
-        current += ch;
-        continue;
-      }
-      flush();
-      if (next === "&") i += 1;
-      continue;
-    }
-    current += ch;
-  }
-  flush();
-  return pipelines;
-}
-
 function checkDropDatabase(allCmds) {
   for (const cmd of allCmds) {
-    for (const pipeline of splitShellPipelines(cmd)) {
+    for (const pipeline of splitShellSegments(cmd, { keepPipes: true })) {
       if (!DROP_DB_RE.test(pipeline)) continue;
       for (const stage of splitShellSegments(pipeline)) {
         const tokens = stripLeadingEnvAssignments(tokenizeShell(stage));

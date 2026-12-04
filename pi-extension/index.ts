@@ -1875,6 +1875,24 @@ export default function zeeExtension(pi: ExtensionAPI) {
 				lastActions: [],
 				usage: { turns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0 },
 			};
+			const emitSubagentEnd = (status: string, stopReason: string | undefined, extra: Record<string, unknown> = {}): void => {
+				if (!effectiveBusDir) return;
+				appendBusEvent(effectiveBusDir, {
+					type: "subagent_end",
+					host: "pi",
+					delegateId: effectiveDelegateId,
+					role,
+					model: details.model || effectiveModel || "default",
+					status,
+					stopReason,
+					durationMs: Date.now() - startedAt,
+					turns: details.usage.turns,
+					costUsd: details.usage.cost,
+					tokens: details.usage.input + details.usage.output + details.usage.cacheRead + details.usage.cacheWrite,
+					roleViolation: Boolean(details.roleViolation),
+					...extra,
+				});
+			};
 
 			let latestAssistantText = "";
 			let streamingAssistantText = "";
@@ -2399,22 +2417,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 					reserved: budgetReserved,
 					recordUsageOnDedup: true,
 				});
-				if (effectiveBusDir) {
-					appendBusEvent(effectiveBusDir, {
-						type: "subagent_end",
-						host: "pi",
-						delegateId: effectiveDelegateId,
-						role,
-						model: details.model || effectiveModel || "default",
-						status: "failed",
-						stopReason: details.stopReason || "error",
-						durationMs: Date.now() - startedAt,
-						turns: details.usage.turns,
-						costUsd: details.usage.cost,
-						tokens: details.usage.input + details.usage.output + details.usage.cacheRead + details.usage.cacheWrite,
-						roleViolation: Boolean(details.roleViolation),
-					});
-				}
+				emitSubagentEnd("failed", details.stopReason || "error");
 				const reasonParts = [
 					details.errorMessage,
 					outcome.termSignal ? `信号 ${outcome.termSignal}` : "",
@@ -2461,22 +2464,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 				const partialArtifactPath = persistPartialSalvage(effectiveBusDir, role, rescuedText);
 				if (partialArtifactPath) details.partialArtifactPath = partialArtifactPath;
 
-				if (effectiveBusDir) {
-					appendBusEvent(effectiveBusDir, {
-						type: "subagent_end",
-						host: "pi",
-						delegateId: effectiveDelegateId,
-						role,
-						model: details.model || effectiveModel || "default",
-						status: details.status,
-						stopReason: details.stopReason,
-						durationMs: Date.now() - startedAt,
-						turns: details.usage.turns,
-						costUsd: details.usage.cost,
-						tokens: details.usage.input + details.usage.output + details.usage.cacheRead + details.usage.cacheWrite,
-						roleViolation: Boolean(details.roleViolation),
-					});
-				}
+				emitSubagentEnd(details.status, details.stopReason);
 
 				const cleanStderr = stripAnsiAndControl(stderrText).trim();
 				const partialParts = [
@@ -2492,23 +2480,9 @@ export default function zeeExtension(pi: ExtensionAPI) {
 			}
 
 			details.status = "completed";
-			if (effectiveBusDir) {
-				appendBusEvent(effectiveBusDir, {
-					type: "subagent_end",
-					host: "pi",
-					delegateId: effectiveDelegateId,
-					role,
-					model: details.model || effectiveModel || "default",
-					status: "completed",
-					stopReason: details.stopReason || "completed",
-					durationMs: Date.now() - startedAt,
-					turns: details.usage.turns,
-					costUsd: details.usage.cost,
-					tokens: details.usage.input + details.usage.output + details.usage.cacheRead + details.usage.cacheWrite,
-					roleViolation: Boolean(details.roleViolation),
-					receiptOk: Boolean((details.receipt as { ok?: boolean } | undefined)?.ok ?? true),
-				});
-			}
+			emitSubagentEnd("completed", details.stopReason || "completed", {
+				receiptOk: Boolean((details.receipt as { ok?: boolean } | undefined)?.ok ?? true),
+			});
 			const body = truncateSubagentOutput(stripAnsiAndControl(latestAssistantText.trim() || streamingAssistantText.trim()) || "(子代理未返回文本输出)");
 			return {
 				content: [{ type: "text", text: `${cooldownNoticeBanner}${singleFamilyBanner}${normNoticeBanner}${branchNote}${handoffWarningBanner}${violationBanner}${budgetCutoffBanner}${body}${metaLine.replace("status=running", "status=completed")}` }],

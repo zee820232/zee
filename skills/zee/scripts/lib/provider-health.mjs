@@ -281,22 +281,6 @@ export function mapRoleToSlotName(role) {
   return "workhorse";
 }
 
-export function isPiSingleFamilyConfig(configPath) {
-  const cfgPath =
-    typeof configPath === "string" && configPath.trim()
-      ? path.resolve(configPath.trim())
-      : process.env.ZEE_CONFIG_PATH?.trim()
-        ? path.resolve(process.env.ZEE_CONFIG_PATH.trim())
-        : path.join(os.homedir(), ".agents", "zee-config.json");
-  if (!fs.existsSync(cfgPath)) return false;
-  try {
-    const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
-    return Boolean(cfg?.harnesses?.pi?.singleFamily || cfg?.singleFamily);
-  } catch {
-    return false;
-  }
-}
-
 export function findHealthyPiFallback({
   role = "coder",
   failedProvider,

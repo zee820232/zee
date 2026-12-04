@@ -530,7 +530,6 @@ function lanesOverlap(fileA, fileB) {
 
 const UNIT_DONE_STATUSES = new Set(["done", "completed", "passed", "skipped"]);
 const UNIT_ACTIVE_STATUSES = new Set(["in_progress", "running", "active"]);
-const UNIT_BLOCKED_STATUSES = new Set(["blocked", "failed", "error"]);
 
 function analyzeUnitGraph(rawUnits) {
   const units = Array.isArray(rawUnits) ? rawUnits.filter((u) => u && typeof u === "object" && u.id) : [];
@@ -1642,29 +1641,14 @@ function cmdRecall(args) {
   runs.sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
   decisions.sort((a, b) => b.score - a.score || String(b.ts || "").localeCompare(String(a.ts || "")));
 
-  const queuePath = path.join(repoRoot, ".agents", "gardening-queue.jsonl");
   const openFindings = [];
-  if (fs.existsSync(queuePath)) {
-    const groups = new Map();
-    for (const line of fs.readFileSync(queuePath, "utf8").split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      try {
-        const item = JSON.parse(line);
-        if (!item?.pattern) continue;
-        if (!groups.has(item.pattern)) groups.set(item.pattern, { pattern: item.pattern, openCount: 0, lastSummary: "" });
-        const g = groups.get(item.pattern);
-        if (item.type === "resolved") g.openCount = 0;
-        else { g.openCount += 1; g.lastSummary = item.summary || ""; }
-      } catch {}
-    }
-    for (const g of groups.values()) {
-      if (g.openCount <= 0) continue;
-      const score = scoreTopicMatch(`${g.pattern} ${g.lastSummary}`, topicLow, topicTokens);
-      if (score <= 0) continue;
-      openFindings.push({ ...g, systemic: g.openCount >= 3, score });
-    }
-    openFindings.sort((a, b) => b.score - a.score || Number(b.systemic) - Number(a.systemic) || b.openCount - a.openCount);
+  for (const g of readFindingGroups(repoRoot)) {
+    if (g.openCount <= 0) continue;
+    const score = scoreTopicMatch(`${g.pattern} ${g.lastSummary}`, topicLow, topicTokens);
+    if (score <= 0) continue;
+    openFindings.push({ ...g, systemic: g.openCount >= 3, score });
   }
+  openFindings.sort((a, b) => b.score - a.score || Number(b.systemic) - Number(a.systemic) || b.openCount - a.openCount);
 
   const adrDir = path.join(repoRoot, "docs", "adr");
   const adrs = [];
@@ -3370,6 +3354,15 @@ function cmdResolveModel(args) {
       (allowSingleFamily && (!resolvedFamily || (authorFam && resolvedFamily === authorFam))),
   );
 
+  // 三个宿主分支共用的尾部字段（保持在对象末尾，JSON 键序不变）
+  const commonTail = {
+    singleFamilyDegraded,
+    ...(authorFam && targetSlotName === "adversary" ? { effectiveAuthorFamily: authorFam } : {}),
+    ...(cooldownFallback ? { cooldownFallback } : {}),
+    ...(crossFamilyFallback ? { crossFamilyFallback } : {}),
+    ...(cooldownWarning ? { cooldownWarning } : {}),
+  };
+
   let resolved;
   if (harness === "antigravity") {
     resolved = {
@@ -3383,11 +3376,7 @@ function cmdResolveModel(args) {
       effectiveEffort: effort,
       binding: activeBinding,
       fallbackOn429: "inherit",
-      singleFamilyDegraded,
-      ...(authorFam && targetSlotName === "adversary" ? { effectiveAuthorFamily: authorFam } : {}),
-      ...(cooldownFallback ? { cooldownFallback } : {}),
-      ...(crossFamilyFallback ? { crossFamilyFallback } : {}),
-      ...(cooldownWarning ? { cooldownWarning } : {}),
+      ...commonTail,
     };
   } else if (harness === "t3") {
     const safeOptions = enforceOptionsEffortFloor(activeBinding?.options);
@@ -3407,11 +3396,7 @@ function cmdResolveModel(args) {
       binding: activeBinding,
       delegateTarget,
       backup: slot?.backup || null,
-      singleFamilyDegraded,
-      ...(authorFam && targetSlotName === "adversary" ? { effectiveAuthorFamily: authorFam } : {}),
-      ...(cooldownFallback ? { cooldownFallback } : {}),
-      ...(crossFamilyFallback ? { crossFamilyFallback } : {}),
-      ...(cooldownWarning ? { cooldownWarning } : {}),
+      ...commonTail,
     };
   } else {
     resolved = {
@@ -3434,11 +3419,7 @@ function cmdResolveModel(args) {
           }
         : {}),
       backup: slot?.backup || null,
-      singleFamilyDegraded,
-      ...(authorFam && targetSlotName === "adversary" ? { effectiveAuthorFamily: authorFam } : {}),
-      ...(cooldownFallback ? { cooldownFallback } : {}),
-      ...(crossFamilyFallback ? { crossFamilyFallback } : {}),
-      ...(cooldownWarning ? { cooldownWarning } : {}),
+      ...commonTail,
     };
   }
 
@@ -4105,30 +4086,38 @@ function detectFormalChecks(targetRepo, canDiff) {
   return checks;
 }
 
-function collectSystemicFindingsForRepo(repoRoot, maxCount = 5) {
-  const queuePath = path.join(repoRoot, ".agents", "gardening-queue.jsonl");
-  if (!fs.existsSync(queuePath)) return [];
+// 按 pattern 聚合 gardening-queue：resolved 清零 openCount；severity 一旦出现 P1 就保持 P1。读取失败视为空队列。
+function readFindingGroups(repoRoot) {
+  let text;
   try {
-    const groups = new Map();
-    for (const line of fs.readFileSync(queuePath, "utf8").split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      try {
-        const item = JSON.parse(line);
-        if (!item?.pattern) continue;
-        if (!groups.has(item.pattern)) {
-          groups.set(item.pattern, { pattern: item.pattern, openCount: 0, lastSummary: "", severity: "P2" });
-        }
-        const g = groups.get(item.pattern);
-        if (item.type === "resolved") {
-          g.openCount = 0;
-        } else {
-          g.openCount += 1;
-          g.lastSummary = item.summary || "";
-          if (item.severity === "P1") g.severity = "P1";
-        }
-      } catch {}
+    text = fs.readFileSync(path.join(repoRoot, ".agents", "gardening-queue.jsonl"), "utf8");
+  } catch {
+    return [];
+  }
+  const groups = new Map();
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let item;
+    try { item = JSON.parse(line); } catch { continue; }
+    if (!item?.pattern) continue;
+    if (!groups.has(item.pattern)) {
+      groups.set(item.pattern, { pattern: item.pattern, openCount: 0, lastSummary: "", severity: "P2" });
     }
-    return [...groups.values()]
+    const g = groups.get(item.pattern);
+    if (item.type === "resolved") {
+      g.openCount = 0;
+    } else {
+      g.openCount += 1;
+      g.lastSummary = item.summary || "";
+      if (item.severity === "P1") g.severity = "P1";
+    }
+  }
+  return [...groups.values()];
+}
+
+function collectSystemicFindingsForRepo(repoRoot, maxCount = 5) {
+  try {
+    return readFindingGroups(repoRoot)
       .filter((g) => g.openCount >= 3)
       .map((g) => ({ ...g, systemic: true }))
       .sort((a, b) => b.openCount - a.openCount || a.pattern.localeCompare(b.pattern))

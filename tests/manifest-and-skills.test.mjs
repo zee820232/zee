@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { buildWinCmdInvocation, cleanDups, findDuplicateSkillDirs, isEphemeralSource, quoteWinCmdArg } from "../scripts/install.mjs";
+import { buildWinCmdInvocation, cleanDups, findDuplicateSkillDirs, isEphemeralSource } from "../scripts/install.mjs";
 import { commandTrulyExecutes, parseNormalizedTranscript, verifyTranscriptChain } from "./eval/blind-eval.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -362,10 +362,7 @@ test("install.mjs 辅助函数、Windows 安全参数转义、--target auto/all 
   assert.equal(isEphemeralSource(false, path.join(os.tmpdir(), "_npx", "zee")), true);
   assert.equal(isEphemeralSource(false, path.join(os.tmpdir(), "node_modules", "zee")), true);
 
-  // Windows 参数转义与延迟扩展传参：空格、括号、&、%、环境变量字面量与尾反斜杠均零损传递
-  assert.equal(quoteWinCmdArg("C:\\Users\\John Doe (2026)\\R&D\\zee\\"), '"C:\\Users\\John Doe (2026)\\R&D\\zee\\\\"');
-  assert.equal(quoteWinCmdArg("100%safe"), '"100%safe"');
-
+  // Windows 延迟扩展传参：空格、括号、&、%、环境变量字面量与尾反斜杠均零损传递
   const winInv = buildWinCmdInvocation("C:\\tools\\pi.cmd", ["install", "C:\\Users\\John Doe (2026)\\R&D\\100%safe\\env%OS%leak"]);
   assert.equal(winInv.extraEnv.ZEE_CMD_BIN, "C:\\tools\\pi.cmd");
   assert.equal(winInv.extraEnv.ZEE_CMD_ARG_1, "C:\\Users\\John Doe (2026)\\R&D\\100%safe\\env%OS%leak");

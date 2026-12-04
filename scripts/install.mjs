@@ -57,15 +57,6 @@ export function buildWinCmdInvocation(resolvedBin, args) {
   };
 }
 
-export function quoteWinCmdArg(arg) {
-  const s = String(arg ?? "");
-  if (!s) return '""';
-  const safe = s
-    .replace(/(\\*)"/g, '$1$1\\"')
-    .replace(/(\\+)$/, "$1$1");
-  return `"${safe}"`;
-}
-
 function hasBinary(bin) {
   if (process.platform === "win32") return Boolean(resolveWindowsBinary(bin));
   const res = spawnSync("which", [bin], { encoding: "utf8" });

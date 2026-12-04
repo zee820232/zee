@@ -53,6 +53,11 @@
   - `doctor --repo` 的 `detectProjectProfile` 由 3 次 git（`rev-parse --git-dir`、`rev-parse --verify HEAD`、`status --porcelain`）合并为 1 次 `status --porcelain=v2 --branch`，失败时回退到 `rev-parse`；ABAB 7 轮中位数 341ms → 235ms。
   - `gate-tamper-diff` 两次 `rev-parse` 合并为 1 次，工作区模式下互不依赖的 `diff` / `ls-files` 并行执行（stderr 与报错仍按原顺序处理）；ABAB 9 轮中位数 443ms → 307ms。
   - 非仓库、空仓库、干净/脏仓库、子目录、裸仓库、含门禁篡改与中文路径的仓库共 8 类场景，新旧输出逐字段一致。
+- 删除重复实现与死代码（行为不变，净减约 180 行）：
+  - `guard-core.mjs`：`splitShellPipelines` 与 `splitShellSegments` 只在单个 `|` 的处理上不同，合并为 `splitShellSegments(command, { keepPipes })`；10 万条随机命令对照，新旧切分结果与 `evaluateDestructiveCommand` 判定全部一致。
+  - `zee-tool.mjs`：`recall` 与 `doctor` 共用 `readFindingGroups` 读园艺队列（`recall` 的 `openFindings[]` 多带 `severity` 字段；队列文件读不了时按空队列处理，不再整体报错退出）；`resolve-model` 三个宿主分支共用尾部字段（80 种宿主/角色/作者家族组合输出逐字节一致）；删除未使用的 `UNIT_BLOCKED_STATUSES`。
+  - `pi-extension/index.ts`：三处 `subagent_end` 总线事件改用同一个 `emitSubagentEnd`。
+  - 删除无调用方的 `isPiSingleFamilyConfig`（`provider-health.mjs`）与 `quoteWinCmdArg`（`install.mjs`，已被环境变量传参取代）及其测试断言。
 - `doctor --repo` 新增 `projectProfile.formalChecks[]`：扫描 `.agents/skills`、`.pi/skills` 等目录下带 sync commit 的项目内校验技能，用 `git diff --name-only <sync> -- <覆盖文件>` 判定 `in-sync` / `stale` / `unknown-commit` / `no-sync-commit` / `no-coverage`，过期时告警（技能目录内的驱动脚本按“先提交再记 sync commit”必然晚于 sync commit，不参与判定）；`feature.md` / `bug-fix.md` / `design.md` / `perf.md` 收口时据此自动按 `/zee-prove` B 节复核。
 - Pi 扩展新增 `/zee-hud` 多行 HUD 仪表（`pi-extension/hud.ts`，`setWidget("zee-hud", …, aboveEditor)`）：
   - 工作流：当前运行 slug/状态/耗时、单元进度条与活动单元（含并行数、失败数）、委派预算条（达 70% 截断线变色并提示合流）、`resumeNext` 接棒、`decisions.tsv` 最近一条决策；

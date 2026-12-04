@@ -1,0 +1,5 @@
+interface:
+  display_name: "Zee Help"
+  short_description: "不知道用哪个技能、怎么写需求、跑偏怎么救时问它：只回答并给示例话术，不开工"
+policy:
+  allow_implicit_invocation: false

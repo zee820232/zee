@@ -1,0 +1,5 @@
+interface:
+  display_name: "Zee Restate"
+  short_description: "用自己的话复述你的目标和要解决的问题，确认理解没错再开工（只复述不执行）"
+policy:
+  allow_implicit_invocation: false

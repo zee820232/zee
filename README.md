@@ -47,5 +47,7 @@ npm run typecheck && npm test && npm run verify
 - `/zee-setup` — 按能力梯队与预算档位为当前宿主配置 `fast` / `workhorse` / `adversary` 三槽位（单宿主隔离）
 - `/zee-reframe` — 教行内专家术语与邻近领域说法，用新术语重写需求描述并产出 `GLOSSARY.md` 片段（引用逐条打开核实）
 - `/zee-unslop` — 中英文去 AI 腔改写（稳定编号规则，保留代码/命令/路径原样）
+- `/zee-help` — 不知道用哪个技能、怎么写需求、跑偏了怎么救时问它：只回答并给一条可直接发送的示例话术，不开工
+- `/zee-restate` — 用自己的话复述你的目标和要解决的问题，确认理解没错再开工（只复述不执行）
 - `/zee-mode`（Pi）— 切换 `auto`（默认）| `strict` | `off` | `status`
 - `/zee-hud`（Pi）— 编辑器上方的多行 HUD 仪表：运行总线单元进度、委派预算与 70% 截断线、每个运行中子代理的角色/任务摘要/模型/耗时/成本/在途工具、最近决策；`auto`（默认，有活动运行或子代理时展开）| `on` | `off` | `status`

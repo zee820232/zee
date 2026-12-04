@@ -2,7 +2,7 @@
  * zee Pi Extension v5.4.0 — 个人主厨自动驾驶编排器 + zee_subagent 并行引擎
  *
  * 保留硬核能力并对齐官方指南双端同效升级：
- * 1. 16 个干净命令（/zee、/zee-plan、/zee-verify、/zee-review、/zee-interrogate、/zee-arena、/zee-prove、/zee-why、/zee-catchup、/zee-night、/zee-retro、/zee-setup、/zee-reframe、/zee-unslop、/zee-mode、/zee-hud），默认 auto 开箱即用
+ * 1. 18 个干净命令（/zee、/zee-plan、/zee-verify、/zee-review、/zee-interrogate、/zee-arena、/zee-prove、/zee-why、/zee-catchup、/zee-night、/zee-retro、/zee-setup、/zee-reframe、/zee-unslop、/zee-help、/zee-restate、/zee-mode、/zee-hud），默认 auto 开箱即用
  * 2. 1 行状态栏徽章（setStatus("zee-mode") 实时展示模式/锁、运行中子代理数 sub:N 与当前单元进度 U?(done/total)，绝不调用 setFooter()，静默支持 Print/JSON/ZEE_WORKER=1；非交互 pi -p 主会话仍注入路由）
  *    + 编辑器上方多行 HUD（setWidget("zee-hud")，渲染见 hud.ts）：单元/并发批次/全阻塞/预算/成本/子代理在途任务与工具/最近决策
  * 3. 工具级安全守卫与会话生命周期：项目 denyCommands + 跨平台破坏性命令 + plan/review 写路径锁与 agent_before_settle 脏树回查 + /zee-night 自动续命与 sessionId 隔离 + session_compact 紧凑总线胶囊 + 技能去重防遮蔽
@@ -118,6 +118,8 @@ const STATIC_ZEE_SKILL_NAMES = [
 	"zee-catchup",
 	"zee-reframe",
 	"zee-unslop",
+	"zee-help",
+	"zee-restate",
 ];
 const AUTO_WAKE_SKILL_NAMES = ["zee", "zee-why", "zee-catchup"] as const;
 
@@ -1394,7 +1396,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 				const skillArgs = (skillMatch[2] || "").trim();
 				let nextGate: GateMode = "none";
 				if (sName === "zee-plan") nextGate = "plan";
-				else if (sName === "zee-review" || sName === "zee-interrogate" || sName === "zee-why" || sName === "zee-catchup") nextGate = "review";
+				else if (sName === "zee-review" || sName === "zee-interrogate" || sName === "zee-why" || sName === "zee-catchup" || sName === "zee-help" || sName === "zee-restate") nextGate = "review";
 				else if (sName === "zee-verify") nextGate = /^run\b/i.test(skillArgs) ? "review" : "none";
 				else if (sName === "zee") nextGate = inferGateFromZeeArgs(skillArgs);
 				if (writeGate !== nextGate) setGate(nextGate, ctx);
@@ -1402,7 +1404,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 				const subMatch = promptTrimmed.match(/^\/(?:skill:)?zee\s+(.+)$/i);
 				const nextGate = subMatch ? inferGateFromZeeArgs(subMatch[1]) : "plan";
 				setGate(nextGate, ctx);
-			} else if (/^\/(?:skill:)?zee-(?:review|interrogate|why|catchup)\b/i.test(promptTrimmed) || /^\/(?:skill:)?zee\s+review\b/i.test(promptTrimmed) || /^\/(?:skill:)?zee-verify\s+run\b/i.test(promptTrimmed)) {
+			} else if (/^\/(?:skill:)?zee-(?:review|interrogate|why|catchup|help|restate)\b/i.test(promptTrimmed) || /^\/(?:skill:)?zee\s+review\b/i.test(promptTrimmed) || /^\/(?:skill:)?zee-verify\s+run\b/i.test(promptTrimmed)) {
 				setGate("review", ctx);
 			} else if (
 				/^\/(?:skill:)?zee(?:-(?:night|retro|verify|setup|reframe|unslop|arena|prove))?\b/i.test(promptTrimmed) ||
@@ -1528,7 +1530,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	// 2. 14 个极简核心技能命令
+	// 2. 16 个极简核心技能命令
 	const registerSkillCmd = (
 		name: string,
 		description: string,
@@ -1584,6 +1586,8 @@ export default function zeeExtension(pi: ExtensionAPI) {
 	registerSkillCmd("zee-setup", "按能力梯队为当前宿主配置 fast / workhorse / adversary 三槽位（单宿主隔离）", "none");
 	registerSkillCmd("zee-reframe", "教行内专家术语与邻近领域说法，用新术语重写需求并产出 GLOSSARY 片段", "none");
 	registerSkillCmd("zee-unslop", "中英文去 AI 腔改写（稳定编号规则，保留原意与语气）", "none");
+	registerSkillCmd("zee-help", "不知道用哪个技能、怎么写需求、跑偏怎么救时问它：只回答并给示例话术，不开工", "review");
+	registerSkillCmd("zee-restate", "用自己的话复述你的目标和要解决的问题，确认理解没错再开工（只复述不执行）", "review");
 
 	// 3. zee_subagent 工具
 	pi.registerTool({

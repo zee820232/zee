@@ -51,6 +51,7 @@ import {
   appendBusEvent,
   detectHostConversationId,
   ensureNodeModulesMount,
+  isWorktreeActiveLocked,
   listUnsavedWorktreeEntries,
   redactSensitiveText,
   redactSensitiveValue,
@@ -1803,33 +1804,6 @@ function cmdFinding(args) {
   failInvalidArgs(`未知 finding 操作 "${action}"`, "支持的操作：add | list | resolve");
 }
 
-const DEFAULT_WORKTREE_LOCK_TTL_MS = 12 * 60 * 60 * 1000;
-
-function getWorktreeLockMaxTtlMs() {
-  const n = Number(process.env.ZEE_WORKTREE_LOCK_TTL_MS);
-  return Number.isFinite(n) && n > 0 ? n : DEFAULT_WORKTREE_LOCK_TTL_MS;
-}
-
-function isWorktreeActiveLocked(wtPath) {
-  const lockPath = `${wtPath}.zee-lock.json`;
-  if (!fs.existsSync(lockPath)) return false;
-  try {
-    const data = JSON.parse(fs.readFileSync(lockPath, "utf8"));
-    const createdMs = Date.parse(data?.createdAt || "");
-    const ageMs = Number.isFinite(createdMs) ? Date.now() - createdMs : NaN;
-    const maxTtlMs = getWorktreeLockMaxTtlMs();
-    if (Number.isFinite(ageMs) && ageMs > maxTtlMs) return false;
-    const pid = Number(data?.pid);
-    if (Number.isInteger(pid) && pid > 0) {
-      try { process.kill(pid, 0); return true; }
-      catch (e) { return Boolean(e && e.code === "EPERM"); }
-    }
-    return Number.isFinite(ageMs) && ageMs < Math.min(2 * 60 * 60 * 1000, maxTtlMs);
-  } catch {
-    return false;
-  }
-}
-
 function cmdWorktreeCreate(args) {
   const { flags, positional } = parseCommandFlags("worktree-create", args);
   if (flags.help) { usage(); return; }
@@ -2976,7 +2950,7 @@ function enforceOptionsEffortFloor(rawOptions) {
   return out;
 }
 
-function prepareBriefForResolvedModel({ targetBusDir, role, repoRoot, unitId }) {
+function prepareBriefForResolvedModel({ targetBusDir, role, repoRoot, unitId, authorFamily, reviewerFamily, singleFamilyDegraded }) {
   if (!targetBusDir || !fs.existsSync(targetBusDir)) return null;
   let effectiveRepo = repoRoot;
   let matchedUnit = null;
@@ -2995,6 +2969,9 @@ function prepareBriefForResolvedModel({ targetBusDir, role, repoRoot, unitId }) 
     repoRoot: effectiveRepo || undefined,
     busDir: targetBusDir,
     unit: matchedUnit,
+    authorFamily,
+    reviewerFamily,
+    singleFamilyDegraded,
   });
   const artDir = path.join(targetBusDir, "artifacts");
   fs.mkdirSync(artDir, { recursive: true });
@@ -3063,9 +3040,18 @@ function cmdResolveModel(args) {
   }
 
   const finalizeAndPrint = (payload, standalone = false) => {
+    const resolvedInfo = payload?.resolved || {};
     const briefInfo =
       targetBusDir && !isDryRun
-        ? prepareBriefForResolvedModel({ targetBusDir, role, repoRoot: explicitRepo, unitId })
+        ? prepareBriefForResolvedModel({
+            targetBusDir,
+            role,
+            repoRoot: explicitRepo,
+            unitId,
+            authorFamily: resolvedInfo.effectiveAuthorFamily || extractModelFamily(authorFamilyRaw),
+            reviewerFamily: resolvedInfo.family || "",
+            singleFamilyDegraded: Boolean(standalone || resolvedInfo.singleFamilyDegraded),
+          })
         : null;
     let postBudget = null;
     if (hasBusState && !isDryRun && !ignoreBudget) {

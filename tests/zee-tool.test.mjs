@@ -1742,3 +1742,40 @@ test("Batch R3：并行 --unit 原子 role-brief 隔离、--dry 零写盘、sand
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("resolve-model 生成的审查员简报写明作者与审查模型家族", () => {
+  const repo = initGitRepo("zee-brief-family-");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zee-brief-family-tmp-"));
+  const cfgPath = path.join(tmp, "zee-config.json");
+  try {
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        version: 3,
+        harnesses: {
+          pi: {
+            slots: {
+              fast: { prefer: { providerInstanceId: "magpie", model: "auto/gemini-4-hydrogen", family: "gemini" } },
+              workhorse: { prefer: { providerInstanceId: "magpie", model: "auto/claude-opus-5-5", family: "claude" } },
+              adversary: { prefer: { providerInstanceId: "magpie", model: "auto/gpt-6-astra", family: "openai" } },
+            },
+          },
+        },
+      }),
+      "utf8",
+    );
+    const env = { ZEE_CONFIG_PATH: cfgPath, ZEE_PROVIDER_HEALTH_PATH: path.join(tmp, "health.json"), PI_MODEL: "" };
+    const busDir = JSON.parse(runTool(["init-run", repo, "brief-family"], { env }).stdout).busDir;
+    const res = JSON.parse(
+      runTool(["resolve-model", "--harness", "pi", "--role", "reviewer", "--bus", busDir, "--author-family", "claude"], { env }).stdout,
+    );
+    assert.equal(res.ok, true);
+    const brief = fs.readFileSync(res.briefFile, "utf8");
+    assert.match(brief, /作者模型家族：claude/);
+    assert.match(brief, /本次审查模型家族：openai/);
+    assert.match(brief, /不要标 `\[单家族降级\]`/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

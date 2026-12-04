@@ -1846,7 +1846,7 @@ const ROLE_EXPECTED_RETURN = {
   architect: "Return: VERDICT: DONE",
 };
 
-export function assembleRoleBrief({ role, repoRoot, busDir, unit } = {}) {
+export function assembleRoleBrief({ role, repoRoot, busDir, unit, authorFamily, reviewerFamily, singleFamilyDegraded = false } = {}) {
   const rawRole = String(role || "coder").trim().toLowerCase();
   const baseRole = rawRole.split(".")[0] || "coder";
   const normalizedRole = ROLE_ALIAS_TO_CARD.get(baseRole) || baseRole;
@@ -1908,6 +1908,22 @@ export function assembleRoleBrief({ role, repoRoot, busDir, unit } = {}) {
         }
       } catch {}
     }
+  }
+
+  if ((normalizedRole === "reviewer" || normalizedRole === "judge") && authorFamily) {
+    const authorFam = extractModelFamily(String(authorFamily)) || String(authorFamily);
+    const reviewerFam = reviewerFamily ? extractModelFamily(String(reviewerFamily)) : "";
+    const crossFamily = !singleFamilyDegraded && Boolean(reviewerFam) && reviewerFam !== authorFam;
+    sections.push(
+      [
+        "## 跨家族审查上下文",
+        `- 作者模型家族：${authorFam}`,
+        `- 本次审查模型家族：${reviewerFam || "未知"}`,
+        crossFamily
+          ? "- 派发方已确认是跨家族独立审查，报告首行不要标 `[单家族降级]`。"
+          : "- 未能确认是跨家族独立审查（同家族、单家族配置或审查模型未知），报告首行标 `[单家族降级]`。",
+      ].join("\n"),
+    );
   }
 
   sections.push(`## 结构化回执必填契约\n${expectedReturn}`);

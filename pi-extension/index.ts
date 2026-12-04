@@ -49,6 +49,7 @@ import {
 	makeModelHealthKey,
 	mapRoleToSlotName,
 	recordModelCooldown,
+	isWorktreeActiveLocked,
 	listUnsavedWorktreeEntries,
 	redactSensitiveText,
 	repoKeyCandidates,
@@ -99,7 +100,6 @@ const BUILTIN_WORKER_ROLES = new Set(["scout", "architect", "ui", "coder", "veri
 const MIN_ROLE_TIMEOUT_FLOOR_MS = 120_000;
 const SAFE_TIMEOUT_ROLES = new Set(["scout", "judge", "verifier", "reviewer", "coder", "ui", "architect"]);
 const DEFAULT_NIGHT_STALE_MS = 24 * 60 * 60 * 1000;
-const DEFAULT_WORKTREE_LOCK_TTL_MS = 12 * 60 * 60 * 1000;
 const DEFAULT_COMMAND_FAILURE_LIMIT = 5;
 const DEFAULT_MAX_CONCURRENT_SUBAGENTS = 4;
 const MAX_ARGV_PROMPT_BYTES = 8192;
@@ -535,26 +535,6 @@ export function persistPartialSalvage(busDir: string, role: string, rescuedText:
 		return filePath;
 	} catch {
 		return undefined;
-	}
-}
-
-function isWorktreeActiveLocked(wtPath: string): boolean {
-	const lockPath = `${wtPath}.zee-lock.json`;
-	if (!fs.existsSync(lockPath)) return false;
-	try {
-		const data = JSON.parse(fs.readFileSync(lockPath, "utf8")) as { pid?: unknown; createdAt?: string };
-		const createdMs = Date.parse(data?.createdAt || "");
-		const maxTtlRaw = Number(process.env.ZEE_WORKTREE_LOCK_TTL_MS);
-		const maxTtlMs = Number.isFinite(maxTtlRaw) && maxTtlRaw > 0 ? maxTtlRaw : DEFAULT_WORKTREE_LOCK_TTL_MS;
-		if (Number.isFinite(createdMs) && Date.now() - createdMs > maxTtlMs) return false;
-		const pid = Number(data?.pid);
-		if (Number.isInteger(pid) && pid > 0) {
-			try { process.kill(pid, 0); return true; }
-			catch (e) { return Boolean((e as NodeJS.ErrnoException)?.code === "EPERM"); }
-		}
-		return false;
-	} catch {
-		return false;
 	}
 }
 
@@ -1816,6 +1796,9 @@ export default function zeeExtension(pi: ExtensionAPI) {
 						repoRoot: repoForBrief,
 						busDir: effectiveBusDir || undefined,
 						unit: matchedUnit,
+						authorFamily: effectiveAuthorFamily || undefined,
+						reviewerFamily: effectiveModel || undefined,
+						singleFamilyDegraded: Boolean(singleFamilyBanner),
 					});
 					if (brief?.text) {
 						const strippedTask = params.task.replace(/^\s*\[zee-worker\]\s*/i, "");

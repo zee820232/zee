@@ -1624,6 +1624,10 @@ console.log(JSON.stringify({
       m.ctx,
     );
     assert.equal(revBad.details.receipt?.ok, false);
+    const reviewerPrompt = fs.readFileSync(promptOut, "utf8");
+    assert.match(reviewerPrompt, /## 跨家族审查上下文/, "审查员简报应写明作者与审查模型家族");
+    assert.match(reviewerPrompt, /作者模型家族：openai/);
+    assert.match(reviewerPrompt, /本次审查模型家族：claude/);
     assert.match(revBad.content[0].text, /\[HANDOFF_CONTRACT_WARNING\][\s\S]*MISSING_VERDICT/);
 
     process.env.ZEE_RECEIPT_SCENARIO = "human_review";

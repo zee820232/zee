@@ -299,6 +299,39 @@ export function listUnsavedWorktreeEntries(wtPath) {
   return { changed, ignored };
 }
 
+const DEFAULT_WORKTREE_LOCK_TTL_MS = 12 * 60 * 60 * 1000;
+const NO_PID_LOCK_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+
+/**
+ * worktree 是否被活跃子代理占用（锁文件 `<wtPath>.zee-lock.json`），CLI 与 Pi 共用。
+ * 超过 TTL（ZEE_WORKTREE_LOCK_TTL_MS，默认 12h）即视为过期，即使 PID 存活：防止 Windows PID 复用把 worktree 永久锁死。
+ * 没有 pid 的锁在 min(2h, TTL) 内视为占用。
+ */
+export function isWorktreeActiveLocked(wtPath) {
+  const lockPath = `${wtPath}.zee-lock.json`;
+  if (!fs.existsSync(lockPath)) return false;
+  try {
+    const data = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+    const createdMs = Date.parse(data?.createdAt || "");
+    const ageMs = Number.isFinite(createdMs) ? Date.now() - createdMs : NaN;
+    const ttlRaw = Number(process.env.ZEE_WORKTREE_LOCK_TTL_MS);
+    const maxTtlMs = Number.isFinite(ttlRaw) && ttlRaw > 0 ? ttlRaw : DEFAULT_WORKTREE_LOCK_TTL_MS;
+    if (Number.isFinite(ageMs) && ageMs > maxTtlMs) return false;
+    const pid = Number(data?.pid);
+    if (Number.isInteger(pid) && pid > 0) {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (e) {
+        return Boolean(e && e.code === "EPERM");
+      }
+    }
+    return Number.isFinite(ageMs) && ageMs < Math.min(NO_PID_LOCK_MAX_AGE_MS, maxTtlMs);
+  } catch {
+    return false;
+  }
+}
+
 export function unmountNodeModulesLink(wtPath) {
   if (!wtPath) return false;
   const nmLink = path.join(wtPath, "node_modules");

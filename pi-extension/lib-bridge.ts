@@ -103,6 +103,7 @@ export const { atomicWriteJson, withFileLock } = fsAtomicMod;
 export const {
 	appendBusEvent,
 	ensureNodeModulesMount,
+	isWorktreeActiveLocked,
 	killProcessTree,
 	listUnsavedWorktreeEntries,
 	redactSensitiveText,

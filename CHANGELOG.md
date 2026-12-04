@@ -45,6 +45,8 @@
 - **只读角色越权不再回滚共享工作区（`index.ts`）**：原先只读角色运行后，会把运行期间共享工作区里的所有新改动 `checkout` 或删除，连同主会话和用户同一时段的改动。现在共享工作区只标 `[ROLE_VIOLATION]` 并列出新改动路径，不回滚；独占 worktree 仍自动回滚。只读角色的写入已由 worker-guard 在执行前拦截。
 - **夜间续跑不再误判停滞（`guard-core.mjs`）**：“有没有进展”的指纹原先只看 HEAD、`git status` 状态行和单元状态；连续修改同一个文件时状态行不变，第 3 轮就被判停滞。现在指纹加入脏文件内容（最多 200 个文件、单文件 2MB 以内读内容，更大的用 mtime），并列出未跟踪目录里的单个文件；原样重写仍算停滞。
 - **AGY Stop 钩子不再接管其他会话的夜间运行（`agy-guard.mjs`）**：请求没有 `conversationId` 时，原先会匹配任意会话的夜间运行，并可能把它改成 `handoff`。现在先用 `ANTIGRAVITY_CONVERSATION_ID` / `PI_SESSION_ID` / `T3CODE_THREAD_ID` 补上会话 ID；仍没有时只匹配未绑定会话的运行，与 Pi 端规则一致。PreToolUse 的无人值守判断同步。
+- **审查员简报写明作者与审查模型家族（`guard-core.mjs`, `index.ts`, `zee-tool.mjs`）**：`authorFamily` 原先只用于选模型和跨家族拦截，不进入审查员提示；审查员不知道自己是否跨家族，只能按角色卡保守地标 `[单家族降级]`。现在 reviewer / judge 简报加「跨家族审查上下文」段，写明作者家族、审查模型家族，以及报告首行要不要标 `[单家族降级]`；Pi `zee_subagent` 与 `resolve-model --bus` 生成的简报规则一致。
+- **worktree 锁判断统一（`repo-utils.mjs`）**：CLI 和 Pi 各有一份 `isWorktreeActiveLocked`，锁里没有 pid 时 CLI 视为占用（2h 内），Pi 视为空闲并可能覆盖目录。现在两端共用 `repo-utils.mjs` 的同一实现，按 CLI 规则处理。
 
 ### Added — 专项技能与 HUD 扩展能力
 - 从 `cursor/plugins/pstack`（commit `4d5593e`）移植 3 个专项技能，全部只能显式调用：

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -32,6 +32,7 @@ import {
   appendBusEvent,
   clearRepoCaches,
   detectHostConversationId,
+  isWorktreeActiveLocked,
   redactSensitiveText,
   repoKeyCandidates,
   repoKeyFor,
@@ -830,5 +831,63 @@ test("evaluateNightContinuation 把反复修改同一文件、在未跟踪目录
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(busDir, { recursive: true, force: true });
+  }
+});
+
+test("assembleRoleBrief 给审查员写明作者与审查模型家族", () => {
+  const cross = assembleRoleBrief({ role: "reviewer", authorFamily: "claude", reviewerFamily: "auto/gpt-6-astra" });
+  assert.match(cross.text, /## 跨家族审查上下文/);
+  assert.match(cross.text, /作者模型家族：claude/);
+  assert.match(cross.text, /本次审查模型家族：openai/);
+  assert.match(cross.text, /不要标 `\[单家族降级\]`/);
+
+  for (const brief of [
+    assembleRoleBrief({ role: "judge", authorFamily: "claude", reviewerFamily: "claude-sonnet-5-5" }),
+    assembleRoleBrief({ role: "reviewer", authorFamily: "claude", reviewerFamily: "openai", singleFamilyDegraded: true }),
+    assembleRoleBrief({ role: "adversary", authorFamily: "claude" }),
+  ]) {
+    assert.match(brief.text, /## 跨家族审查上下文/);
+    assert.match(brief.text, /报告首行标 `\[单家族降级\]`/);
+  }
+  assert.match(assembleRoleBrief({ role: "reviewer", authorFamily: "claude" }).text, /本次审查模型家族：未知/);
+
+  // 角色卡 reviewer.md 里提到了这一段的名字，所以只检查段落标题
+  assert.doesNotMatch(assembleRoleBrief({ role: "reviewer" }).text, /## 跨家族审查上下文/);
+  assert.doesNotMatch(
+    assembleRoleBrief({ role: "coder", authorFamily: "claude", reviewerFamily: "openai" }).text,
+    /## 跨家族审查上下文/,
+  );
+});
+
+test("isWorktreeActiveLocked：CLI 与 Pi 共用同一套锁判断", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-wt-lock-"));
+  const wt = path.join(dir, "lane");
+  const lockPath = `${wt}.zee-lock.json`;
+  const writeLock = (data) => fs.writeFileSync(lockPath, JSON.stringify(data), "utf8");
+  const ago = (ms) => new Date(Date.now() - ms).toISOString();
+  const deadPid = spawnSync(process.execPath, ["-e", ""]).pid;
+  const prevTtl = process.env.ZEE_WORKTREE_LOCK_TTL_MS;
+  delete process.env.ZEE_WORKTREE_LOCK_TTL_MS;
+  try {
+    assert.equal(isWorktreeActiveLocked(wt), false, "没有锁文件");
+    writeLock({ pid: process.pid, createdAt: ago(1000) });
+    assert.equal(isWorktreeActiveLocked(wt), true, "持有者存活");
+    writeLock({ pid: deadPid, createdAt: ago(1000) });
+    assert.equal(isWorktreeActiveLocked(wt), false, "持有者已退出");
+    writeLock({ role: "coder", createdAt: ago(60 * 1000) });
+    assert.equal(isWorktreeActiveLocked(wt), true, "没有 pid 的锁在 2h 内视为占用");
+    writeLock({ role: "coder", createdAt: ago(3 * 60 * 60 * 1000) });
+    assert.equal(isWorktreeActiveLocked(wt), false, "没有 pid 的锁超过 2h 视为过期");
+    writeLock({ pid: process.pid, createdAt: ago(13 * 60 * 60 * 1000) });
+    assert.equal(isWorktreeActiveLocked(wt), false, "超过 TTL（默认 12h）时即使 PID 存活也视为过期");
+    process.env.ZEE_WORKTREE_LOCK_TTL_MS = String(30 * 1000);
+    writeLock({ role: "coder", createdAt: ago(60 * 1000) });
+    assert.equal(isWorktreeActiveLocked(wt), false, "没有 pid 的锁也受 TTL 限制");
+    fs.writeFileSync(lockPath, "{broken", "utf8");
+    assert.equal(isWorktreeActiveLocked(wt), false, "锁文件损坏");
+  } finally {
+    if (prevTtl === undefined) delete process.env.ZEE_WORKTREE_LOCK_TTL_MS;
+    else process.env.ZEE_WORKTREE_LOCK_TTL_MS = prevTtl;
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

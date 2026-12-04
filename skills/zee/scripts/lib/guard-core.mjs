@@ -1619,6 +1619,9 @@ export function checkBudgetGate(busDir, opts = {}) {
   return { allowed: true, warning: false, reason: "", metrics };
 }
 
+const NIGHT_FINGERPRINT_MAX_FILES = 200;
+const NIGHT_FINGERPRINT_MAX_FILE_BYTES = 2 * 1024 * 1024;
+
 function computeNightSideEffectState(busDir, state, cwd) {
   const repoRoot = String(state?.repoRoot || "").trim() || resolveGitRoot(cwd) || cwd || "";
   let headSha = "";
@@ -1631,11 +1634,24 @@ function computeNightSideEffectState(busDir, state, cwd) {
       }).trim();
     } catch {}
     try {
-      const porcelain = execFileSync("git", ["-C", repoRoot, "status", "--porcelain"], {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-      });
-      dirtyDigest = crypto.createHash("sha256").update(porcelain).digest("hex").slice(0, 12);
+      const porcelain = execFileSync(
+        "git",
+        ["-C", repoRoot, "-c", "core.quotepath=false", "status", "--porcelain", "--untracked-files=all"],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 16 * 1024 * 1024 },
+      );
+      const digest = crypto.createHash("sha256").update(porcelain);
+      // 反复修改同一文件时状态行不变，指纹还要包含脏文件内容；原样重写不算进展
+      for (const line of porcelain.split(/\r?\n/).filter(Boolean).slice(0, NIGHT_FINGERPRINT_MAX_FILES)) {
+        const rel = line.slice(3).split(" -> ").pop().replace(/^"|"$/g, "");
+        try {
+          const abs = path.join(repoRoot, rel);
+          const st = fs.statSync(abs);
+          if (!st.isFile()) continue;
+          digest.update(`\0${rel}\0${st.size}\0`);
+          digest.update(st.size <= NIGHT_FINGERPRINT_MAX_FILE_BYTES ? fs.readFileSync(abs) : String(st.mtimeMs));
+        } catch {}
+      }
+      dirtyDigest = digest.digest("hex").slice(0, 12);
     } catch {}
   }
 

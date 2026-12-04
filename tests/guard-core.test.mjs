@@ -788,3 +788,47 @@ test("evaluateDestructiveCommand 拦截删除远端受保护主干分支", () =>
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test("evaluateNightContinuation 把反复修改同一文件、在未跟踪目录里新增文件算作进展", () => {
+  const repo = makeTempRepo();
+  const busDir = makeTempRepo();
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "z@e.c"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "z"], { cwd: repo });
+    fs.writeFileSync(path.join(repo, "impl.ts"), "export const step = 0;\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: repo });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: repo });
+    fs.writeFileSync(
+      path.join(busDir, "state.json"),
+      JSON.stringify({ repoRoot: repo, slug: "night-e2", mode: "night", status: "running", units: [{ id: "U1", status: "running" }] }),
+      "utf8",
+    );
+    const evaluate = (n) => evaluateNightContinuation({ busDir, cwd: repo, executionNum: n, maxStagnant: 2 });
+
+    // 1. 每轮都改同一个已跟踪文件的内容：状态行一直是 " M impl.ts"，但每轮都有真实进展
+    for (let step = 1; step <= 3; step++) {
+      fs.writeFileSync(path.join(repo, "impl.ts"), `export const step = ${step};\n`, "utf8");
+      const res = evaluate(step);
+      assert.equal(res.shouldContinue, true, `第 ${step} 轮修改了文件内容，不得判为停滞`);
+      assert.equal(res.stagnantCount, 0);
+    }
+
+    // 2. 在同一个未跟踪目录里继续新增文件：普通 status 只显示 "?? notes/"
+    fs.mkdirSync(path.join(repo, "notes"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "notes", "a.md"), "a\n", "utf8");
+    assert.equal(evaluate(4).stagnantCount, 0);
+    fs.writeFileSync(path.join(repo, "notes", "b.md"), "b\n", "utf8");
+    assert.equal(evaluate(5).stagnantCount, 0, "未跟踪目录里新增文件应算作进展");
+
+    // 3. 内容完全不变（原样重写）仍算停滞
+    fs.writeFileSync(path.join(repo, "impl.ts"), "export const step = 3;\n", "utf8");
+    assert.equal(evaluate(6).stagnantCount, 1, "原样重写不算进展");
+    const stalled = evaluate(7);
+    assert.equal(stalled.shouldContinue, false);
+    assert.equal(stalled.stopReason, "stagnant_side_effects");
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(busDir, { recursive: true, force: true });
+  }
+});

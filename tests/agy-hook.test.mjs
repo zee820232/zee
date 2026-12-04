@@ -608,3 +608,46 @@ test("Batch R4: 基线脏文件含 test.skip 不误报门禁篡改、非 idle St
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test("Stop Hook 请求缺少 conversationId 时不接管其他会话的夜间运行", () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "zee-agy-nocid-"));
+  const runsRoot = makeTempRunsRoot();
+  const isoEnv = { ZEE_RUNS_ROOT: runsRoot, ANTIGRAVITY_CONVERSATION_ID: "", PI_SESSION_ID: "", T3CODE_THREAD_ID: "" };
+  execFileSync("git", ["init", "-q"], { cwd: repo });
+  try {
+    const foreign = JSON.parse(
+      runZeeTool(["init-run", repo, "night-foreign", "--mode", "night", "--conversation-id", "session-A"], { env: isoEnv }),
+    );
+    runZeeTool(["update-state", foreign.busDir, "--status", "running", "--mode", "night"], { env: isoEnv });
+    const statePath = path.join(foreign.busDir, "state.json");
+    const stopPayload = {
+      hookEventName: "Stop",
+      cwd: repo,
+      fullyIdle: true,
+      continuationActive: false,
+      terminationReason: "NO_TOOL_CALL",
+      executionNum: 8,
+    };
+
+    // 1. 请求没有会话 ID、环境里也没有：不得改写 session-A 的运行
+    assert.deepEqual(runHook(stopPayload, { env: isoEnv }), {});
+    const after = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    assert.equal(after.status, "running", "其他会话的夜间运行不得被转成 handoff");
+    assert.equal(after.stopReason ?? null, null);
+
+    // 2. 请求没有会话 ID，但宿主环境变量给出 session-A：按同一会话处理
+    const sameSession = runHook({ ...stopPayload, executionNum: 0 }, { env: { ...isoEnv, ANTIGRAVITY_CONVERSATION_ID: "session-A" } });
+    assert.equal(sameSession.decision, "continue");
+
+    // 3. 没有绑定会话的夜间运行仍由不带会话 ID 的请求接管
+    runZeeTool(["update-state", foreign.busDir, "--status", "completed"], { env: isoEnv });
+    const unbound = JSON.parse(
+      runZeeTool(["init-run", repo, "night-unbound", "--mode", "night", "--conversation-id", "none"], { env: isoEnv }),
+    );
+    runZeeTool(["update-state", unbound.busDir, "--status", "running", "--mode", "night"], { env: isoEnv });
+    assert.equal(runHook({ ...stopPayload, executionNum: 0 }, { env: isoEnv }).decision, "continue");
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(runsRoot, { recursive: true, force: true });
+  }
+});

@@ -43,6 +43,8 @@
 - **worktree 清理不再丢本地数据（`repo-utils.mjs`, `zee-tool.mjs`, `index.ts`）**：新增 `listUnsavedWorktreeEntries`，`cleanup-worktrees --prune-safe`、`worktree-create` 与 Pi 覆盖同名 lane 时，把被忽略但不可重新生成的文件（如 `.env`、本地数据库）和被 `status.showUntrackedFiles=no` 隐藏的未跟踪文件算作未保存数据，分到 `keep_dirty` 或拒绝覆盖；`node_modules`、`dist`、`*.log` 等可重新生成的内容不阻塞回收；读不到 git 状态时一律保留。输出新增 `ignoredFiles`、`statusUnknown` 字段。
 - **文件锁不再抢存活进程的锁（`fs-atomic.mjs`）**：`withFileLock` 原先在锁超过 `staleMs`（15 秒）后不管持有者是否存活都会回收，慢操作会丢更新。现在持有者存活时只在锁年龄超过 `max(staleMs × 20, 5 分钟)` 时回收（防 PID 复用），持有者退出则立即回收；回收时核对锁内容，发现已被他人重新持有就放回原位。
 - **只读角色越权不再回滚共享工作区（`index.ts`）**：原先只读角色运行后，会把运行期间共享工作区里的所有新改动 `checkout` 或删除，连同主会话和用户同一时段的改动。现在共享工作区只标 `[ROLE_VIOLATION]` 并列出新改动路径，不回滚；独占 worktree 仍自动回滚。只读角色的写入已由 worker-guard 在执行前拦截。
+- **夜间续跑不再误判停滞（`guard-core.mjs`）**：“有没有进展”的指纹原先只看 HEAD、`git status` 状态行和单元状态；连续修改同一个文件时状态行不变，第 3 轮就被判停滞。现在指纹加入脏文件内容（最多 200 个文件、单文件 2MB 以内读内容，更大的用 mtime），并列出未跟踪目录里的单个文件；原样重写仍算停滞。
+- **AGY Stop 钩子不再接管其他会话的夜间运行（`agy-guard.mjs`）**：请求没有 `conversationId` 时，原先会匹配任意会话的夜间运行，并可能把它改成 `handoff`。现在先用 `ANTIGRAVITY_CONVERSATION_ID` / `PI_SESSION_ID` / `T3CODE_THREAD_ID` 补上会话 ID；仍没有时只匹配未绑定会话的运行，与 Pi 端规则一致。PreToolUse 的无人值守判断同步。
 
 ### Added — 专项技能与 HUD 扩展能力
 - 从 `cursor/plugins/pstack`（commit `4d5593e`）移植 3 个专项技能，全部只能显式调用：

@@ -5,6 +5,7 @@
  * 1. Antigravity PreToolUse 协议要求 decision ∈ {"allow","deny","ask","force_ask"}，无透传项；
  *    为避免空对象 {} 误拦普通 run_command（或 "allow" 越权绕过用户审批），hooks.json 在 AGY 下仅挂载 Stop。
  * 2. Stop 在存在活跃（24h 内）mode==="night" && status==="running" 且严格匹配当前 conversationId 的运行总线时，
+ *    （请求没有 conversationId 时用 ANTIGRAVITY_CONVERSATION_ID 等宿主环境变量补上；仍没有则只匹配未绑定会话的运行）
  *    调用共享 evaluateNightContinuation 阻止静默断尾（达续命上限或全单元阻塞时原子转入 handoff）；
  *    在非续命回查（!continuationActive）下，对当前会话 planned 越权脏文件或未会签门禁/测试作弊做单次收口提醒。
  * 3. handlePreToolUse 仅当 hookEventName === "PreToolUse" 时执行，其余未知事件一律透传 {}。
@@ -94,7 +95,8 @@ function findStopRelevantRuns(cwd, workspacePaths = [], conversationId = "", { g
         const statusLow = statusRaw.toLowerCase();
 
         if (st.mode === "night" && statusRaw === "running") {
-          const nightCidMatch = !cid || (Boolean(stateCid) && stateCid === cid);
+          // 与 Pi 端 findActiveNightRunForSession 同一规则：请求没有会话 ID 时，只接管没有绑定会话的运行
+          const nightCidMatch = cid ? Boolean(stateCid) && stateCid === cid : !stateCid;
           if (nightCidMatch && tsMs > latestNightTsMs) {
             latestNightTsMs = tsMs;
             activeNight = { state: st, busDir: runDir };
@@ -322,11 +324,16 @@ function handlePreToolUse(payload, cwd, cmd, deps) {
   }
   const destructive = guardCore.evaluateDestructiveCommand(cmd, cwd);
   if (destructive) {
-    const decision = isHeadless(cwd, payload?.workspacePaths, payload?.conversationId || "", deps) ? "deny" : "force_ask";
+    const decision = isHeadless(cwd, payload?.workspacePaths, resolveRequestConversationId(payload, deps), deps) ? "deny" : "force_ask";
     respond({ decision, reason: `[zee 安全护栏] ${destructive.reason}。请人工确认后方可继续。` });
     return;
   }
   respond({});
+}
+
+/** 请求里没有会话 ID 时，用宿主环境变量（ANTIGRAVITY_CONVERSATION_ID 等）补上 */
+function resolveRequestConversationId(payload, { repoUtils }) {
+  return String(payload?.conversationId || "").trim() || repoUtils.detectHostConversationId() || "";
 }
 
 function handleStop(payload, cwd, deps) {
@@ -335,7 +342,7 @@ function handleStop(payload, cwd, deps) {
   const { activeNight, recentSession } = findStopRelevantRuns(
     cwd,
     payload?.workspacePaths,
-    payload?.conversationId || "",
+    resolveRequestConversationId(payload, deps),
     deps,
   );
   if (activeNight) {

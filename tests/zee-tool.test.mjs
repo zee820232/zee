@@ -19,11 +19,15 @@ const cleanupTestRunsRoot = () => {
 after(cleanupTestRunsRoot);
 process.on("exit", cleanupTestRunsRoot);
 
+// 子进程不继承宿主会话的环境变量：PI_MODEL 等会改变 resolve-model 的作者家族推断和宿主识别，用例需要时显式传入
+const HOST_ENV_RE = /^(?:PI_|ANTIGRAVITY_|T3CODE_|T3_ACP_|CODEX_|CLAUDECODE$|CLAUDE_CODE$|AI_AGENT$|PLUGIN_ROOT$)/;
+const TOOL_BASE_ENV = Object.fromEntries(Object.entries(process.env).filter(([key]) => !HOST_ENV_RE.test(key)));
+
 function runTool(args, { env = {}, allowFail = false, input = undefined } = {}) {
   const res = spawnSync(process.execPath, [ZEE_TOOL, ...args], {
     encoding: "utf8",
     input,
-    env: { ...process.env, ZEE_RUNS_ROOT: TEST_RUNS_ROOT, ...env },
+    env: { ...TOOL_BASE_ENV, ZEE_RUNS_ROOT: TEST_RUNS_ROOT, ...env },
   });
   if (!allowFail) {
     assert.equal(res.status, 0, `zee-tool ${args.join(" ")} 失败:\nstdout=${res.stdout}\nstderr=${res.stderr}`);
@@ -893,6 +897,7 @@ test("update-state 6 并发无锁冲突、hasChildRefs、过期锁 TTL、T3 跨�
     const stdinRes = spawnSync(process.execPath, [ZEE_TOOL, "update-state", busDir, "--units-file", "-"], {
       input: JSON.stringify([{ id: "U3", status: "pending" }]),
       encoding: "utf8",
+      env: { ...TOOL_BASE_ENV, ZEE_RUNS_ROOT: TEST_RUNS_ROOT },
     });
     assert.equal(stdinRes.status, 0, stdinRes.stderr);
     runTool([

@@ -15,6 +15,8 @@ import {
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const INSTALL_SCRIPT = path.join(REPO_ROOT, "scripts", "install.mjs");
+// Windows 未开开发者模式时创建符号链接报 EPERM；目录联接（junction）不需要特权，悬空时 lstat 同样是 isSymbolicLink()
+const DANGLING_LINK_TYPE = process.platform === "win32" ? "junction" : undefined;
 
 function pathExistsOrIsSymlink(p) {
   try {
@@ -39,12 +41,12 @@ test("Batch R5: findDuplicateSkillDirs 与 cleanDups 检出并清理悬空 zee �
     const thirdPartyDir = path.join(skillsRoot, "third-party-live");
     const thirdPartyBroken = path.join(skillsRoot, "third-party-broken");
 
-    fs.symlinkSync(missingTarget1, danglingZee);
-    fs.symlinkSync(missingTarget2, danglingSetup);
+    fs.symlinkSync(missingTarget1, danglingZee, DANGLING_LINK_TYPE);
+    fs.symlinkSync(missingTarget2, danglingSetup, DANGLING_LINK_TYPE);
     fs.symlinkSync(path.join(REPO_ROOT, "skills", "zee-plan"), validRepoLink, process.platform === "win32" ? "junction" : "dir");
     fs.mkdirSync(staleCopy, { recursive: true });
     fs.mkdirSync(thirdPartyDir, { recursive: true });
-    fs.symlinkSync(path.join(tmpBase, "deleted-third-party"), thirdPartyBroken);
+    fs.symlinkSync(path.join(tmpBase, "deleted-third-party"), thirdPartyBroken, DANGLING_LINK_TYPE);
 
     // 确认悬空软链在 fs.existsSync 下为 false，但 lstatSync 为 true
     assert.equal(fs.existsSync(danglingZee), false);
@@ -98,13 +100,13 @@ test("Batch R5: 跨宿主悬空 zee 软链清理覆盖 ~/.agents/skills、~/.cla
       const thirdPartyLiveLink = path.join(root, "custom-link");
       const thirdPartyBrokenLink = path.join(root, "custom-broken");
 
-      fs.symlinkSync(path.join(fakeHome, ".pi", "agent", "skills", "zee"), brokenZee);
-      fs.symlinkSync(path.join(fakeHome, ".pi", "agent", "skills", "zee-setup"), brokenSetup);
+      fs.symlinkSync(path.join(fakeHome, ".pi", "agent", "skills", "zee"), brokenZee, DANGLING_LINK_TYPE);
+      fs.symlinkSync(path.join(fakeHome, ".pi", "agent", "skills", "zee-setup"), brokenSetup, DANGLING_LINK_TYPE);
       fs.symlinkSync(path.join(REPO_ROOT, "skills", "zee-plan"), liveZeeLink, process.platform === "win32" ? "junction" : "dir");
       fs.mkdirSync(liveZeeDir, { recursive: true });
       fs.mkdirSync(thirdPartyDir, { recursive: true });
       fs.symlinkSync(liveThirdPartyTarget, thirdPartyLiveLink, process.platform === "win32" ? "junction" : "dir");
-      fs.symlinkSync(path.join(fakeHome, "gone-custom"), thirdPartyBrokenLink);
+      fs.symlinkSync(path.join(fakeHome, "gone-custom"), thirdPartyBrokenLink, DANGLING_LINK_TYPE);
 
       expectedDangling.push(brokenZee, brokenSetup);
       expectedPreserved.push(liveZeeLink, liveZeeDir, thirdPartyDir, thirdPartyLiveLink, thirdPartyBrokenLink);

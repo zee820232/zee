@@ -50,6 +50,9 @@
 - **写入检测与删除检测共用同一套命令前缀与切目录解析（`guard-core.mjs`, `worker-guard.ts`）**：
   - `worker-guard.ts` 原先自己剥前缀，只认 `VAR=`、`env`、`sudo`、`command`，`nohup`/`time`/`timeout`/`exec`/`nice` 开头的命令能改受保护门禁与 riskPaths；现在改用 `guard-core.mjs` 的 `stripLeadingEnvAssignments`；
   - 删除检测原先只跟踪 `cd`/`Set-Location`/`sl`，`pushd .. && rm -rf <项目目录>` 放行，`pushd dist && rm -rf ./*` 反而误拦；现在两处共用新增的 `parseCdCommand`（`cd`/`pushd`/`chdir`/`Set-Location`/`Push-Location`，支持 `-Path:` 写法，`cd -`、`pushd -n` 保持当前目录）。
+- **测试不再受宿主环境影响（`tests/zee-tool.test.mjs`, `tests/install.test.mjs`）**：
+  - `zee-tool` 测试的子进程原先继承宿主会话的 `PI_MODEL` 等变量，在 Pi 里跑 `npm test` 时 resolve-model 把作者家族推断为当前会话模型，用例失败；现在子进程去掉 `PI_*`、`ANTIGRAVITY_*`、`T3CODE_*`、`CODEX_*`、`CLAUDECODE` 等宿主变量，用例需要时显式传入；
+  - `install` 测试在 Windows 上用目录联接（junction）模拟悬空软链，未开开发者模式时不再报 `EPERM: operation not permitted, symlink`。
 
 ### Added — 专项技能与 HUD 扩展能力
 - 从 `cursor/plugins/pstack`（commit `4d5593e`）移植 3 个专项技能，全部只能显式调用：

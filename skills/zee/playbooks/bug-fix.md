@@ -15,7 +15,8 @@
    - **并发/竞态/偶发 Bug**：必须连续运行复现命令 `5–10` 次锁定复现率，修完后再连跑 `≥10` 次确认 0 失败。
 4. **精准修补与两败停损转轨**：
    - 同一 `edit` 失败 1 次先 `read` 最新行段再重写；每次改码立刻跑语法检查与窄单测；严禁 `@ts-ignore` / 空 `try-catch` 吞错；
-   - **两败停损转轨（主厨 + 子代理联动）**：同一故障连续 2 次尝试未转绿，立即停止打补丁 → 将已排除假设写入 `decisions.tsv` → 切入 `understand.md` 做 `git log -S/-L` 溯源并**否定原前提假设**重开排查（多模型宿主可切换备胎模型）。
+   - **两败停损转轨（主厨 + 子代理联动）**：同一故障连续 2 次尝试未转绿，立即停止打补丁 → 将已排除假设写入 `decisions.tsv` → 切入 `understand.md` 做 `git log -S/-L` 溯源并**否定原前提假设**重开排查（多模型宿主可切换备胎模型）；若修复由子代理施工，重试派全新子代理，附原始 brief、上一轮报告与已排除假设，不续用原子代理。
+   - **运行时取证（泄漏、CPU 空转、卡顿、偶发挂起等读源码推不出的故障）**：两败后或一开始就属此类时，先抓真实证据再改：CPU profile（`node --cpu-prof`、`py-spy`、`perf`）、堆快照（`--heapsnapshot-signal`、`tracemalloc`）、已有 trace 或日志导入 sqlite 按帧/请求查询；必要时在运行中的进程上加临时探针证明机制。**修复前后两份同条件采集对比**出差异才算确诊和修好；采集产物放 `<busDir>/artifacts/`，临时探针收口前移除。
 5. **全链路回归与收口**：
    - 复现转绿 + 跑通项目测试套件与 `.agents/verify-ctl.mjs`（若缺失则以项目原生测试兜底）；
    - 跑 `<ZEE_TOOL> gate-tamper-diff --repo <repoRoot> --working-tree`（纯新增回归测试归 `testFilesAdded` 不误报）；若发现缺失 Test Seam 或系统性脆弱点，用 `finding add` 入园艺队列；允许提交上下文下先 `update-state`、`log-decision` 与 `git commit` 落袋。

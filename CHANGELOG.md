@@ -45,6 +45,10 @@
 - 再移植 2 个 pstack 技能（commit `c3fd895`），都只能显式调用，Pi 里走 review 只读锁：
   - `/zee-help`（来自 `poteto-help`）：回答“该用哪个技能、怎么写需求、跑偏了怎么救”，给一条可直接发送的示例话术和出处文件，不开工；需要项目状态时读 `doctor` 的 `configExists`、`repoStatus.verifyCtl`、`formalChecks`、`effectiveTrust`。技能目录由测试强制覆盖全部专项，防止新增技能后漂移。
   - `/zee-restate`（来自 `in-your-own-words`）：用自己的话复述目标、问题、完成检查、边界和不确定项，然后停下等用户纠偏。
+- 再借鉴 pstack 三处执行纪律（不新增剧本文件）：
+  - 主入口 `skills/zee/SKILL.md`：读完剧本先把步骤逐条抄进宿主待办工具（没有则写 `<busDir>/plan.md` 勾选框），按清单勾完再收口，防止跳过收尾步骤（来自 poteto-mode 的 todolist 规则）。
+  - `feature.md` / `bug-fix.md`：返工和重试派全新子代理，附原始 brief、上一轮报告与失败证据，不续用带着错误前提的原子代理。
+  - `bug-fix.md` 新增运行时取证（CPU profile、堆快照、trace 导入 sqlite、运行中探针），`perf.md` 剖析补堆快照与 trace；都要求修复或优化前后两份同条件采集对比（来自 runtime-forensics / trace-forensics）。
 - `doctor --repo` 新增 `projectProfile.formalChecks[]`：扫描 `.agents/skills`、`.pi/skills` 等目录下带 sync commit 的项目内校验技能，用 `git diff --name-only <sync> -- <覆盖文件>` 判定 `in-sync` / `stale` / `unknown-commit` / `no-sync-commit` / `no-coverage`，过期时告警（技能目录内的驱动脚本按“先提交再记 sync commit”必然晚于 sync commit，不参与判定）；`feature.md` / `bug-fix.md` / `design.md` / `perf.md` 收口时据此自动按 `/zee-prove` B 节复核。
 - Pi 扩展新增 `/zee-hud` 多行 HUD 仪表（`pi-extension/hud.ts`，`setWidget("zee-hud", …, aboveEditor)`）：
   - 工作流：当前运行 slug/状态/耗时、单元进度条与活动单元（含并行数、失败数）、委派预算条（达 70% 截断线变色并提示合流）、`resumeNext` 接棒、`decisions.tsv` 最近一条决策；

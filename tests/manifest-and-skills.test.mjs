@@ -307,6 +307,14 @@ test("R6 技能/剧本/规则契约一致性：渐进加载、预算与外层上
   const reviewSk = read("skills/zee-review/SKILL.md");
   assert.match(featurePb, /maxReviewRounds\s*=\s*2/);
   assert.match(featurePb, /maxVerifyRounds\s*=\s*2/);
+  // 返工派全新子代理、运行时取证前后对比、剧本步骤先入待办
+  assert.match(featurePb, /返工派全新子代理/);
+  const bugFixPb = read("skills/zee/playbooks/bug-fix.md");
+  assert.match(bugFixPb, /重试派全新子代理/);
+  assert.match(bugFixPb, /运行时取证/);
+  assert.match(bugFixPb, /修复前后两份同条件采集对比/);
+  assert.match(read("skills/zee/playbooks/perf.md"), /优化前后各采一份同条件剖析对比/);
+  assert.match(read("skills/zee/SKILL.md"), /步骤逐条抄进宿主待办工具/);
   assert.match(designPb, /maxReviewRounds\s*=\s*2/);
   assert.match(designPb, /maxVerifyRounds\s*=\s*2/);
   assert.match(reviewSk, /maxReviewRounds\s*=\s*2/);

@@ -22,7 +22,7 @@ description: Zee 自动研发工作流：纯问答直答；0→1 建项、新增
 | **Bug 修复** | `bug-fix.md` | `recall --repo` 召回+聚类 → 红灯（偶发连跑）→ 最小修补 → 两败转 `understand` |
 | **性能迭代** | `perf.md` | 冻结基准 7 验 + `--predicate` → 单变量 `hillclimb`（过噪提交，未过噪含 untracked 回滚） |
 
-辅助：`understand.md` · `verify.md` · `overnight.md` · `ship.md`。仅 `/zee-plan` 或用户要求先确认方案才停门。`projectProfile.formalChecks` 过期时收口前按 `../zee-prove/SKILL.md` B 节复核。
+辅助：`understand.md` · `verify.md` · `overnight.md` · `ship.md`。读完剧本先把步骤逐条抄进宿主待办工具（无则写 `<busDir>/plan.md` 勾选框），按清单勾完再收口。仅 `/zee-plan` 或用户要求先确认方案才停门。`projectProfile.formalChecks` 过期时收口前按 `../zee-prove/SKILL.md` B 节复核。
 
 ## 2. 单兵直通与三槽位模型
 

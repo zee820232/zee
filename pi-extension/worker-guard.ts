@@ -20,7 +20,7 @@ import {
 	splitShellSegments,
 	stripHeredocBodies,
 	tokenizeShell,
-} from "../skills/zee/scripts/lib/guard-core.mjs";
+} from "./lib-bridge.ts";
 
 const WRITE_LOCKED_ROLES = new Set(["scout", "architect", "judge", "verifier", "reviewer"]);
 const READ_ONLY_PROGS = new Set([

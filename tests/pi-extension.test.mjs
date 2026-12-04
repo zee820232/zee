@@ -2427,3 +2427,45 @@ if (mode === "same_err_5") {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("lib-bridge：旧版 guard-core 缓存兜底与禁止 pi-extension 直接静态导入 .mjs", async () => {
+  const { resolveCompatGuardCore } = await import(
+    pathToFileURL(path.join(REPO_ROOT, "pi-extension", "lib-bridge.ts")).href
+  );
+  const prevRunsRoot = process.env.ZEE_RUNS_ROOT;
+  try {
+    // 1. 模拟旧版 4b589aa guard-core.mjs（仅导出 RUNS_ROOT，无 getRunsRoot / resolveDefaultMaxDelegates）
+    const legacyCompat = resolveCompatGuardCore({ RUNS_ROOT: "/legacy/runs" });
+    process.env.ZEE_RUNS_ROOT = path.join(os.tmpdir(), "zee-bridge-env-runs");
+    assert.equal(legacyCompat.getRunsRoot(), path.resolve(process.env.ZEE_RUNS_ROOT));
+
+    delete process.env.ZEE_RUNS_ROOT;
+    assert.equal(legacyCompat.getRunsRoot(), "/legacy/runs");
+
+    const emptyCompat = resolveCompatGuardCore({});
+    assert.equal(emptyCompat.getRunsRoot(), path.join(os.homedir(), ".local", "state", "zee", "runs"));
+
+    assert.equal(legacyCompat.resolveDefaultMaxDelegates("night"), 12);
+    assert.equal(legacyCompat.resolveDefaultMaxDelegates("feature"), 40);
+
+    // 2. 新版 guard-core.mjs 存在目标函数时，直接透传调用
+    const freshCompat = resolveCompatGuardCore({
+      RUNS_ROOT: "/legacy/runs",
+      getRunsRoot: () => "/fresh/runs",
+      resolveDefaultMaxDelegates: (mode) => (mode === "night" ? 99 : 88),
+    });
+    assert.equal(freshCompat.getRunsRoot(), "/fresh/runs");
+    assert.equal(freshCompat.resolveDefaultMaxDelegates("night"), 99);
+    assert.equal(freshCompat.resolveDefaultMaxDelegates("feature"), 88);
+  } finally {
+    if (prevRunsRoot === undefined) delete process.env.ZEE_RUNS_ROOT;
+    else process.env.ZEE_RUNS_ROOT = prevRunsRoot;
+  }
+
+  // 3. 静态回归约束：主入口、HUD 与 worker-guard 严禁绕过 lib-bridge.ts 直接静态导入 .mjs
+  const directMjsImportRe = /^\s*import\s+(?!type\b)[\s\S]*?from\s+["']\.\.\/skills\/[^"']+\.mjs["']/m;
+  for (const rel of ["pi-extension/index.ts", "pi-extension/hud.ts", "pi-extension/worker-guard.ts"]) {
+    const src = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
+    assert.equal(directMjsImportRe.test(src), false, `${rel} 不得直接静态导入 ../skills/*.mjs，须经由 ./lib-bridge.ts`);
+  }
+});

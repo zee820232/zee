@@ -29,41 +29,38 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
+	appendBusEvent,
 	assembleRoleBrief,
+	atomicWriteJson,
 	checkBudgetGate,
 	checkProjectDenyCommands,
+	classifyTransientProviderFailure,
+	clearModelCooldown,
 	enforcePiRoleTools,
+	ensureNodeModulesMount,
 	evaluateDestructiveCommand,
 	evaluateNightContinuation,
 	extractModelFamily,
-	getRunsRoot,
-	isWriteAllowedUnderGate as sharedIsWriteAllowedUnderGate,
-	resolveDefaultMaxDelegates,
-	verifyWorkerReceipt,
-} from "../skills/zee/scripts/lib/guard-core.mjs";
-import {
-	classifyTransientProviderFailure,
-	clearModelCooldown,
 	findHealthyPiFallback,
 	getModelCooldown,
+	getRunsRoot,
+	isWriteAllowedUnderGate as sharedIsWriteAllowedUnderGate,
+	killProcessTree,
 	makeModelHealthKey,
 	mapRoleToSlotName,
 	recordModelCooldown,
-} from "../skills/zee/scripts/lib/provider-health.mjs";
-import { atomicWriteJson, withFileLock } from "../skills/zee/scripts/lib/fs-atomic.mjs";
-import {
-	appendBusEvent,
-	ensureNodeModulesMount,
-	killProcessTree,
 	redactSensitiveText,
 	repoKeyCandidates,
+	resolveDefaultMaxDelegates,
 	resolveGitRoot,
 	resolveRepoRunDir,
 	resolveSafeWorktreeBranch,
 	sanitizeSlug,
 	stripAnsiAndControl,
 	unmountNodeModulesLink,
-} from "../skills/zee/scripts/lib/repo-utils.mjs";
+	verifyWorkerReceipt,
+	withFileLock,
+} from "./lib-bridge.ts";
 
 import { buildHudRun, createZeeHud, describeToolArgs, summarizeSubagentTask, type HudHostContext, type HudMode, type HudRun, type HudSubagentStatus } from "./hud.ts";
 

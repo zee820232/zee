@@ -5,7 +5,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { resolveDefaultMaxDelegates } from "../skills/zee/scripts/lib/guard-core.mjs";
+import { resolveDefaultMaxDelegates } from "./lib-bridge.ts";
 
 export type HudMode = "auto" | "on" | "off";
 

@@ -913,11 +913,32 @@ process.stdout.write(JSON.stringify({
       m.ctx,
     );
     assert.equal(mutRes.details.roleViolation, true);
-    assert.match(mutRes.content[0].text, /已保护运行前既有未提交文件不误删/);
-    assert.equal(fs.existsSync(path.join(repo, "rogue.txt")), false, "越权新建的 rogue.txt 必须被回滚删除");
-    assert.equal(fs.readFileSync(path.join(repo, "app.ts"), "utf8").replace(/\r\n/g, "\n"), "export const a = 1;\n", "越权篡改的干净跟踪文件必须恢复到 HEAD");
+    // 共享工作区：主会话、并行子代理或用户可能同时在改，只报告不回滚
+    assert.match(mutRes.content[0].text, /未自动回滚/);
+    assert.match(mutRes.content[0].text, /rogue\.txt/);
+    assert.equal(fs.existsSync(path.join(repo, "rogue.txt")), true, "共享工作区里无法区分来源的新文件严禁删除");
+    assert.match(fs.readFileSync(path.join(repo, "app.ts"), "utf8"), /999/, "共享工作区里无法区分来源的改动严禁 checkout 覆盖");
     assert.equal(fs.existsSync(path.join(repo, "src", "new-feature.ts")), true, "运行前用户暂存的新文件严禁被误删");
     assert.match(fs.readFileSync(path.join(repo, "src", "existing.ts"), "utf8"), /user-uncommitted-edit/, "运行前用户的未提交编辑严禁被 checkout HEAD 抹掉");
+
+    // 3. 独占 worktree：只读角色的越权改动仍自动回滚，回滚后干净的 worktree 被清理
+    const wtRes = await subTool.execute(
+      "tc-p0-rollback-wt",
+      {
+        task: "verify repo",
+        role: "verifier",
+        provider: "magpie",
+        model: "auto/gpt-6.2-astra",
+        worktree: { repoRoot: repo, slug: "ro-wt", lane: "verifier-1", baseRef: "HEAD" },
+      },
+      undefined,
+      undefined,
+      m.ctx,
+    );
+    assert.equal(wtRes.details.roleViolation, true);
+    assert.match(wtRes.content[0].text, /已精准回滚/);
+    assert.equal(wtRes.details.worktreeCleaned, true, "回滚后干净的独占 worktree 应被清理");
+    assert.equal(fs.existsSync(path.join(repo, "rogue.txt")), true, "独占 worktree 的回滚不得波及主工作区");
   } finally {
     if (prevCfg === undefined) delete process.env.ZEE_CONFIG_PATH; else process.env.ZEE_CONFIG_PATH = prevCfg;
     if (prevHealth === undefined) delete process.env.ZEE_PROVIDER_HEALTH_PATH; else process.env.ZEE_PROVIDER_HEALTH_PATH = prevHealth;

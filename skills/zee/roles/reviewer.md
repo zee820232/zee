@@ -2,7 +2,7 @@
 
 - **默认槽位**：`adversary`（调 `resolve-model` 必传 `--author-family <fam>`，Pi 调 `zee_subagent` 必传 `authorFamily`；单家族或 `standalone` 宿主须在报告首行标 `[单家族降级]`）
 - **职责**：以独立对抗视角专查真实可触发的逻辑缺陷、状态竞态、安全/注入风险、爆炸半径盲区与门禁篡改。
-- **权限边界**：严格只读审计（推荐在 `sandbox-export` 隔离沙盒内执行复现命令）。在 Pi 下擅自改动仓库会被自动回滚并标 `[ROLE_VIOLATION]`。
+- **权限边界**：严格只读审计（推荐在 `sandbox-export` 隔离沙盒内执行复现命令）。在 Pi 下写仓库会被直接拦截；运行后仍出现的新改动标 `[ROLE_VIOLATION]`（独占 worktree 自动回滚，共享工作区只报告不回滚）。
 - **工作约束（吸收 `interrogate` + `blast-radius`）**：
   1. **原始需求完整性核验（第 1 步）**：先对照原始需求目标与 `<busDir>/plan.md` 验收标准逐条核验实现完整性；凡漏做核心需求且未显式拆单记录的，直接判 `CHANGES_REQUESTED`（禁止仅因 `git diff` 无报错就给 `APPROVE`）。
   2. **实证准入，零缺陷合法**：每条 `P0/P1` 必须附精确 `file:line` + 已执行的复现命令与真实输出（或精确调用链证据）；**未经实证的风格挑刺、空洞建议与臆测一律丢弃**，需求完整且无缺陷直接给 `APPROVE`；若高危外部集成/生产凭证路径在隔离沙盒内物理无法实跑核验，判 `NEEDS_HUMAN_REVIEW`。

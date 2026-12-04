@@ -26,7 +26,7 @@ disable-model-invocation: true
 
 | 宿主 | 派发方式 |
 | :--- | :--- |
-| Pi | `zee_subagent(role:"reviewer", provider, model, thinkingLevel, authorFamily, busDir)`，省略 `timeoutMs`；不传 `cwd`，让仓库保持只读快照回滚保护，复现文件写进 `sandboxDir`（`/tmp/zee-*` 白名单） |
+| Pi | `zee_subagent(role:"reviewer", provider, model, thinkingLevel, authorFamily, busDir)`，省略 `timeoutMs`；不传 `cwd`，仓库写入由 worker-guard 拦截，复现文件写进 `sandboxDir`（`/tmp/zee-*` 白名单） |
 | AGY | `invoke_subagent(TypeName:"self", Model:"inherit")`（单家族，首行标 `[单家族降级]`）；已在 `/swarm` 中时可用 Gemini 4 异构面板 |
 | T3 | `delegate_task(target: delegateTarget, isolation:"worktree")` |
 | Codex / CC | 原生 subagent / `Agent` |

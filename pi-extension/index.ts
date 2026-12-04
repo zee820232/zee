@@ -2284,7 +2284,15 @@ export default function zeeExtension(pi: ExtensionAPI) {
 				};
 				const newDirty = postSnapshot.statusLines.filter((line) => !preSet.has(line) && !isBenignSymlink(line));
 				const headMoved = Boolean(preSnapshot.head && postSnapshot.head && preSnapshot.head !== postSnapshot.head);
-				if (newDirty.length > 0 || headMoved) {
+				if ((newDirty.length > 0 || headMoved) && !createdWorktreePath) {
+					// 共享工作区：主会话、用户或并行子代理可能在同一时段改动，无法区分来源，只报告不回滚
+					details.roleViolation = true;
+					const changedPaths = [...new Set(newDirty.flatMap((line) => parsePorcelainPaths(line)))];
+					const preview = `${changedPaths.slice(0, 10).join(", ")}${changedPaths.length > 10 ? ` 等 ${changedPaths.length} 项` : ""}`;
+					const headNote = headMoved ? `；HEAD 从 ${preSnapshot.head.slice(0, 10)} 变为 ${postSnapshot.head.slice(0, 10)}` : "";
+					violationBanner = `\n[ROLE_VIOLATION] 只读/门禁角色 (${role}) 运行期间共享工作区出现新改动：${preview || "无文件改动"}${headNote}。无法区分改动来自子代理还是主会话/用户，未自动回滚，请用 git status / git diff 核对。\n`;
+				} else if (newDirty.length > 0 || headMoved) {
+					// 独占 worktree 只有该子代理在写，越权改动可以安全回滚
 					details.roleViolation = true;
 					const tracked = new Set<string>();
 					const untracked = new Set<string>();

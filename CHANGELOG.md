@@ -49,6 +49,10 @@
   - 主入口 `skills/zee/SKILL.md`：读完剧本先把步骤逐条抄进宿主待办工具（没有则写 `<busDir>/plan.md` 勾选框），按清单勾完再收口，防止跳过收尾步骤（来自 poteto-mode 的 todolist 规则）。
   - `feature.md` / `bug-fix.md`：返工和重试派全新子代理，附原始 brief、上一轮报告与失败证据，不续用带着错误前提的原子代理。
   - `bug-fix.md` 新增运行时取证（CPU profile、堆快照、trace 导入 sqlite、运行中探针），`perf.md` 剖析补堆快照与 trace；都要求修复或优化前后两份同条件采集对比（来自 runtime-forensics / trace-forensics）。
+- CLI 减少 git 进程（Windows 上每起一个 git 进程约 100ms，是 CLI 耗时的主体）：
+  - `doctor --repo` 的 `detectProjectProfile` 由 3 次 git（`rev-parse --git-dir`、`rev-parse --verify HEAD`、`status --porcelain`）合并为 1 次 `status --porcelain=v2 --branch`，失败时回退到 `rev-parse`；ABAB 7 轮中位数 341ms → 235ms。
+  - `gate-tamper-diff` 两次 `rev-parse` 合并为 1 次，工作区模式下互不依赖的 `diff` / `ls-files` 并行执行（stderr 与报错仍按原顺序处理）；ABAB 9 轮中位数 443ms → 307ms。
+  - 非仓库、空仓库、干净/脏仓库、子目录、裸仓库、含门禁篡改与中文路径的仓库共 8 类场景，新旧输出逐字段一致。
 - `doctor --repo` 新增 `projectProfile.formalChecks[]`：扫描 `.agents/skills`、`.pi/skills` 等目录下带 sync commit 的项目内校验技能，用 `git diff --name-only <sync> -- <覆盖文件>` 判定 `in-sync` / `stale` / `unknown-commit` / `no-sync-commit` / `no-coverage`，过期时告警（技能目录内的驱动脚本按“先提交再记 sync commit”必然晚于 sync commit，不参与判定）；`feature.md` / `bug-fix.md` / `design.md` / `perf.md` 收口时据此自动按 `/zee-prove` B 节复核。
 - Pi 扩展新增 `/zee-hud` 多行 HUD 仪表（`pi-extension/hud.ts`，`setWidget("zee-hud", …, aboveEditor)`）：
   - 工作流：当前运行 slug/状态/耗时、单元进度条与活动单元（含并行数、失败数）、委派预算条（达 70% 截断线变色并提示合流）、`resumeNext` 接棒、`decisions.tsv` 最近一条决策；

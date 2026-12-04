@@ -24,7 +24,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   assembleRoleBrief,
@@ -2453,7 +2453,28 @@ function repoHasAnyLockfile(repoRoot, pkgDirRel) {
   return false;
 }
 
-function cmdGateTamperDiff(args) {
+// 一次 rev-parse 同时判断是否仓库与 HEAD 是否可解析：退出码 0=有 HEAD，1 且输出了 git-dir=仓库但无 HEAD，其余=非仓库
+function probeGitHead(repo) {
+  const res = spawnSync("git", ["-C", repo, "rev-parse", "--git-dir", "--verify", "--quiet", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  const hasHeadCommit = res.status === 0;
+  return { isGitRepo: hasHeadCommit || (res.status === 1 && String(res.stdout || "").trim() !== ""), hasHeadCommit };
+}
+
+// 只读 git 查询并行起进程；stderr 回显与报错按调用顺序处理，结果与逐条 execFileSync 一致
+async function gitOutputsInOrder(repo, calls) {
+  const settled = await Promise.all(calls.map(({ args, maxBuffer }) => new Promise((resolve) => {
+    execFile("git", ["-C", repo, ...args], { encoding: "utf8", maxBuffer: maxBuffer ?? 1024 * 1024 }, (error, stdout, stderr) => resolve({ error, stdout, stderr }));
+  })));
+  const outputs = [];
+  for (const r of settled) {
+    if (r.stderr) process.stderr.write(r.stderr);
+    if (r.error) throw r.error;
+    outputs.push(r.stdout);
+  }
+  return outputs;
+}
+
+async function cmdGateTamperDiff(args) {
   const { flags, positional } = parseCommandFlags("gate-tamper-diff", args);
   if (flags.help) { usage(); return; }
   const repoRoot = path.resolve(flags.repo || positional[0] || process.cwd());
@@ -2546,11 +2567,7 @@ function cmdGateTamperDiff(args) {
     } catch {}
   };
 
-  let isGitRepo = false;
-  try {
-    execFileSync("git", ["-C", repoRoot, "rev-parse", "--git-dir"], { stdio: ["ignore", "pipe", "pipe"] });
-    isGitRepo = true;
-  } catch {}
+  const { isGitRepo, hasHeadCommit: headResolved } = probeGitHead(repoRoot);
 
   if (!isGitRepo) {
     const gateFilesTouched = [];
@@ -2653,26 +2670,38 @@ function cmdGateTamperDiff(args) {
   let compareHeadRef = null;
 
   if (useWorkingTree) {
-    let hasHeadCommit = false;
-    try { execFileSync("git", ["-C", repoRoot, "rev-parse", "--verify", "HEAD"], { stdio: ["ignore", "pipe", "ignore"] }); hasHeadCommit = true; } catch {}
-
-    if (hasHeadCommit) {
+    const q = ["-c", "core.quotepath=false"];
+    const bigDiff = 20 * 1024 * 1024;
+    const untrackedCall = { args: [...q, "ls-files", "--others", "--exclude-standard", "-z"] };
+    let untrackedOut = "";
+    if (headResolved) {
       compareBaseRef = "HEAD";
-      const statusOut = execFileSync("git", ["-C", repoRoot, "-c", "core.quotepath=false", "diff", "--name-status", "-z", "HEAD"], { encoding: "utf8" });
+      const [statusOut, diffOut, lsOut] = await gitOutputsInOrder(repoRoot, [
+        { args: [...q, "diff", "--name-status", "-z", "HEAD"] },
+        { args: [...q, "diff", "-U0", "HEAD"], maxBuffer: bigDiff },
+        untrackedCall,
+      ]);
       for (const entry of parseNameStatusZ(statusOut)) classifyFileStatus(entry.file, entry.status);
-      scanDiffText(execFileSync("git", ["-C", repoRoot, "-c", "core.quotepath=false", "diff", "-U0", "HEAD"], { encoding: "utf8", maxBuffer: 20 * 1024 * 1024 }));
+      scanDiffText(diffOut);
+      untrackedOut = lsOut;
     } else {
-      const cachedStatus = execFileSync("git", ["-C", repoRoot, "-c", "core.quotepath=false", "diff", "--name-status", "-z", "--cached"], { encoding: "utf8" });
+      const [cachedStatus, cachedDiff, unstagedStatus, unstagedDiff, lsOut] = await gitOutputsInOrder(repoRoot, [
+        { args: [...q, "diff", "--name-status", "-z", "--cached"] },
+        { args: [...q, "diff", "-U0", "--cached"], maxBuffer: bigDiff },
+        { args: [...q, "diff", "--name-status", "-z"] },
+        { args: [...q, "diff", "-U0"], maxBuffer: bigDiff },
+        untrackedCall,
+      ]);
       for (const entry of parseNameStatusZ(cachedStatus)) classifyFileStatus(entry.file, entry.status);
-      scanDiffText(execFileSync("git", ["-C", repoRoot, "-c", "core.quotepath=false", "diff", "-U0", "--cached"], { encoding: "utf8", maxBuffer: 20 * 1024 * 1024 }));
+      scanDiffText(cachedDiff);
 
       // 无 HEAD 时还要扫描已暂存文件在工作区继续修改但未再 stage 的内容
-      const unstagedStatus = execFileSync("git", ["-C", repoRoot, "-c", "core.quotepath=false", "diff", "--name-status", "-z"], { encoding: "utf8" });
       for (const entry of parseNameStatusZ(unstagedStatus)) classifyFileStatus(entry.file, entry.status === "A" ? "A" : "M");
-      scanDiffText(execFileSync("git", ["-C", repoRoot, "-c", "core.quotepath=false", "diff", "-U0"], { encoding: "utf8", maxBuffer: 20 * 1024 * 1024 }));
+      scanDiffText(unstagedDiff);
+      untrackedOut = lsOut;
     }
 
-    for (const rel of execFileSync("git", ["-C", repoRoot, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z"], { encoding: "utf8" }).split("\0").filter(Boolean)) {
+    for (const rel of untrackedOut.split("\0").filter(Boolean)) {
       classifyFileStatus(rel, "?");
       scanTextFile(rel);
     }
@@ -3853,24 +3882,24 @@ async function cmdRecommendModels(args) {
   }, null, 2));
 }
 
-function detectProjectProfile(targetRepo, verifyCtlPath, verifySkillPath, projectJsonExists) {
-  let isGitRepo = false;
-  let hasHeadCommit = false;
-  let dirtyFilesCount = 0;
+// 常见情况（有工作区的仓库）只起 1 个 git 进程；status 失败（非仓库/裸仓）再用 rev-parse 区分
+function probeGitWorkTree(targetRepo) {
   try {
-    execFileSync("git", ["-C", targetRepo, "rev-parse", "--git-dir"], { stdio: ["ignore", "pipe", "pipe"] });
-    isGitRepo = true;
+    const out = execFileSync("git", ["-C", targetRepo, "status", "--porcelain=v2", "--branch", "--no-ahead-behind"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    const lines = out.split(/\r?\n/).filter(Boolean);
+    const oidLine = lines.find((l) => l.startsWith("# branch.oid ")) || "";
+    return {
+      isGitRepo: true,
+      hasHeadCommit: oidLine !== "" && oidLine !== "# branch.oid (initial)",
+      dirtyFilesCount: lines.filter((l) => !l.startsWith("#")).length,
+    };
   } catch {}
-  if (isGitRepo) {
-    try {
-      execFileSync("git", ["-C", targetRepo, "rev-parse", "--verify", "--quiet", "HEAD"], { stdio: ["ignore", "pipe", "pipe"] });
-      hasHeadCommit = true;
-    } catch {}
-    try {
-      const st = execFileSync("git", ["-C", targetRepo, "status", "--porcelain"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-      dirtyFilesCount = st ? st.split(/\r?\n/).length : 0;
-    } catch {}
-  }
+  const probe = probeGitHead(targetRepo);
+  return { isGitRepo: probe.isGitRepo, hasHeadCommit: probe.hasHeadCommit, dirtyFilesCount: 0 };
+}
+
+function detectProjectProfile(targetRepo, verifyCtlPath, verifySkillPath, projectJsonExists) {
+  const { isGitRepo, hasHeadCommit, dirtyFilesCount } = probeGitWorkTree(targetRepo);
 
   let packageManager = null;
   const detectedCmds = { test: null, lint: null, typecheck: null, build: null, dev: null };
@@ -4331,7 +4360,7 @@ if (isMainCliEntry) {
       case "cleanup-worktrees": cmdCleanupWorktrees(rest); break;
       case "sandbox-export": cmdSandboxExport(rest); break;
       case "sandbox-clean": cmdSandboxClean(rest); break;
-      case "gate-tamper-diff": cmdGateTamperDiff(rest); break;
+      case "gate-tamper-diff": await cmdGateTamperDiff(rest); break;
       case "recommend-models": await cmdRecommendModels(rest); break;
       case "resolve-model": cmdResolveModel(rest); break;
       case "provider-health": cmdProviderHealth(rest); break;

@@ -2296,6 +2296,108 @@ test("Batch R2-e：worker-guard 封锁 bash/powershell 写入受保护门禁与 
   }
 });
 
+test("worker-guard 补漏：mv -t、cd 后的相对路径、PowerShell New-Item 与只读角色终端写入", async () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "zee-wg-w14-"));
+  const saved = Object.fromEntries(
+    ["ZEE_WORKER", "ZEE_ROLE", "ZEE_ALLOW_GATE_BOOTSTRAP", "ZEE_BUS_DIR"].map((k) => [k, process.env[k]]),
+  );
+  try {
+    fs.mkdirSync(path.join(repo, ".agents"), { recursive: true });
+    fs.mkdirSync(path.join(repo, "src"), { recursive: true });
+    fs.mkdirSync(path.join(repo, "archive"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, ".agents", "zee.project.json"),
+      JSON.stringify({ riskPaths: ["protected.txt"] }),
+      "utf8",
+    );
+    process.env.ZEE_WORKER = "1";
+    delete process.env.ZEE_ALLOW_GATE_BOOTSTRAP;
+    delete process.env.ZEE_BUS_DIR;
+
+    // 1. 所有子代理：受保护路径的终端写入补漏
+    process.env.ZEE_ROLE = "coder";
+    const mc = createMockPi({ cwd: repo });
+    zeeWorkerGuard(mc.pi);
+    const mustBlock = [
+      ["bash", "mv -t archive protected.txt"],
+      ["bash", "mv --target-directory=archive protected.txt"],
+      ["bash", "cd src && printf changed > ../hooks.json"],
+      ["bash", "cd src; cp /tmp/x ../protected.txt"],
+      ["bash", "pushd src && echo x > ../hooks.json"],
+      ["powershell", "New-Item -Path hooks.json -ItemType File -Value changed -Force"],
+      ["powershell", "ni hooks.json -Force"],
+      ["powershell", "Rename-Item -Path protected.txt -NewName old.txt"],
+      ["powershell", "'x' | Tee-Object -FilePath hooks.json"],
+      ["powershell", "Set-Location src; Set-Content -Path ../hooks.json -Value x"],
+    ];
+    for (const [toolName, command] of mustBlock) {
+      if (toolName === "bash") {
+        assert.equal(detectProtectedPathBashWrite(command, repo)?.protected, true, `必须命中: ${command}`);
+      }
+      const res = await mc.emit("tool_call", { toolName, input: { command } });
+      assert.equal(res?.block, true, `必须拦截: ${command}`);
+    }
+    const coderAllow = [
+      ["bash", "cd src && printf changed > app.txt"],
+      ["bash", "mv -t archive src/a.txt"],
+      ["bash", "cd archive && echo x > notes.md"],
+      ["powershell", "New-Item -Path src/new.ts -ItemType File"],
+    ];
+    for (const [toolName, command] of coderAllow) {
+      const res = await mc.emit("tool_call", { toolName, input: { command } });
+      assert.equal(res, undefined, `coder 不得误拦: ${command}`);
+    }
+
+    // 2. 只读角色：终端写入与 write 工具同一规则，只允许总线、运行根与 /tmp/zee-*
+    const busDir = path.join(getRunsRoot(), "wg-w1-test");
+    process.env.ZEE_BUS_DIR = busDir;
+    process.env.ZEE_ROLE = "reviewer";
+    const mr = createMockPi({ cwd: repo });
+    zeeWorkerGuard(mr.pi);
+    const readOnlyBlock = [
+      ["bash", "printf changed > app.txt"],
+      ["bash", "echo x >> src/a.ts"],
+      ["bash", "cp /tmp/x src/a.ts"],
+      ["bash", "rm -f src/a.ts"],
+      ["bash", "touch src/new.ts"],
+      ["bash", "sed -i 's/a/b/' src/a.ts"],
+      ["bash", "cd src && echo x > a.ts"],
+      ["bash", "git checkout -- src/a.ts"],
+      ["bash", "npm test > test-output.log 2>&1"],
+      ["powershell", "Set-Content -Path src/a.ts -Value x"],
+    ];
+    for (const [toolName, command] of readOnlyBlock) {
+      const res = await mr.emit("tool_call", { toolName, input: { command } });
+      assert.equal(res?.block, true, `只读角色必须拦截终端写入: ${command}`);
+    }
+    const tmpZee = path.join(os.tmpdir(), "zee-wg-w1-out").replace(/\\/g, "/");
+    const busPosix = busDir.replace(/\\/g, "/");
+    const readOnlyAllow = [
+      ["bash", "git diff --stat"],
+      ["bash", "cat src/a.ts | grep foo"],
+      ["bash", "node --test tests/a.test.mjs 2>&1 | tail -5"],
+      ["bash", "npm test > /dev/null 2>&1"],
+      ["bash", "echo err > /dev/stderr"],
+      ["bash", "echo ok > /tmp/zee-review/out.txt"],
+      ["bash", `echo ok > "${tmpZee}/report.md"`],
+      ["bash", `echo ok > "${busPosix}/review.md"`],
+      ["bash", 'echo ok > "$ZEE_BUS_DIR/review.md"'],
+      ["bash", "dir > NUL"],
+      ["powershell", `Set-Content -Path "${tmpZee}/out.txt" -Value hello`],
+    ];
+    for (const [toolName, command] of readOnlyAllow) {
+      const res = await mr.emit("tool_call", { toolName, input: { command } });
+      assert.equal(res, undefined, `只读角色不得误拦: ${command}`);
+    }
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test("Batch R2-f：报错签名感知停滞检测、严格 night conversationId:null 隔离与 >8KB @file 提示词传输", async () => {
   // 1. extractToolErrorSignature 归一抖动 token（时间戳/hex/耗时）并区分不同报错
   const sig1 = extractToolErrorSignature({ exitCode: 1, content: [{ type: "text", text: "2026-12-03T10:00:00Z [a1b2c3d4] TypeError: foo is not a function at a.ts:12:5 (42ms)" }] });

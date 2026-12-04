@@ -758,3 +758,33 @@ test("Batch R1: getRunsRoot / resolveDefaultMaxDelegates / readProjectConfigCach
     fs.rmSync(nonGitDir, { recursive: true, force: true });
   }
 });
+
+test("evaluateDestructiveCommand 拦截删除远端受保护主干分支", () => {
+  const repo = makeTempRepo();
+  try {
+    for (const cmd of [
+      "git push --delete origin main",
+      "git push origin --delete main",
+      "git push -d origin master",
+      "git push origin :main",
+      "git push origin :refs/heads/main",
+      "git push origin +:main",
+      "git push -fd origin main",
+      'bash -c "git push origin --delete main"',
+    ]) {
+      assert.ok(evaluateDestructiveCommand(cmd, repo), `必须拦截: ${cmd}`);
+    }
+    for (const cmd of [
+      "git push origin --delete feature/x",
+      "git push origin :feature/x",
+      "git push -d origin v1.0.0",
+      "git push origin main",
+      "git push -u origin feature/x",
+      "git push origin main:main",
+    ]) {
+      assert.equal(evaluateDestructiveCommand(cmd, repo), null, `不得误拦: ${cmd}`);
+    }
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

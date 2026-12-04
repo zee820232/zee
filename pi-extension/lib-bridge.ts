@@ -79,6 +79,7 @@ export const {
 	isReadOnlyRoleWriteAllowed,
 	isWithinDir,
 	isWriteAllowedUnderGate,
+	normalizeShellPath,
 	splitShellSegments,
 	stripHeredocBodies,
 	tokenizeShell,

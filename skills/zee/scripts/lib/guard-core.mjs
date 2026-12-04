@@ -968,7 +968,7 @@ function resolveDeleteCandidate(target) {
 }
 
 // shell 语境的路径：$PWD / ${PWD}、裸 $HOME，以及 Windows 上 Git Bash / Cygwin 的 /c/... 盘符写法
-function normalizeShellPath(rawPath, cwd) {
+export function normalizeShellPath(rawPath, cwd) {
   let cleaned = String(rawPath || "").trim();
   const base = cwd || process.cwd();
   const pwd = cleaned.match(/^(?:\$PWD|\$\{PWD\})(?=$|[\\/])/);
@@ -1224,6 +1224,7 @@ function checkTrunkForcePush(allCmds, cwd) {
       let isForce = false;
       let isAllOrMirror = false;
       let isMirror = false;
+      let isDelete = false;
       const positionals = [];
       const pushArgs = tokens.slice(subIdx + 1);
       for (let i = 0; i < pushArgs.length; i++) {
@@ -1233,6 +1234,9 @@ function checkTrunkForcePush(allCmds, cwd) {
           a.startsWith("--force-with-lease=") || (/^-[a-zA-Z]*f[a-zA-Z]*$/.test(a) && !a.startsWith("--"))
         ) {
           isForce = true;
+          if (/^-[a-zA-Z]*d/.test(a)) isDelete = true;
+        } else if (a === "--delete" || /^-[a-zA-Z]*d[a-zA-Z]*$/.test(a)) {
+          isDelete = true;
         } else if (a === "--all" || a === "--mirror") {
           isAllOrMirror = true;
           if (a === "--mirror") isMirror = true;
@@ -1246,6 +1250,15 @@ function checkTrunkForcePush(allCmds, cwd) {
       if (refspecs.some((s) => s.startsWith("+"))) isForce = true;
       // --mirror 本身就会强制覆盖并删除远端多余分支，不需要 --force
       if (isMirror) return "检测到镜像推送 (git push --mirror)，会强制覆盖或删除远端全部分支";
+      // 删除远端分支：--delete <分支>，或 refspec 写成 :<分支>
+      for (const spec of refspecs) {
+        const cleaned = spec.replace(/^\+/, "");
+        const deleted = isDelete ? cleaned : cleaned.startsWith(":") ? cleaned.slice(1) : "";
+        const branchName = deleted.replace(/^refs\/heads\//, "");
+        if (PROTECTED_BRANCHES.has(branchName)) {
+          return `检测到删除远端受保护主干分支 "${branchName}" (git push --delete)`;
+        }
+      }
       if (!isForce) continue;
 
       if (isAllOrMirror) {

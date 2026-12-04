@@ -4,7 +4,7 @@
  * 供 zee_subagent 启动的 Pi 子进程通过 `-ne -e worker-guard.ts` 挂载：
  * 1. 对所有角色执行项目 denyCommands（token 边界匹配）与跨平台破坏性命令拦截
  * 2. 对所有 ZEE_WORKER=1 子代理（含 coder/ui，除非 ZEE_ALLOW_GATE_BOOTSTRAP=1）物理封锁受保护门禁与 riskPaths 修改（覆盖 write/edit 及 bash/powershell 写入）
- * 3. 对只读/门禁角色（scout / architect / judge / verifier / reviewer）拦截 write/edit 写入仓库源码
+ * 3. 对只读/门禁角色（scout / architect / judge / verifier / reviewer）拦截 write/edit 与终端命令写入仓库源码
  */
 
 import * as fs from "node:fs";
@@ -17,6 +17,7 @@ import {
 	isProtectedGateOrRiskPath,
 	isReadOnlyRoleWriteAllowed,
 	isWithinDir,
+	normalizeShellPath,
 	splitShellSegments,
 	tokenizeShell,
 } from "./lib-bridge.ts";
@@ -34,7 +35,21 @@ const DIRECT_MUTATE_PROGS = new Set([
 const TWO_ARG_DEST_PROGS = new Set(["cp", "mv", "ln", "install"]);
 const PS_MUTATE_PROGS = new Set([
 	"set-content", "add-content", "out-file", "sc", "ac", "remove-item", "ri", "move-item", "mi", "copy-item", "cpi", "clear-content", "clc",
+	"new-item", "ni", "rename-item", "rni", "tee-object", "export-csv", "epcsv", "export-clixml",
 ]);
+// 第一个位置参数是路径、第二个位置参数是 -Value / -Encoding 等的 cmdlet
+const PS_SINGLE_PATH_PROGS = new Set([
+	"set-content", "sc", "add-content", "ac", "out-file", "clear-content", "clc", "new-item", "ni",
+	"tee-object", "export-csv", "epcsv", "export-clixml",
+]);
+const PS_PATH_PARAMS = new Set(["-path", "-literalpath", "-lp", "-pspath", "-filepath", "-destination"]);
+const PS_VALUE_PARAMS = new Set([
+	"-value", "-itemtype", "-type", "-encoding", "-filter", "-include", "-exclude", "-inputobject", "-width",
+	"-delimiter", "-stream", "-credential", "-variable", "-erroraction", "-ea", "-warningaction", "-wa",
+	"-outvariable", "-ov", "-errorvariable", "-ev",
+]);
+const CD_PROGS = new Set(["cd", "pushd", "chdir", "set-location", "sl", "push-location"]);
+const NULL_SINK_RE = /^(?:\/dev\/(?:null|stdin|stdout|stderr|tty|fd\/\d+)|nul|con|\$null)$/i;
 const INLINE_WRITE_RE =
 	/\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|rmSync|unlinkSync|unlink|renameSync|rename|truncateSync|truncate|write_text|write_bytes|os\.remove|os\.unlink|shutil\.(?:copy|move|rmtree)|Path\([^)]+\)\.unlink)\b|\bopen\s*\([^)]*['"][^'"]*[wax+][^'"]*['"]/i;
 
@@ -59,7 +74,7 @@ function stripLeadingEnv(tokens: string[]): string[] {
 
 function normalizeCandidateTokenPath(raw: string): string {
 	const cleaned = String(raw || "").trim().replace(/^["']|["']$/g, "");
-	if (!cleaned || cleaned === "-" || cleaned === "/dev/null" || cleaned === "nul" || cleaned.startsWith("&")) return "";
+	if (!cleaned || cleaned === "-" || NULL_SINK_RE.test(cleaned) || cleaned.startsWith("&")) return "";
 	return cleaned;
 }
 
@@ -166,7 +181,11 @@ function collectCandidateWriteTargetsFromSegment(segment: string, cwd?: string):
 		}
 		if (targetDir) {
 			targets.push(targetDir);
-			for (const src of positionals) targets.push(path.join(targetDir, path.basename(src)));
+			for (const src of positionals) {
+				targets.push(path.join(targetDir, path.basename(src)));
+				// mv -t 同样会移走源路径
+				if (verb === "mv") targets.push(src);
+			}
 		} else if (positionals.length >= 2) {
 			const dst = positionals[positionals.length - 1];
 			targets.push(dst);
@@ -310,19 +329,45 @@ function collectCandidateWriteTargetsFromSegment(segment: string, cwd?: string):
 	}
 
 	if (PS_MUTATE_PROGS.has(verb)) {
+		const paths: string[] = [];
+		const names: string[] = [];
+		const positionals: string[] = [];
 		for (let i = 0; i < cleanArgs.length; i++) {
 			const a = cleanArgs[i];
-			const low = a.toLowerCase();
-			if (["-path", "-literalpath", "-filepath", "-destination"].includes(low) && i + 1 < cleanArgs.length) {
-				const p = normalizeCandidateTokenPath(cleanArgs[i + 1]);
-				if (p) targets.push(p);
-				i += 1;
-				continue;
-			}
 			if (!a.startsWith("-")) {
 				const p = normalizeCandidateTokenPath(a);
-				if (p) targets.push(p);
+				if (p) positionals.push(p);
+				continue;
 			}
+			// PowerShell 参数可写成 -Path:value
+			const colon = a.indexOf(":");
+			const param = (colon > 0 ? a.slice(0, colon) : a).toLowerCase();
+			const isName = param === "-name" || param === "-newname";
+			if (!PS_PATH_PARAMS.has(param) && !isName && !PS_VALUE_PARAMS.has(param)) continue;
+			let value = colon > 0 ? a.slice(colon + 1) : "";
+			if (colon <= 0 && i + 1 < cleanArgs.length) {
+				value = cleanArgs[i + 1];
+				i += 1;
+			}
+			const p = normalizeCandidateTokenPath(value);
+			if (!p) continue;
+			if (PS_PATH_PARAMS.has(param)) paths.push(p);
+			else if (isName) names.push(p);
+		}
+		const isRename = verb === "rename-item" || verb === "rni";
+		if (isRename) {
+			const rest = [...positionals];
+			if (paths.length === 0 && rest.length > 0) paths.push(rest.shift() || "");
+			if (names.length === 0 && rest.length > 0) names.push(rest.shift() || "");
+		} else if (PS_SINGLE_PATH_PROGS.has(verb)) {
+			if (paths.length === 0 && positionals.length > 0) paths.push(positionals[0]);
+		} else {
+			paths.push(...positionals);
+		}
+		targets.push(...paths);
+		for (const name of names) {
+			// New-Item -Name 建在 -Path 目录下；Rename-Item -NewName 与原路径同目录
+			targets.push(path.join(isRename ? path.dirname(paths[0] || ".") : paths[0] || ".", name));
 		}
 		return targets;
 	}
@@ -339,7 +384,8 @@ function collectCandidateWriteTargetsFromSegment(segment: string, cwd?: string):
 		if (inlineCode && INLINE_WRITE_RE.test(inlineCode)) {
 			for (const m of inlineCode.matchAll(/["'`]([^"'`\r\n]{2,200})["'`]/g)) {
 				const p = normalizeCandidateTokenPath(m[1]);
-				if (p) targets.push(p);
+				// 只取像路径的字符串（含分隔符或点、或磁盘上已存在），避免把模块名、编码名当成写入目标
+				if (p && (/[\\/.]/.test(p) || Boolean(cwd && fs.existsSync(path.resolve(cwd, p))))) targets.push(p);
 			}
 		}
 		return targets;
@@ -348,22 +394,50 @@ function collectCandidateWriteTargetsFromSegment(segment: string, cwd?: string):
 	return targets;
 }
 
+function expandLeadingEnvVar(raw: string): string {
+	const m = raw.match(/^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/);
+	if (!m) return raw;
+	const name = m[1] || m[2];
+	// $PWD / $HOME 交给 normalizeShellPath 按虚拟工作目录处理
+	if (name === "PWD" || name === "HOME") return raw;
+	const value = process.env[name];
+	return value ? value + raw.slice(m[0].length) : raw;
+}
+
+function resolveCandidatePath(raw: string, cwd: string): string {
+	return normalizeShellPath(expandLeadingEnvVar(raw), cwd);
+}
+
+/** 终端命令会写入的路径；相对路径按 cd / pushd / Set-Location 之后的目录解析为绝对路径 */
+function collectBashWriteTargets(command: string, cwd: string): { raw: string; abs: string }[] {
+	const trimmed = String(command || "").trim();
+	if (!trimmed) return [];
+	const results: { raw: string; abs: string }[] = [];
+	// getAllNestedCommands 会展开喂给 shell 的 heredoc 正文，其余 heredoc 正文按数据丢弃
+	for (const cmd of getAllNestedCommands(trimmed, 5)) {
+		let virtualCwd = cwd || process.cwd();
+		for (const seg of splitShellSegments(cmd)) {
+			const tokens = stripLeadingEnv(tokenizeShell(seg));
+			if (tokens.length > 0 && CD_PROGS.has(exeBasename(tokens[0]))) {
+				const dirArg = tokens.slice(1).find((t) => !t.startsWith("-")) ?? (tokens.length === 1 ? "~" : "");
+				if (dirArg) virtualCwd = resolveCandidatePath(dirArg, virtualCwd);
+				continue;
+			}
+			for (const raw of collectCandidateWriteTargetsFromSegment(seg, virtualCwd)) {
+				results.push({ raw, abs: resolveCandidatePath(raw, virtualCwd) });
+			}
+		}
+	}
+	return results;
+}
+
 export function detectProtectedPathBashWrite(
 	command: string,
 	cwd: string,
 ): { protected: true; ruleId: string; relPath: string } | null {
-	const trimmed = String(command || "").trim();
-	if (!trimmed) return null;
-	// getAllNestedCommands 会展开喂给 shell 的 heredoc 正文，其余 heredoc 正文按数据丢弃
-	const allCmds = getAllNestedCommands(trimmed, 5);
-	for (const cmd of allCmds) {
-		for (const seg of splitShellSegments(cmd)) {
-			const candidates = collectCandidateWriteTargetsFromSegment(seg, cwd);
-			for (const rawTarget of candidates) {
-				const hit = isProtectedGateOrRiskPath(rawTarget, cwd);
-				if (hit?.protected) return hit;
-			}
-		}
+	for (const target of collectBashWriteTargets(command, cwd)) {
+		const hit = isProtectedGateOrRiskPath(target.abs, cwd);
+		if (hit?.protected) return hit;
 	}
 	return null;
 }
@@ -399,6 +473,18 @@ export default function zeeWorkerGuard(pi: ExtensionAPI) {
 					return {
 						block: true,
 						reason: `[zee-worker:${role || "worker"} 门禁保护] 禁止子代理通过终端命令修改受保护门禁或高危路径 "${protectedBashHit.relPath}" (${protectedBashHit.ruleId})。`,
+					};
+				}
+			}
+			if (WRITE_LOCKED_ROLES.has(role)) {
+				// 只读/门禁角色的终端写入与 write 工具同一规则
+				const denied = collectBashWriteTargets(command, ctx.cwd).find(
+					(t) => !isReadOnlyRoleWriteAllowed(t.abs, ctx.cwd, extraAllowedDirs),
+				);
+				if (denied) {
+					return {
+						block: true,
+						reason: `[zee-worker:${role}] 只读/门禁角色禁止通过终端命令写入 "${denied.raw}"（仅允许写入 ~/.local/state/zee/runs/ 或 /tmp/zee-*）。`,
 					};
 				}
 			}

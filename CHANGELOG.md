@@ -36,6 +36,10 @@
   - `git push --mirror` 视为强推；Windows 下 `/c/…`、`/cygdrive/c/…` 路径按盘符路径判断；
   - 修复误拦：`psql -c "SELECT 1" | grep "DROP DATABASE prod"` 不再拦截（DROP 文本须在数据库客户端本身或其上游）；
   - 残留风险：解释器内的删除（`node -e`、`python -c`）和经变量间接引用的目标仍不在检测范围；这层守卫只防误操作，不是沙箱。
+- **子代理写入守卫补漏（`worker-guard.ts`, `guard-core.mjs`）**：
+  - 只读/门禁角色（scout / architect / judge / verifier / reviewer）的终端写入（重定向、`cp`/`mv`/`rm`/`touch`/`sed -i`、PowerShell 写文件 cmdlet）与 `write` 工具同一规则：只允许写总线、运行根与 `/tmp/zee-*`；
+  - 受保护门禁与 riskPaths 判断补上 `mv -t`、`cd`/`pushd`/`Set-Location` 之后的相对路径、PowerShell `New-Item`/`Rename-Item`/`Tee-Object`；
+  - 拦截删除远端受保护主干分支（`git push --delete origin main`、`git push origin :main`）。
 
 ### Added — 专项技能与 HUD 扩展能力
 - 从 `cursor/plugins/pstack`（commit `4d5593e`）移植 3 个专项技能，全部只能显式调用：

@@ -1204,7 +1204,7 @@ function readEventsFromRun(runDir, maxEvents = 20) {
 function findActiveRunsForRepo(repoPath, maxAgeMs = 24 * 60 * 60 * 1000) {
   if (!repoPath) return [];
   const now = Date.now();
-  return listRunEntries({ repoPaths: [repoPath] })
+  return listRunEntries({ repoPaths: [repoPath], strict: true })
     .filter((e) => !TERMINAL_RUN_STATUSES.has(runStatus(e.state)) && !isRunStale(e, maxAgeMs, now))
     .map(({ state, runDir, tsMs }) => ({ state, busDir: runDir, tsMs }))
     .sort((a, b) => b.tsMs - a.tsMs);
@@ -1251,7 +1251,7 @@ function cmdListRuns(args) {
   const stateByBus = new Map();
   const allDecisions = [];
 
-  const entries = listRunEntries(!includeAll && rawRepo ? { repoPaths: [rawRepo] } : { all: true });
+  const entries = listRunEntries(!includeAll && rawRepo ? { repoPaths: [rawRepo], strict: true } : { all: true, strict: true });
   for (const { state: st, runDir, slug } of entries) {
     try {
       const effectiveBus = st.busDir || runDir;
@@ -1544,7 +1544,7 @@ function cmdRecall(args) {
   const decisions = [];
   let supersededDecisionCount = 0;
   // 候选键含 git 根：从仓库子目录调用也能找到运行
-  for (const { state: st, runDir, slug, tsMs } of listRunEntries({ repoPaths: [repoRoot] })) {
+  for (const { state: st, runDir, slug, tsMs } of listRunEntries({ repoPaths: [repoRoot], strict: true })) {
     try {
       if (tsMs >= cutoffMs) {
         runs.push({

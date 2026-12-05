@@ -111,19 +111,24 @@ export function collectRunRepoKeys(repoPaths, { includeGitRoot = true } = {}) {
   return [...keys];
 }
 
+const MISSING_DIR_CODES = new Set(["ENOENT", "ENOTDIR"]);
+
 /**
  * 列出运行，返回 { state, runDir, slug, statePath, tsMs }，按扫描顺序。
  * repoPaths 给定时只看这些仓库（含 git 根）的运行目录；all 为 true 时扫描运行根下的全部仓库。
  * 仓库目录不是目录、state.json 缺失或损坏、读不到时间戳（并发删除）的条目跳过；同一 runDir 只出现一次。
+ * strict 为 true 时，目录读失败（不存在除外，如权限不足）照常抛出：CLI 用它把读失败报出来，
+ * 而不是当成“没有运行”；Pi 与 Stop 钩子用默认值，跳过读不了的目录。
  */
-export function listRunEntries({ repoPaths = [], all = false, includeGitRoot = true } = {}) {
+export function listRunEntries({ repoPaths = [], all = false, includeGitRoot = true, strict = false } = {}) {
   const runsRoot = getRunsRoot();
   if (!fs.existsSync(runsRoot)) return [];
   let repoDirs;
   if (all) {
     try {
       repoDirs = fs.readdirSync(runsRoot).map((name) => path.join(runsRoot, name));
-    } catch {
+    } catch (err) {
+      if (strict && !MISSING_DIR_CODES.has(err?.code)) throw err;
       return [];
     }
   } else {
@@ -136,7 +141,8 @@ export function listRunEntries({ repoPaths = [], all = false, includeGitRoot = t
     try {
       if (!fs.statSync(repoDir).isDirectory()) continue;
       slugs = fs.readdirSync(repoDir);
-    } catch {
+    } catch (err) {
+      if (strict && !MISSING_DIR_CODES.has(err?.code)) throw err;
       continue;
     }
     for (const slug of slugs) {

@@ -1107,3 +1107,41 @@ test("run-store：listRunEntries 按仓库与 git 根列出运行，跳过损坏
     fs.rmSync(outsider, { recursive: true, force: true });
   }
 });
+
+test("run-store：strict 模式把运行目录读失败报出来，默认模式跳过", () => {
+  const prevRoot = process.env.ZEE_RUNS_ROOT;
+  const runsRoot = fs.mkdtempSync(path.join(os.tmpdir(), "zee-runstore-strict-"));
+  const repo = makeTempRepo();
+  const other = makeTempRepo();
+  const originalReaddir = fs.readdirSync;
+  try {
+    process.env.ZEE_RUNS_ROOT = runsRoot;
+    const repoDir = path.join(runsRoot, repoKeyFor(repo));
+    fs.mkdirSync(path.join(repoDir, "r1"), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, "r1", "state.json"), JSON.stringify({ status: "running", updatedAt: new Date().toISOString() }));
+    assert.equal(listRunEntries({ repoPaths: [repo], strict: true }).length, 1);
+
+    // 模拟权限不足：CLI 必须报错，不能当成“没有运行”
+    fs.readdirSync = function (target, ...rest) {
+      if (path.resolve(String(target)) === path.resolve(repoDir)) {
+        const err = new Error(`EACCES: permission denied, scandir '${target}'`);
+        err.code = "EACCES";
+        throw err;
+      }
+      return originalReaddir.call(this, target, ...rest);
+    };
+    assert.deepEqual(listRunEntries({ repoPaths: [repo] }), []);
+    assert.throws(() => listRunEntries({ repoPaths: [repo], strict: true }), /EACCES/);
+    assert.throws(() => listRunEntries({ all: true, strict: true }), /EACCES/);
+    fs.readdirSync = originalReaddir;
+
+    // 仓库键不存在或是文件时，strict 模式同样跳过
+    assert.deepEqual(listRunEntries({ repoPaths: [other], strict: true }), []);
+    fs.writeFileSync(path.join(runsRoot, repoKeyFor(other)), "not a dir", "utf8");
+    assert.deepEqual(listRunEntries({ repoPaths: [other], strict: true }), []);
+  } finally {
+    fs.readdirSync = originalReaddir;
+    if (prevRoot === undefined) delete process.env.ZEE_RUNS_ROOT; else process.env.ZEE_RUNS_ROOT = prevRoot;
+    for (const dir of [runsRoot, repo, other]) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

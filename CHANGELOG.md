@@ -53,6 +53,10 @@
 - **测试不再受宿主环境影响（`tests/zee-tool.test.mjs`, `tests/install.test.mjs`）**：
   - `zee-tool` 测试的子进程原先继承宿主会话的 `PI_MODEL` 等变量，在 Pi 里跑 `npm test` 时 resolve-model 把作者家族推断为当前会话模型，用例失败；现在子进程去掉 `PI_*`、`ANTIGRAVITY_*`、`T3CODE_*`、`CODEX_*`、`CLAUDECODE` 等宿主变量，用例需要时显式传入；
   - `install` 测试在 Windows 上用目录联接（junction）模拟悬空软链，未开开发者模式时不再报 `EPERM: operation not permitted, symlink`。
+- **state.json 只有一个读写入口（新增 `skills/zee/scripts/lib/run-store.mjs`）**：
+  - 原先 CLI、Pi 扩展、AGY Stop 钩子各自读写 state.json（7 处写入、6 个查找函数），会话匹配、过期判断、状态大小写各写一份，本轮 E3、K3 这类缺陷都由此产生。现在写入统一走「加锁 → 重读 → 原子写入」，查找统一走 `listRunEntries`，会话规则只在一处定义（owner / visible / reminder 三种，各调用点沿用原规则），派发账本与用量累加两端共用；
+  - 新旧对照：查找 122 项中 113 项一致，预算与状态写入 92 项全部一致；
+  - 行为变化：`mode`/`status` 不再区分大小写；`conversationId` 不是字符串时按未绑定会话处理；`recall` 从仓库子目录调用也能找到运行，仓库键是文件时不再报 `ENOTDIR`；内容是 JSON 数组的损坏 state.json 不再被 `list-runs`/`recall` 列出。
 
 ### Added — 专项技能与 HUD 扩展能力
 - 从 `cursor/plugins/pstack`（commit `4d5593e`）移植 3 个专项技能，全部只能显式调用：

@@ -23,6 +23,7 @@ import {
   findHealthyPiFallback,
   recordModelCooldown,
 } from "../skills/zee/scripts/lib/provider-health.mjs";
+import { repoKeyFor } from "../skills/zee/scripts/lib/repo-utils.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -2602,5 +2603,71 @@ test("lib-bridge：旧版 guard-core 缓存兜底与禁止 pi-extension 直接�
   for (const rel of ["pi-extension/index.ts", "pi-extension/hud.ts", "pi-extension/worker-guard.ts"]) {
     const src = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
     assert.equal(directMjsImportRe.test(src), false, `${rel} 不得直接静态导入 ../skills/*.mjs，须经由 ./lib-bridge.ts`);
+  }
+});
+
+test("运行查找：夜间提醒、HUD、单元进度与压缩胶囊按各自的会话规则挑选最新运行", async () => {
+  const prevStale = process.env.ZEE_NIGHT_STALE_MS;
+  delete process.env.ZEE_NIGHT_STALE_MS;
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "zee-run-find-"));
+  const repo2 = fs.mkdtempSync(path.join(os.tmpdir(), "zee-run-find2-"));
+  const now = Date.now();
+  const at = (msAgo) => new Date(now - msAgo).toISOString();
+  const writeRun = (cwd, slug, fields) => {
+    const runDir = path.join(getRunsRoot(), repoKeyFor(cwd), slug);
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(path.join(runDir, "state.json"), JSON.stringify({ slug, ...fields }, null, 2), "utf8");
+    return runDir;
+  };
+  try {
+    writeRun(repo, "night-a", {
+      mode: "night",
+      status: "running",
+      conversationId: "s-a",
+      resumeNext: "U2",
+      updatedAt: at(180_000),
+      units: [
+        { id: "U1", status: "done" },
+        { id: "U2", status: "in_progress" },
+        { id: "U3", status: "pending" },
+      ],
+    });
+    const nightB = writeRun(repo, "night-b", { mode: "night", status: "running", resumeNext: "B1", updatedAt: at(120_000) });
+    writeRun(repo, "std-d", { mode: "standard", status: "running", updatedAt: at(60_000) });
+    writeRun(repo, "night-done", { mode: "night", status: "completed", updatedAt: at(30_000) });
+    writeRun(repo, "night-stale", { mode: "night", status: "running", conversationId: "s-a", updatedAt: at(48 * 3600_000) });
+
+    // 夜间提醒：带会话 ID 只认本会话的运行，不带会话 ID 认任意运行；过期与已完成的不算
+    assert.deepEqual(findUnfinishedNightRun(repo, "s-a"), { slug: "night-a", resumeNext: "U2" });
+    assert.deepEqual(findUnfinishedNightRun(repo, ""), { slug: "night-b", resumeNext: "B1" });
+    assert.equal(findUnfinishedNightRun(repo, "s-zzz"), null);
+    // HUD：任意会话、任意模式的最新活跃运行
+    assert.equal(readActiveHudRun(repo)?.slug, "std-d");
+    // 单元进度：只看已拆分单元的运行
+    assert.deepEqual(readActiveRunUnitProgress(repo), { slug: "night-a", currentUnitId: "U2", done: 1, total: 3, label: "U2(1/3)" });
+    // 最新的未完成夜间运行已有晨报时不提醒，也不回退到更旧的运行
+    fs.writeFileSync(path.join(nightB, "morning-report.md"), "# 晨报\n", "utf8");
+    assert.equal(findUnfinishedNightRun(repo, ""), null);
+
+    // 压缩胶囊：运行未绑定会话、请求未带会话 ID、或两者相同才可见
+    writeRun(repo2, "compact-p", { mode: "standard", status: "running", conversationId: "s-other", updatedAt: at(60_000) });
+    writeRun(repo2, "compact-q", { mode: "standard", status: "planned", updatedAt: at(120_000) });
+    for (const [sessionId, expected] of [
+      ["s-me", "compact-q"],
+      ["", "compact-p"],
+      ["s-other", "compact-p"],
+    ]) {
+      const m = createMockPi({ cwd: repo2, sessionId });
+      zeeExtension(m.pi);
+      await m.emit("session_compact", { reason: "threshold", willRetry: false });
+      const capsule = String(m.customMessages.at(-1)?.msg?.content || "");
+      assert.match(capsule, new RegExp(expected), `会话 "${sessionId}" 应拿到 ${expected} 的胶囊`);
+    }
+  } finally {
+    if (prevStale === undefined) delete process.env.ZEE_NIGHT_STALE_MS; else process.env.ZEE_NIGHT_STALE_MS = prevStale;
+    for (const dir of [repo, repo2]) {
+      fs.rmSync(path.join(getRunsRoot(), repoKeyFor(dir)), { recursive: true, force: true });
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   }
 });

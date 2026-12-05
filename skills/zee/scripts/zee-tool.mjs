@@ -36,8 +36,19 @@ import {
   resolveDefaultMaxDelegates,
   verifyWorkerReceipt,
 } from "./lib/guard-core.mjs";
-import { atomicWriteJson, cleanStaleTempFiles, withFileLock } from "./lib/fs-atomic.mjs";
+import { cleanStaleTempFiles, withFileLock } from "./lib/fs-atomic.mjs";
 import { renderCliHudSnapshot } from "./lib/hud-render.mjs";
+import {
+  countDelegateDispatch,
+  createRunStateIfAbsent,
+  hasRunState,
+  isRunStale,
+  listRunEntries,
+  readRunState,
+  runStatus,
+  TERMINAL_RUN_STATUSES,
+  withRunStateLock,
+} from "./lib/run-store.mjs";
 import {
   clearModelCooldown,
   getModelCooldown,
@@ -55,8 +66,6 @@ import {
   listUnsavedWorktreeEntries,
   redactSensitiveText,
   redactSensitiveValue,
-  repoKeyCandidates,
-  resolveGitRoot,
   resolveRealPath,
   resolveRepoRunDir,
   resolveSafeWorktreeBranch,
@@ -740,45 +749,36 @@ function cmdInitRun(args) {
 
   const statePath = path.join(busDir, "state.json");
   cleanStaleTempFiles(busDir);
-  let createdRunState = null;
-  withFileLock(statePath, () => {
-    if (!fs.existsSync(statePath)) {
-      const nowIso = new Date().toISOString();
-      const initial = redactSensitiveValue({
-        version: 1,
-        runId: crypto.randomUUID(),
-        zeeVersion: ZEE_VERSION,
-        skillsDigest,
-        repoRoot: absRepo,
-        slug: cleanSlug,
-        busDir,
-        activeHarness,
-        conversationId: resolvedCid,
-        ...(explicitlyClearedCid ? { conversationIdExplicitlyCleared: true } : {}),
-        createdAt: nowIso,
-        updatedAt: nowIso,
-        mode,
-        level: typeof flags.level === "string" ? flags.level : null,
-        predicate: typeof flags.predicate === "string" ? flags.predicate : null,
-        resumeNext: null,
-        budget: { maxDelegates: resolveDefaultMaxDelegates(mode) },
-        units: [],
-        readyParallelBatch: [],
-        allRemainingBlocked: false,
-        laneCollisions: [],
-        delegatesDispatched: 0,
-        usage: { costUsd: 0, inputTokens: 0, outputTokens: 0 },
-        fallbacksUsed: [],
-        baselineDirtyFiles: captureRepoDirtyFiles(absRepo),
-        status: "initialized",
-      });
-      atomicWriteJson(statePath, initial);
-      createdRunState = initial;
-    } else {
-      try {
-        createdRunState = JSON.parse(fs.readFileSync(statePath, "utf8"));
-      } catch {}
-    }
+  const { state: createdRunState } = createRunStateIfAbsent(busDir, () => {
+    const nowIso = new Date().toISOString();
+    return redactSensitiveValue({
+      version: 1,
+      runId: crypto.randomUUID(),
+      zeeVersion: ZEE_VERSION,
+      skillsDigest,
+      repoRoot: absRepo,
+      slug: cleanSlug,
+      busDir,
+      activeHarness,
+      conversationId: resolvedCid,
+      ...(explicitlyClearedCid ? { conversationIdExplicitlyCleared: true } : {}),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      mode,
+      level: typeof flags.level === "string" ? flags.level : null,
+      predicate: typeof flags.predicate === "string" ? flags.predicate : null,
+      resumeNext: null,
+      budget: { maxDelegates: resolveDefaultMaxDelegates(mode) },
+      units: [],
+      readyParallelBatch: [],
+      allRemainingBlocked: false,
+      laneCollisions: [],
+      delegatesDispatched: 0,
+      usage: { costUsd: 0, inputTokens: 0, outputTokens: 0 },
+      fallbacksUsed: [],
+      baselineDirtyFiles: captureRepoDirtyFiles(absRepo),
+      status: "initialized",
+    });
   });
   const tsvPath = path.join(busDir, "decisions.tsv");
   withFileLock(tsvPath, () => {
@@ -843,10 +843,11 @@ async function cmdUpdateState(args) {
   }
 
   const statePath = path.join(busDir, "state.json");
-  if (!fs.existsSync(statePath)) {
+  const exitStateNotFound = () => {
     console.error(JSON.stringify({ ok: false, code: "STATE_NOT_FOUND", error: `更新失败：未找到 ${statePath}，请先运行 init-run` }));
     process.exit(1);
-  }
+  };
+  if (!hasRunState(busDir)) exitStateNotFound();
 
   // 所有 JSON 解析与 Schema 校验前置到 withFileLock 之外，杜绝异常退出泄漏 .lock 或部分写
   let unitsFromFile = null;
@@ -904,9 +905,9 @@ async function cmdUpdateState(args) {
   const receiptWarnings = [];
   let validationError = null;
 
-  const st = withFileLock(statePath, () => {
+  const stateMissing = Symbol("state-missing");
+  const st = withRunStateLock(busDir, (next, commit) => {
     cleanStaleTempFiles(busDir);
-    const next = JSON.parse(fs.readFileSync(statePath, "utf8"));
     const prevMode = next.mode;
     if (typeof flags.status === "string") next.status = flags.status;
     if (typeof flags.mode === "string") next.mode = flags.mode;
@@ -1084,12 +1085,10 @@ async function cmdUpdateState(args) {
       }
     }
 
-    next.updatedAt = new Date().toISOString();
-    const sanitizedState = redactSensitiveValue(next);
-    atomicWriteJson(statePath, sanitizedState);
-    return sanitizedState;
-  });
+    return commit(redactSensitiveValue(next));
+  }, { missing: stateMissing });
 
+  if (st === stateMissing) exitStateNotFound();
   if (validationError) {
     console.error(JSON.stringify(validationError, null, 2));
     process.exit(1);
@@ -1201,60 +1200,21 @@ function readEventsFromRun(runDir, maxEvents = 20) {
   }
 }
 
+/** 仓库（含 git 根）下未结束、maxAgeMs 内更新过的运行，最新的在前；maxAgeMs <= 0 时不按时间过滤。 */
 function findActiveRunsForRepo(repoPath, maxAgeMs = 24 * 60 * 60 * 1000) {
-  const runsRoot = getRunsRoot();
-  if (!repoPath || !fs.existsSync(runsRoot)) return [];
-  const resolved = path.resolve(repoPath);
-  const gitTop = resolveGitRoot(resolved);
-  const keySet = new Set(repoKeyCandidates(resolved));
-  if (gitTop) repoKeyCandidates(gitTop).forEach((k) => keySet.add(k));
-
+  if (!repoPath) return [];
   const now = Date.now();
-  const active = [];
-  const seen = new Set();
-  const TERMINAL_STATUSES = new Set(["completed", "done", "failed"]);
-
-  for (const key of keySet) {
-    const rDir = path.join(runsRoot, key);
-    if (!fs.existsSync(rDir) || !fs.statSync(rDir).isDirectory()) continue;
-    for (const slug of fs.readdirSync(rDir)) {
-      const runDir = path.join(rDir, slug);
-      if (seen.has(runDir)) continue;
-      const sp = path.join(runDir, "state.json");
-      if (!fs.existsSync(sp)) continue;
-      seen.add(runDir);
-      try {
-        const st = JSON.parse(fs.readFileSync(sp, "utf8"));
-        const statusLow = String(st.status || "").toLowerCase();
-        if (TERMINAL_STATUSES.has(statusLow)) continue;
-        const tsMs = Date.parse(st.updatedAt || st.createdAt || "") || fs.statSync(sp).mtimeMs;
-        if (maxAgeMs > 0 && Number.isFinite(tsMs) && now - tsMs > maxAgeMs) continue;
-        active.push({ state: st, busDir: runDir, tsMs });
-      } catch {}
-    }
-  }
-  active.sort((a, b) => b.tsMs - a.tsMs);
-  return active;
+  return listRunEntries({ repoPaths: [repoPath] })
+    .filter((e) => !TERMINAL_RUN_STATUSES.has(runStatus(e.state)) && !isRunStale(e, maxAgeMs, now))
+    .map(({ state, runDir, tsMs }) => ({ state, busDir: runDir, tsMs }))
+    .sort((a, b) => b.tsMs - a.tsMs);
 }
 
 function recordDispatchInState(busDir, delegateId) {
-  const statePath = path.join(busDir, "state.json");
-  if (!fs.existsSync(statePath)) return null;
-  return withFileLock(statePath, () => {
-    const st = JSON.parse(fs.readFileSync(statePath, "utf8"));
-    if (!Array.isArray(st.countedDelegateIds)) st.countedDelegateIds = [];
-    const cleanId = typeof delegateId === "string" ? delegateId.trim() : "";
-    const alreadyCounted = Boolean(cleanId && st.countedDelegateIds.includes(cleanId));
-    if (!alreadyCounted) {
-      st.delegatesDispatched = (Number(st.delegatesDispatched) || 0) + 1;
-      if (cleanId) {
-        st.countedDelegateIds.push(cleanId);
-        if (st.countedDelegateIds.length > 200) st.countedDelegateIds = st.countedDelegateIds.slice(-200);
-      }
-      st.updatedAt = new Date().toISOString();
-      atomicWriteJson(statePath, st);
-    }
-    return { state: st, deduplicated: alreadyCounted };
+  return withRunStateLock(busDir, (st, commit) => {
+    const counted = countDelegateDispatch(st, delegateId);
+    if (counted) commit();
+    return { state: st, deduplicated: !counted };
   });
 }
 
@@ -1287,53 +1247,33 @@ function cmdListRuns(args) {
     return;
   }
 
-  let repoDirs;
-  if (!includeAll && rawRepo) {
-    const resolved = path.resolve(rawRepo);
-    const gitTop = resolveGitRoot(resolved);
-    const keySet = new Set(repoKeyCandidates(resolved));
-    if (gitTop) repoKeyCandidates(gitTop).forEach((k) => keySet.add(k));
-    repoDirs = [...keySet].map((k) => path.join(runsRoot, k));
-  } else {
-    repoDirs = fs.readdirSync(runsRoot).map((d) => path.join(runsRoot, d));
-  }
-
   const runs = [];
   const stateByBus = new Map();
   const allDecisions = [];
-  const seenBusDirs = new Set();
 
-  for (const rDir of repoDirs) {
-    if (!fs.existsSync(rDir) || !fs.statSync(rDir).isDirectory()) continue;
-    for (const slug of fs.readdirSync(rDir)) {
-      const runDir = path.join(rDir, slug);
-      if (seenBusDirs.has(runDir)) continue;
-      const statePath = path.join(runDir, "state.json");
-      if (!fs.existsSync(statePath)) continue;
-      seenBusDirs.add(runDir);
-      try {
-        const st = JSON.parse(fs.readFileSync(statePath, "utf8"));
-        const effectiveBus = st.busDir || runDir;
-        stateByBus.set(effectiveBus, { st, runDir });
-        runs.push({
-          slug: st.slug || slug,
-          status: st.status || "unknown",
-          mode: st.mode || "standard",
-          level: st.level ?? null,
-          predicate: st.predicate ?? null,
-          repoRoot: st.repoRoot || null,
-          busDir: effectiveBus,
-          updatedAt: st.updatedAt || st.createdAt || null,
-          resumeNext: st.resumeNext ?? null,
-          readyParallelBatch: Array.isArray(st.readyParallelBatch) ? st.readyParallelBatch : [],
-          allRemainingBlocked: Boolean(st.allRemainingBlocked),
-          unitsCount: Array.isArray(st.units) ? st.units.length : 0,
-        });
-        if (includeDecisions) {
-          allDecisions.push(...readDecisionsFromRun(runDir, st.slug || slug));
-        }
-      } catch {}
-    }
+  const entries = listRunEntries(!includeAll && rawRepo ? { repoPaths: [rawRepo] } : { all: true });
+  for (const { state: st, runDir, slug } of entries) {
+    try {
+      const effectiveBus = st.busDir || runDir;
+      stateByBus.set(effectiveBus, { st, runDir });
+      runs.push({
+        slug: st.slug || slug,
+        status: st.status || "unknown",
+        mode: st.mode || "standard",
+        level: st.level ?? null,
+        predicate: st.predicate ?? null,
+        repoRoot: st.repoRoot || null,
+        busDir: effectiveBus,
+        updatedAt: st.updatedAt || st.createdAt || null,
+        resumeNext: st.resumeNext ?? null,
+        readyParallelBatch: Array.isArray(st.readyParallelBatch) ? st.readyParallelBatch : [],
+        allRemainingBlocked: Boolean(st.allRemainingBlocked),
+        unitsCount: Array.isArray(st.units) ? st.units.length : 0,
+      });
+      if (includeDecisions) {
+        allDecisions.push(...readDecisionsFromRun(runDir, st.slug || slug));
+      }
+    } catch {}
   }
   runs.sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
 
@@ -1603,42 +1543,30 @@ function cmdRecall(args) {
   const runs = [];
   const decisions = [];
   let supersededDecisionCount = 0;
-  const seenBusDirs = new Set();
-  const runsRoot = getRunsRoot();
-  for (const key of repoKeyCandidates(repoRoot)) {
-    const rDir = path.join(runsRoot, key);
-    if (!fs.existsSync(rDir)) continue;
-    for (const slug of fs.readdirSync(rDir)) {
-      const runDir = path.join(rDir, slug);
-      if (seenBusDirs.has(runDir)) continue;
-      const statePath = path.join(runDir, "state.json");
-      if (!fs.existsSync(statePath)) continue;
-      seenBusDirs.add(runDir);
-      try {
-        const st = JSON.parse(fs.readFileSync(statePath, "utf8"));
-        const tsMs = Date.parse(st.updatedAt || st.createdAt || "") || fs.statSync(statePath).mtimeMs;
-        if (tsMs >= cutoffMs) {
-          runs.push({
-            slug: st.slug || slug,
-            status: st.status || "unknown",
-            mode: st.mode || "standard",
-            predicate: st.predicate ?? null,
-            updatedAt: st.updatedAt || st.createdAt || null,
-          });
+  // 候选键含 git 根：从仓库子目录调用也能找到运行
+  for (const { state: st, runDir, slug, tsMs } of listRunEntries({ repoPaths: [repoRoot] })) {
+    try {
+      if (tsMs >= cutoffMs) {
+        runs.push({
+          slug: st.slug || slug,
+          status: st.status || "unknown",
+          mode: st.mode || "standard",
+          predicate: st.predicate ?? null,
+          updatedAt: st.updatedAt || st.createdAt || null,
+        });
+      }
+      for (const d of readDecisionsFromRun(runDir, st.slug || slug)) {
+        const dMs = Date.parse(d.ts || "");
+        if (Number.isFinite(dMs) && dMs < cutoffMs) continue;
+        const score = scoreTopicMatch(`${d.slug} ${d.unit} ${d.phase} ${d.decision} ${d.why} ${d.result}`, topicLow, topicTokens);
+        if (score <= 0) continue;
+        if (d.superseded) {
+          supersededDecisionCount += 1;
+          if (!includeSuperseded) continue;
         }
-        for (const d of readDecisionsFromRun(runDir, st.slug || slug)) {
-          const dMs = Date.parse(d.ts || "");
-          if (Number.isFinite(dMs) && dMs < cutoffMs) continue;
-          const score = scoreTopicMatch(`${d.slug} ${d.unit} ${d.phase} ${d.decision} ${d.why} ${d.result}`, topicLow, topicTokens);
-          if (score <= 0) continue;
-          if (d.superseded) {
-            supersededDecisionCount += 1;
-            if (!includeSuperseded) continue;
-          }
-          decisions.push({ ...d, score });
-        }
-      } catch {}
-    }
+        decisions.push({ ...d, score });
+      }
+    } catch {}
   }
   runs.sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
   decisions.sort((a, b) => b.score - a.score || String(b.ts || "").localeCompare(String(a.ts || "")));
@@ -1835,7 +1763,7 @@ function cmdWorktreeCreate(args) {
       : `wt:${cleanSlug}:${cleanLane}`;
 
   let budgetCheck = null;
-  if (!flags["ignore-budget"] && fs.existsSync(path.join(targetBusDir, "state.json"))) {
+  if (!flags["ignore-budget"] && hasRunState(targetBusDir)) {
     budgetCheck = checkBudgetGate(targetBusDir, { delegateId });
     if (!budgetCheck.allowed) {
       appendBusEvent(targetBusDir, { type: "budget_blocked", source: "worktree-create", lane: cleanLane, delegateId, reason: budgetCheck.reason });
@@ -1894,7 +1822,7 @@ function cmdWorktreeCreate(args) {
   const head = execFileSync("git", ["-C", wtPath, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
 
   let postBudget = null;
-  if (!flags["ignore-budget"] && fs.existsSync(path.join(targetBusDir, "state.json"))) {
+  if (!flags["ignore-budget"] && hasRunState(targetBusDir)) {
     recordDispatchInState(targetBusDir, delegateId);
     postBudget = checkBudgetGate(targetBusDir);
     appendBusEvent(targetBusDir, {
@@ -2954,15 +2882,12 @@ function prepareBriefForResolvedModel({ targetBusDir, role, repoRoot, unitId, au
   if (!targetBusDir || !fs.existsSync(targetBusDir)) return null;
   let effectiveRepo = repoRoot;
   let matchedUnit = null;
-  const sp = path.join(targetBusDir, "state.json");
-  if (fs.existsSync(sp)) {
-    try {
-      const st = JSON.parse(fs.readFileSync(sp, "utf8"));
-      if (!effectiveRepo && st.repoRoot) effectiveRepo = st.repoRoot;
-      if (unitId && Array.isArray(st.units)) {
-        matchedUnit = st.units.find((u) => u && String(u.id) === String(unitId)) || null;
-      }
-    } catch {}
+  const st = readRunState(targetBusDir);
+  if (st) {
+    if (!effectiveRepo && st.repoRoot) effectiveRepo = st.repoRoot;
+    if (unitId && Array.isArray(st.units)) {
+      matchedUnit = st.units.find((u) => u && String(u.id) === String(unitId)) || null;
+    }
   }
   const { text, expectedReturn } = assembleRoleBrief({
     role,
@@ -3022,7 +2947,7 @@ function cmdResolveModel(args) {
     if (hit) targetBusDir = hit.busDir;
   }
 
-  const hasBusState = Boolean(targetBusDir && fs.existsSync(path.join(targetBusDir, "state.json")));
+  const hasBusState = hasRunState(targetBusDir);
   if (hasBusState && !isDryRun && !ignoreBudget) {
     const preBudget = checkBudgetGate(targetBusDir, { delegateId });
     if (!preBudget.allowed) {

@@ -1784,3 +1784,18 @@ test("resolve-model 生成的审查员简报写明作者与审查模型家族", 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("recall 从仓库子目录调用也能找到运行（候选键包含 git 根）", () => {
+  const repo = initGitRepo("zee-recall-sub-");
+  try {
+    runTool(["init-run", repo, "recall-sub"]);
+    const sub = path.join(repo, "packages", "web");
+    fs.mkdirSync(sub, { recursive: true });
+    const fromRoot = JSON.parse(runTool(["recall", "--repo", repo]).stdout);
+    assert.ok(fromRoot.capsule.runs.some((r) => r.slug === "recall-sub"));
+    const fromSub = JSON.parse(runTool(["recall", "--repo", sub]).stdout);
+    assert.ok(fromSub.capsule.runs.some((r) => r.slug === "recall-sub"), "从子目录 recall 应找到仓库根下的运行");
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

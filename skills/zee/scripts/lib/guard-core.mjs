@@ -15,7 +15,8 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { atomicWriteJson, withFileLock } from "./fs-atomic.mjs";
+import { atomicWriteJson } from "./fs-atomic.mjs";
+import { getRunsRoot, isRunningNightRun, readRunState, withRunStateLock } from "./run-store.mjs";
 import {
   appendBusEvent,
   redactSensitiveText,
@@ -27,10 +28,8 @@ import {
 const GUARD_FILE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ZEE_SKILL_ROOT = path.resolve(GUARD_FILE_DIR, "..", "..");
 
-export function getRunsRoot() {
-  const envRoot = process.env.ZEE_RUNS_ROOT?.trim();
-  return envRoot ? path.resolve(envRoot) : path.join(os.homedir(), ".local", "state", "zee", "runs");
-}
+// 运行根的解析在 run-store.mjs，这里保留再导出以兼容既有调用方
+export { getRunsRoot };
 
 export const RUNS_ROOT = getRunsRoot();
 
@@ -1555,14 +1554,7 @@ export function enforcePiRoleTools(role, requestedTools) {
 export function checkBudgetGate(busDir, opts = {}) {
   const now = Number(opts?.now) || Date.now();
   let st = opts?.state && typeof opts.state === "object" ? opts.state : null;
-  if (!st && busDir && typeof busDir === "string") {
-    const statePath = path.join(path.resolve(busDir), "state.json");
-    if (fs.existsSync(statePath)) {
-      try {
-        st = JSON.parse(fs.readFileSync(statePath, "utf8"));
-      } catch {}
-    }
-  }
+  if (!st && busDir && typeof busDir === "string") st = readRunState(busDir);
 
   const stBudget = st?.budget && typeof st.budget === "object" && !Array.isArray(st.budget) ? st.budget : {};
   const defaultMaxDelegates = resolveDefaultMaxDelegates(opts?.mode ?? st?.mode);
@@ -1724,13 +1716,8 @@ export function evaluateNightContinuation({
   maxStagnant = 2,
 } = {}) {
   let effectiveState = state;
-  const statePath = busDir ? path.join(busDir, "state.json") : "";
-  if (!effectiveState && statePath && fs.existsSync(statePath)) {
-    try {
-      effectiveState = JSON.parse(fs.readFileSync(statePath, "utf8"));
-    } catch {}
-  }
-  if (!effectiveState || effectiveState.mode !== "night" || String(effectiveState.status || "") !== "running") {
+  if (!effectiveState && busDir) effectiveState = readRunState(busDir);
+  if (!effectiveState || !isRunningNightRun(effectiveState)) {
     return {
       shouldContinue: false,
       transitionedToHandoff: false,
@@ -1753,14 +1740,12 @@ export function evaluateNightContinuation({
   if (execCount >= effectiveMaxContinuations || effectiveState.allRemainingBlocked === true) {
     const stopReason =
       effectiveState.allRemainingBlocked === true ? "all_remaining_units_blocked" : "max_continuations_reached";
-    if (statePath && fs.existsSync(statePath)) {
+    if (busDir) {
       try {
-        withFileLock(statePath, () => {
-          const latest = JSON.parse(fs.readFileSync(statePath, "utf8"));
+        withRunStateLock(busDir, (latest, commit) => {
           latest.status = "handoff";
           latest.stopReason = stopReason;
-          latest.updatedAt = new Date().toISOString();
-          atomicWriteJson(statePath, latest);
+          commit();
         });
       } catch {}
     }

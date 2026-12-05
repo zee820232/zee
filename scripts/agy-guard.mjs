@@ -16,10 +16,10 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
-const DEFAULT_NIGHT_STALE_MS = 24 * 60 * 60 * 1000;
 const MAX_STAGNANT_WAKEUPS = 2;
 const DECISIONS_TAIL_BYTES = 8 * 1024;
 const GIT_DIFF_PATH_CHUNK_SIZE = 100;
+const STOP_SESSION_STATUSES = new Set(["planned", "running", "in_progress", "completed"]);
 
 const STOP_GAMING_PATTERNS = [
   { ruleId: "test-gaming:test.only", re: /\b(?:describe|it|test)\.only\s*\(/ },
@@ -31,91 +31,27 @@ const STOP_GAMING_PATTERNS = [
   { ruleId: "secret:api_key", re: /\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})\b/ },
 ];
 
-function getNightStaleMs() {
-  const n = Number(process.env.ZEE_NIGHT_STALE_MS);
-  return Number.isFinite(n) && n > 0 ? n : DEFAULT_NIGHT_STALE_MS;
-}
-
 function respond(obj) {
   process.stdout.write(JSON.stringify(obj) + "\n");
 }
 
-function collectCandidateRepoKeys(cwd, workspacePaths = [], repoUtils) {
-  const rawDirs = new Set();
-  if (typeof cwd === "string" && cwd.trim()) rawDirs.add(path.resolve(cwd.trim()));
-  if (Array.isArray(workspacePaths)) {
-    for (const p of workspacePaths) {
-      if (typeof p === "string" && p.trim()) rawDirs.add(path.resolve(p.trim()));
-    }
-  }
-  const keySet = new Set();
-  for (const dir of rawDirs) {
-    repoUtils.repoKeyCandidates(dir).forEach((k) => keySet.add(k));
-    const gitTop = repoUtils.resolveGitRoot(dir);
-    if (gitTop) repoUtils.repoKeyCandidates(gitTop).forEach((k) => keySet.add(k));
-  }
-  return [...keySet];
-}
-
-function findStopRelevantRuns(cwd, workspacePaths = [], conversationId = "", { guardCore, repoUtils }) {
-  const runsRoot = guardCore.getRunsRoot();
-  if (!fs.existsSync(runsRoot)) return { activeNight: null, recentSession: null };
-  const candidateKeys = collectCandidateRepoKeys(cwd, workspacePaths, repoUtils);
-  if (candidateKeys.length === 0) return { activeNight: null, recentSession: null };
-
-  const maxAgeMs = getNightStaleMs();
+/**
+ * 与 Pi 端 findActiveNightRunForSession 同一会话规则（owner）：请求没有会话 ID 时，只接管没有绑定会话的运行。
+ * activeNight：最新的进行中夜间运行；recentSession：最新的 planned / running / in_progress / completed 运行。
+ */
+function findStopRelevantRuns(cwd, workspacePaths = [], conversationId = "", { runStore }) {
+  const repoPaths = [cwd, ...(Array.isArray(workspacePaths) ? workspacePaths : [])];
+  const maxAgeMs = runStore.getNightStaleMs();
   const now = Date.now();
-  const cid = String(conversationId || "").trim();
-
-  let activeNight = null;
-  let latestNightTsMs = -1;
-  let recentSession = null;
-  let latestSessionTsMs = -1;
-
-  for (const key of candidateKeys) {
-    const repoRunDir = path.join(runsRoot, key);
-    if (!fs.existsSync(repoRunDir)) continue;
-    let slugs;
-    try {
-      slugs = fs.readdirSync(repoRunDir);
-    } catch {
-      continue;
-    }
-    for (const slug of slugs) {
-      const runDir = path.join(repoRunDir, slug);
-      const sp = path.join(runDir, "state.json");
-      if (!fs.existsSync(sp)) continue;
-      try {
-        const st = JSON.parse(fs.readFileSync(sp, "utf8"));
-        const tsMs = Date.parse(st.updatedAt || st.createdAt || "") || fs.statSync(sp).mtimeMs;
-        if (Number.isFinite(tsMs) && now - tsMs > maxAgeMs) continue;
-
-        const stateCid = String(st.conversationId || "").trim();
-        const statusRaw = String(st.status || "");
-        const statusLow = statusRaw.toLowerCase();
-
-        if (st.mode === "night" && statusRaw === "running") {
-          // 与 Pi 端 findActiveNightRunForSession 同一规则：请求没有会话 ID 时，只接管没有绑定会话的运行
-          const nightCidMatch = cid ? Boolean(stateCid) && stateCid === cid : !stateCid;
-          if (nightCidMatch && tsMs > latestNightTsMs) {
-            latestNightTsMs = tsMs;
-            activeNight = { state: st, busDir: runDir };
-          }
-        }
-
-        const sessionCidMatch = cid ? Boolean(stateCid && stateCid === cid) : !stateCid;
-        if (
-          sessionCidMatch &&
-          ["planned", "running", "in_progress", "completed"].includes(statusLow) &&
-          tsMs > latestSessionTsMs
-        ) {
-          latestSessionTsMs = tsMs;
-          recentSession = { state: st, busDir: runDir };
-        }
-      } catch {}
-    }
-  }
-  return { activeNight, recentSession };
+  const fresh = runStore
+    .listRunEntries({ repoPaths })
+    .filter((e) => !runStore.isRunStale(e, maxAgeMs, now) && runStore.matchesRunConversation(e.state, conversationId, "owner"));
+  const night = runStore.pickLatestRun(fresh, (e) => runStore.isRunningNightRun(e.state));
+  const session = runStore.pickLatestRun(fresh, (e) => STOP_SESSION_STATUSES.has(runStore.runStatus(e.state)));
+  return {
+    activeNight: night ? { state: night.state, busDir: night.runDir } : null,
+    recentSession: session ? { state: session.state, busDir: session.runDir } : null,
+  };
 }
 
 function isHeadless(cwd, workspacePaths, cid, deps) {
@@ -404,14 +340,15 @@ async function main() {
     return;
   }
 
-  const [guardCore, fsAtomic, repoUtils] = await Promise.all([
+  const [guardCore, fsAtomic, repoUtils, runStore] = await Promise.all([
     import("../skills/zee/scripts/lib/guard-core.mjs"),
     import("../skills/zee/scripts/lib/fs-atomic.mjs"),
     import("../skills/zee/scripts/lib/repo-utils.mjs"),
+    import("../skills/zee/scripts/lib/run-store.mjs"),
   ]);
 
   const cwd = payload?.cwd || (Array.isArray(payload?.workspacePaths) ? payload.workspacePaths[0] : "") || process.cwd();
-  const deps = { guardCore, fsAtomic, repoUtils };
+  const deps = { guardCore, fsAtomic, repoUtils, runStore };
 
   if (eventName === "Stop") {
     handleStop(payload, cwd, deps);

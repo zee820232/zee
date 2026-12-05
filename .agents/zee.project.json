@@ -9,6 +9,7 @@
     "skills/zee/scripts/lib/guard-core.mjs",
     "skills/zee/scripts/lib/fs-atomic.mjs",
     "pi-extension/worker-guard.ts",
-    "scripts/agy-guard.mjs"
+    "scripts/agy-guard.mjs",
+    "skills/zee/scripts/lib/run-store.mjs"
   ]
 }

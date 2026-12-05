@@ -15,6 +15,7 @@ type GuardCoreModule = typeof import("../skills/zee/scripts/lib/guard-core.mjs")
 type ProviderHealthModule = typeof import("../skills/zee/scripts/lib/provider-health.mjs");
 type FsAtomicModule = typeof import("../skills/zee/scripts/lib/fs-atomic.mjs");
 type RepoUtilsModule = typeof import("../skills/zee/scripts/lib/repo-utils.mjs");
+type RunStoreModule = typeof import("../skills/zee/scripts/lib/run-store.mjs");
 
 type JitiRequireFn = ((id: string) => unknown) & {
 	evalModule?: unknown;
@@ -63,6 +64,10 @@ const fsAtomicMod = (jitiRequire
 const repoUtilsMod = (jitiRequire
 	? jitiRequire("../skills/zee/scripts/lib/repo-utils.mjs")
 	: await import("../skills/zee/scripts/lib/repo-utils.mjs")) as RepoUtilsModule;
+
+const runStoreMod = (jitiRequire
+	? jitiRequire("../skills/zee/scripts/lib/run-store.mjs")
+	: await import("../skills/zee/scripts/lib/run-store.mjs")) as RunStoreModule;
 
 const compatGuardCore = resolveCompatGuardCore(guardCoreMod);
 
@@ -117,3 +122,20 @@ export const {
 	stripAnsiAndControl,
 	unmountNodeModulesLink,
 } = repoUtilsMod;
+
+export const {
+	ACTIVE_RUN_STATUSES,
+	addDelegateUsage,
+	countDelegateDispatch,
+	getNightStaleMs,
+	isDelegateCounted,
+	isRunningNightRun,
+	isRunStale,
+	listRunEntries,
+	matchesRunConversation,
+	pickLatestRun,
+	readRunState,
+	releaseDelegateDispatch,
+	runStatus,
+	withRunStateLock,
+} = runStoreMod;

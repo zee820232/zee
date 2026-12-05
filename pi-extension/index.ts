@@ -29,13 +29,15 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
+	ACTIVE_RUN_STATUSES,
+	addDelegateUsage,
 	appendBusEvent,
 	assembleRoleBrief,
-	atomicWriteJson,
 	checkBudgetGate,
 	checkProjectDenyCommands,
 	classifyTransientProviderFailure,
 	clearModelCooldown,
+	countDelegateDispatch,
 	enforcePiRoleTools,
 	ensureNodeModulesMount,
 	evaluateDestructiveCommand,
@@ -43,25 +45,34 @@ import {
 	extractModelFamily,
 	findHealthyPiFallback,
 	getModelCooldown,
+	getNightStaleMs,
 	getRunsRoot,
+	isDelegateCounted,
+	isRunningNightRun,
+	isRunStale,
 	isWriteAllowedUnderGate as sharedIsWriteAllowedUnderGate,
 	killProcessTree,
+	listRunEntries,
 	makeModelHealthKey,
 	mapRoleToSlotName,
+	matchesRunConversation,
+	pickLatestRun,
+	readRunState,
 	recordModelCooldown,
+	releaseDelegateDispatch,
 	isWorktreeActiveLocked,
 	listUnsavedWorktreeEntries,
 	redactSensitiveText,
-	repoKeyCandidates,
 	resolveDefaultMaxDelegates,
 	resolveGitRoot,
 	resolveRepoRunDir,
 	resolveSafeWorktreeBranch,
+	runStatus,
 	sanitizeSlug,
 	stripAnsiAndControl,
 	unmountNodeModulesLink,
 	verifyWorkerReceipt,
-	withFileLock,
+	withRunStateLock,
 } from "./lib-bridge.ts";
 
 import { buildHudRun, createZeeHud, describeToolArgs, summarizeSubagentTask, type HudHostContext, type HudMode, type HudRun, type HudSubagentStatus } from "./hud.ts";
@@ -99,7 +110,6 @@ const READ_ONLY_AUDIT_ROLES = new Set(["scout", "architect", "judge", "verifier"
 const BUILTIN_WORKER_ROLES = new Set(["scout", "architect", "ui", "coder", "verifier", "reviewer", "judge", "adversary"]);
 const MIN_ROLE_TIMEOUT_FLOOR_MS = 120_000;
 const SAFE_TIMEOUT_ROLES = new Set(["scout", "judge", "verifier", "reviewer", "coder", "ui", "architect"]);
-const DEFAULT_NIGHT_STALE_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_COMMAND_FAILURE_LIMIT = 5;
 const DEFAULT_MAX_CONCURRENT_SUBAGENTS = 4;
 const MAX_ARGV_PROMPT_BYTES = 8192;
@@ -381,12 +391,8 @@ export function reserveSubagentBudgetSlot(
 	delegateId?: string,
 ): { allowed: boolean; reserved: boolean; deduplicated: boolean; reason: string; metrics?: Record<string, unknown> } | null {
 	if (!busDir) return null;
-	const statePath = path.join(busDir, "state.json");
-	if (!fs.existsSync(statePath)) return null;
 	try {
-		return withFileLock(statePath, () => {
-			if (!fs.existsSync(statePath)) return null;
-			const st = JSON.parse(fs.readFileSync(statePath, "utf8")) as Record<string, unknown>;
+		return withRunStateLock(busDir, (st: Record<string, unknown>, commit: () => unknown) => {
 			const cleanId = delegateId?.trim() || "";
 			const gate = checkBudgetGate(busDir, { state: st, delegateId: cleanId });
 			if (gate && gate.allowed === false) {
@@ -398,24 +404,16 @@ export function reserveSubagentBudgetSlot(
 					metrics: gate.metrics,
 				};
 			}
-			const countedIds = Array.isArray(st.countedDelegateIds)
-				? st.countedDelegateIds.filter((x): x is string => typeof x === "string" && x.length > 0)
-				: [];
-			const alreadyCounted = Boolean(cleanId && countedIds.includes(cleanId));
-			if (alreadyCounted) {
+			if (!countDelegateDispatch(st, cleanId)) {
 				return { allowed: true, reserved: false, deduplicated: true, reason: gate?.reason || "", metrics: gate?.metrics };
 			}
-			const dispatched = (Number(st.delegatesDispatched) || 0) + 1;
-			st.delegatesDispatched = dispatched;
-			if (cleanId) st.countedDelegateIds = [...countedIds, cleanId].slice(-200);
-			st.updatedAt = new Date().toISOString();
-			atomicWriteJson(statePath, st);
+			commit();
 			return {
 				allowed: true,
 				reserved: true,
 				deduplicated: false,
 				reason: gate?.reason || "",
-				metrics: gate?.metrics ? { ...gate.metrics, delegatesDispatched: dispatched } : undefined,
+				metrics: gate?.metrics ? { ...gate.metrics, delegatesDispatched: st.delegatesDispatched } : undefined,
 			};
 		});
 	} catch {
@@ -427,24 +425,16 @@ export function releaseSubagentBudgetSlot(busDir: string, delegateId?: string): 
 	if (!busDir) return false;
 	const cleanId = delegateId?.trim() || "";
 	if (!cleanId) return false;
-	const statePath = path.join(busDir, "state.json");
-	if (!fs.existsSync(statePath)) return false;
 	try {
-		return withFileLock(statePath, () => {
-			if (!fs.existsSync(statePath)) return false;
-			const st = JSON.parse(fs.readFileSync(statePath, "utf8")) as Record<string, unknown>;
-			const countedIds = Array.isArray(st.countedDelegateIds)
-				? st.countedDelegateIds.filter((x): x is string => typeof x === "string" && x.length > 0)
-				: [];
-			const idx = countedIds.lastIndexOf(cleanId);
-			if (idx < 0) return false;
-			countedIds.splice(idx, 1);
-			st.countedDelegateIds = countedIds;
-			st.delegatesDispatched = Math.max(0, (Number(st.delegatesDispatched) || 0) - 1);
-			st.updatedAt = new Date().toISOString();
-			atomicWriteJson(statePath, st);
-			return true;
-		});
+		return withRunStateLock(
+			busDir,
+			(st: Record<string, unknown>, commit: () => unknown) => {
+				if (!releaseDelegateDispatch(st, cleanId)) return false;
+				commit();
+				return true;
+			},
+			{ missing: false },
+		);
 	} catch {
 		return false;
 	}
@@ -458,50 +448,19 @@ export function recordSubagentBudgetAndCutoff(
 	opts?: { reserved?: boolean; recordUsageOnDedup?: boolean },
 ): { dispatched: number; maxDelegates: number; cutoffAt: number; cutoffTriggered: boolean; deduplicated: boolean } | null {
 	if (!busDir) return null;
-	const statePath = path.join(busDir, "state.json");
-	if (!fs.existsSync(statePath)) return null;
 	try {
-		return withFileLock(statePath, () => {
-			if (!fs.existsSync(statePath)) return null;
-			const st = JSON.parse(fs.readFileSync(statePath, "utf8")) as Record<string, unknown>;
-			const countedIds = Array.isArray(st.countedDelegateIds)
-				? st.countedDelegateIds.filter((x): x is string => typeof x === "string" && x.length > 0)
-				: [];
+		return withRunStateLock(busDir, (st: Record<string, unknown>, commit: () => unknown) => {
 			const cleanId = delegateId?.trim() || "";
-			const alreadyCounted = Boolean(cleanId && countedIds.includes(cleanId));
+			const alreadyCounted = isDelegateCounted(st, cleanId);
 			const preReserved = Boolean(opts?.reserved);
 			const shouldRecordMetadata = !alreadyCounted || preReserved || Boolean(opts?.recordUsageOnDedup);
 
-			let dispatched = Number(st.delegatesDispatched) || 0;
-			if (!alreadyCounted && !preReserved) {
-				dispatched += 1;
-				st.delegatesDispatched = dispatched;
-				if (cleanId) st.countedDelegateIds = [...countedIds, cleanId].slice(-200);
-			}
+			if (!alreadyCounted && !preReserved) countDelegateDispatch(st, cleanId);
+			const dispatched = Number(st.delegatesDispatched) || 0;
 			if (shouldRecordMetadata) {
 				if (isAborted) st.abortedDelegates = (Number(st.abortedDelegates) || 0) + 1;
-				if (usageDelta) {
-					const prevUsage = (st.usage && typeof st.usage === "object" ? st.usage : {}) as Record<string, unknown>;
-					const addCost = Number(usageDelta.cost) || 0;
-					const addIn = Number(usageDelta.input) || 0;
-					const addOut = Number(usageDelta.output) || 0;
-					const addCacheRead = Number(usageDelta.cacheRead) || 0;
-					const addCacheWrite = Number(usageDelta.cacheWrite) || 0;
-					const addTurns = Number(usageDelta.turns) || 0;
-					const addTokens = addIn + addOut + addCacheRead + addCacheWrite;
-					st.usage = {
-						...prevUsage,
-						costUsd: Math.round(((Number(prevUsage.costUsd) || 0) + addCost) * 1e6) / 1e6,
-						inputTokens: (Number(prevUsage.inputTokens) || 0) + addIn,
-						outputTokens: (Number(prevUsage.outputTokens) || 0) + addOut,
-						cacheReadTokens: (Number(prevUsage.cacheReadTokens) || 0) + addCacheRead,
-						cacheWriteTokens: (Number(prevUsage.cacheWriteTokens) || 0) + addCacheWrite,
-						totalTokens: (Number(prevUsage.totalTokens) || 0) + addTokens,
-						turns: (Number(prevUsage.turns) || 0) + addTurns,
-					};
-				}
-				st.updatedAt = new Date().toISOString();
-				atomicWriteJson(statePath, st);
+				if (usageDelta) addDelegateUsage(st, usageDelta);
+				commit();
 			}
 			const budget = (st.budget && typeof st.budget === "object" ? st.budget : {}) as Record<string, unknown>;
 			const maxDelegates = Math.max(
@@ -733,77 +692,31 @@ export function isAlternatingSixStepCycle(history: string[], requireAtLeastOneEr
 	return true;
 }
 
-function getNightStaleMs(): number {
-	const n = Number(process.env.ZEE_NIGHT_STALE_MS);
-	return Number.isFinite(n) && n > 0 ? n : DEFAULT_NIGHT_STALE_MS;
-}
-
 export function findUnfinishedNightRun(cwd: string, sessionId?: string): { slug: string; resumeNext: string | null } | null {
-	const runsRoot = getRunsRoot();
-	if (!cwd || !fs.existsSync(runsRoot)) return null;
-	const maxAgeMs = getNightStaleMs();
-	const now = Date.now();
-	const cleanSid = typeof sessionId === "string" ? sessionId.trim() : "";
-	let latest: { slug: string; resumeNext: string | null; tsMs: number; hasReport: boolean } | null = null;
+	if (!cwd) return null;
 	try {
-		const gitRoot = resolveGitRoot(cwd);
-		const keySet = new Set<string>(repoKeyCandidates(cwd));
-		if (gitRoot) repoKeyCandidates(gitRoot).forEach((k: string) => keySet.add(k));
-		for (const key of keySet) {
-			const repoRunDir = path.join(runsRoot, key);
-			if (!fs.existsSync(repoRunDir)) continue;
-			for (const ent of fs.readdirSync(repoRunDir, { withFileTypes: true })) {
-				if (!ent.isDirectory()) continue;
-				const runDir = path.join(repoRunDir, ent.name);
-				const sp = path.join(runDir, "state.json");
-				if (!fs.existsSync(sp)) continue;
-				try {
-					const st = JSON.parse(fs.readFileSync(sp, "utf8")) as {
-						mode?: string;
-						status?: string;
-						slug?: string;
-						conversationId?: string | null;
-						resumeNext?: string | null;
-						updatedAt?: string;
-						createdAt?: string;
-					};
-					if (st.mode !== "night" || st.status !== "running") continue;
-					const stateCid = typeof st.conversationId === "string" ? st.conversationId.trim() : "";
-					if (cleanSid && (!stateCid || stateCid !== cleanSid)) continue;
-					const tsMs = Date.parse(st.updatedAt || st.createdAt || "") || fs.statSync(sp).mtimeMs;
-					if (Number.isFinite(tsMs) && now - tsMs > maxAgeMs) continue;
-					if (!latest || tsMs > latest.tsMs) {
-						latest = {
-							slug: String(st.slug || ent.name),
-							resumeNext: st.resumeNext ?? null,
-							tsMs,
-							hasReport: fs.existsSync(path.join(runDir, "morning-report.md")),
-						};
-					}
-				} catch {}
-			}
-		}
+		const maxAgeMs = getNightStaleMs();
+		const now = Date.now();
+		const latest = pickLatestRun(
+			listRunEntries({ repoPaths: [cwd] }),
+			(e: RunEntry) =>
+				isRunningNightRun(e.state) && matchesRunConversation(e.state, sessionId, "reminder") && !isRunStale(e, maxAgeMs, now),
+		) as RunEntry | null;
+		if (!latest || fs.existsSync(path.join(latest.runDir, "morning-report.md"))) return null;
+		return {
+			slug: String(latest.state.slug || latest.slug),
+			resumeNext: (latest.state.resumeNext as string | null | undefined) ?? null,
+		};
 	} catch {
 		return null;
 	}
-	return latest && !latest.hasReport ? { slug: latest.slug, resumeNext: latest.resumeNext } : null;
 }
 
 function findActiveNightRunForSession(
 	cwd: string,
 	sessionId: string,
 ): { st: Record<string, unknown>; runDir: string; slug: string } | null {
-	const cleanSid = String(sessionId || "").trim();
-	return findLatestActiveRun(cwd, (st) => {
-		if (st.mode !== "night" || String(st.status || "").toLowerCase() !== "running") return false;
-		const stateCid = typeof st.conversationId === "string" ? st.conversationId.trim() : "";
-		if (cleanSid) {
-			if (!stateCid || stateCid !== cleanSid) return false;
-		} else if (stateCid) {
-			return false;
-		}
-		return true;
-	});
+	return findLatestActiveRun(cwd, (st) => isRunningNightRun(st) && matchesRunConversation(st, sessionId, "owner"));
 }
 
 export interface ActiveUnitProgress {
@@ -814,39 +727,21 @@ export interface ActiveUnitProgress {
 	label: string;
 }
 
-const ACTIVE_RUN_STATUSES = new Set(["running", "planned", "in_progress"]);
+type RunEntry = { state: Record<string, unknown>; runDir: string; slug: string; statePath: string; tsMs: number };
 
-/** 扫描当前仓库（含 git 根别名）下 24h 内最近更新的活动运行总线 */
+/** 扫描当前仓库（含 git 根别名）下 ZEE_NIGHT_STALE_MS（默认 24h）内最近更新的活动运行总线 */
 function findLatestActiveRun(
 	cwd: string,
 	accept: (st: Record<string, unknown>) => boolean,
 ): { st: Record<string, unknown>; runDir: string; slug: string } | null {
 	try {
-		const runsRoot = getRunsRoot();
-		if (!fs.existsSync(runsRoot)) return null;
-		const keySet = new Set<string>(repoKeyCandidates(cwd));
-		const gitRoot = resolveGitRoot(cwd);
-		if (gitRoot) repoKeyCandidates(gitRoot).forEach((k) => keySet.add(k));
 		const maxAgeMs = getNightStaleMs();
 		const now = Date.now();
-		let latest: { tsMs: number; st: Record<string, unknown>; runDir: string; slug: string } | null = null;
-		for (const key of keySet) {
-			const repoRunDir = path.join(runsRoot, key);
-			if (!fs.existsSync(repoRunDir)) continue;
-			for (const slug of fs.readdirSync(repoRunDir)) {
-				const runDir = path.join(repoRunDir, slug);
-				const sp = path.join(runDir, "state.json");
-				if (!fs.existsSync(sp)) continue;
-				try {
-					const st = JSON.parse(fs.readFileSync(sp, "utf8")) as Record<string, unknown>;
-					if (!ACTIVE_RUN_STATUSES.has(String(st.status || "").toLowerCase()) || !accept(st)) continue;
-					const tsMs = Date.parse(String(st.updatedAt || st.createdAt || "")) || fs.statSync(sp).mtimeMs;
-					if (Number.isFinite(tsMs) && now - tsMs > maxAgeMs) continue;
-					if (!latest || tsMs > latest.tsMs) latest = { tsMs, st, runDir, slug };
-				} catch {}
-			}
-		}
-		return latest ? { st: latest.st, runDir: latest.runDir, slug: latest.slug } : null;
+		const latest = pickLatestRun(
+			listRunEntries({ repoPaths: [cwd] }),
+			(e: RunEntry) => ACTIVE_RUN_STATUSES.has(runStatus(e.state)) && accept(e.state) && !isRunStale(e, maxAgeMs, now),
+		) as RunEntry | null;
+		return latest ? { st: latest.state, runDir: latest.runDir, slug: latest.slug } : null;
 	} catch {
 		return null;
 	}
@@ -1264,10 +1159,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 	pi.on("session_compact", (_e, ctx) => {
 		if (isSubagentSession(ctx)) return;
 		const sid = String(ctx.sessionManager?.getSessionId?.() || "").trim();
-		const active = findLatestActiveRun(ctx.cwd, (st) => {
-			const stateCid = typeof st.conversationId === "string" ? st.conversationId.trim() : "";
-			return !stateCid || !sid || stateCid === sid;
-		});
+		const active = findLatestActiveRun(ctx.cwd, (st) => matchesRunConversation(st, sid, "visible"));
 		if (!active) return;
 		const capsule = buildCompactPickupCapsule(active.runDir, active.st, writeGate);
 		pi.sendMessage?.(
@@ -1679,10 +1571,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 				params.busDir?.trim() ||
 				(params.worktree
 					? path.join(resolveRepoRunDir(getRunsRoot(), params.worktree.repoRoot), sanitizeSlug(params.worktree.slug))
-					: findLatestActiveRun(effectiveCwd, (st) => {
-							const stateCid = typeof st.conversationId === "string" ? st.conversationId.trim() : "";
-							return !stateCid || !sessionSid || stateCid === sessionSid;
-						})?.runDir || "");
+					: findLatestActiveRun(effectiveCwd, (st) => matchesRunConversation(st, sessionSid, "visible"))?.runDir || "");
 
 			let budgetReserved = false;
 			if (effectiveBusDir) {
@@ -1775,14 +1664,9 @@ export default function zeeExtension(pi: ExtensionAPI) {
 
 				let matchedUnit: Record<string, unknown> | undefined;
 				if (effectiveBusDir && params.worktree?.lane) {
-					const stPath = path.join(effectiveBusDir, "state.json");
-					if (fs.existsSync(stPath)) {
-						try {
-							const stObj = JSON.parse(fs.readFileSync(stPath, "utf8")) as { units?: Array<Record<string, unknown>> };
-							if (Array.isArray(stObj.units)) {
-								matchedUnit = stObj.units.find((u) => String(u?.id || "") === params.worktree!.lane);
-							}
-						} catch {}
+					const stObj = readRunState(effectiveBusDir) as { units?: Array<Record<string, unknown>> } | null;
+					if (Array.isArray(stObj?.units)) {
+						matchedUnit = stObj.units.find((u) => String(u?.id || "") === params.worktree!.lane);
 					}
 				}
 

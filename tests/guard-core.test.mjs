@@ -39,6 +39,23 @@ import {
   resolveGitRoot,
   resolveRealPath,
 } from "../skills/zee/scripts/lib/repo-utils.mjs";
+import {
+  addDelegateUsage,
+  countDelegateDispatch,
+  createRunStateIfAbsent,
+  getNightStaleMs,
+  hasRunState,
+  isDelegateCounted,
+  isRunningNightRun,
+  isRunStale,
+  listRunEntries,
+  matchesRunConversation,
+  pickLatestRun,
+  readRunState,
+  releaseDelegateDispatch,
+  runStatePath,
+  withRunStateLock,
+} from "../skills/zee/scripts/lib/run-store.mjs";
 
 function makeTempRepo() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "zee-guard-test-"));
@@ -916,5 +933,177 @@ test("evaluateDestructiveCommand 跟踪 pushd、chdir、Push-Location 之后的�
     }
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("run-store：三种会话匹配规则、派发账本与用量累加", () => {
+  const st = (conversationId) => (conversationId === undefined ? {} : { conversationId });
+  // [请求会话, 运行会话, owner, visible, reminder]
+  const cases = [
+    ["", undefined, true, true, true],
+    ["", "s1", false, true, true],
+    [undefined, "s1", false, true, true],
+    ["s1", undefined, false, true, false],
+    ["s1", "s1", true, true, true],
+    ["s1", "s2", false, false, false],
+    ["  s1 ", " s1 ", true, true, true],
+    ["s1", 42, false, true, false],
+    ["", 42, true, true, true],
+  ];
+  for (const [cid, stateCid, owner, visible, reminder] of cases) {
+    const label = `请求=${JSON.stringify(cid)} 运行=${JSON.stringify(stateCid)}`;
+    assert.equal(matchesRunConversation(st(stateCid), cid, "owner"), owner, `owner ${label}`);
+    assert.equal(matchesRunConversation(st(stateCid), cid, "visible"), visible, `visible ${label}`);
+    assert.equal(matchesRunConversation(st(stateCid), cid, "reminder"), reminder, `reminder ${label}`);
+  }
+  assert.equal(matchesRunConversation({ conversationId: "s1" }, ""), false, "默认按 owner 规则");
+  assert.throws(() => matchesRunConversation({}, "", "loose"), /未知的会话匹配规则/);
+
+  assert.equal(isRunningNightRun({ mode: "NIGHT", status: "Running" }), true, "mode 与 status 不区分大小写");
+  assert.equal(isRunningNightRun({ mode: "night", status: "planned" }), false);
+  assert.equal(isRunningNightRun({ status: "running" }), false);
+  assert.equal(isRunStale({ tsMs: 0 }, 1000, 5000), true);
+  assert.equal(isRunStale({ tsMs: 4500 }, 1000, 5000), false);
+  assert.equal(isRunStale({ tsMs: 0 }, 0, 5000), false, "maxAgeMs 为 0 时不过期");
+  assert.equal(isRunStale({ tsMs: NaN }, 1000, 5000), false);
+  const ordered = [{ slug: "a", tsMs: 5 }, { slug: "b", tsMs: 9 }, { slug: "c", tsMs: 9 }];
+  assert.equal(pickLatestRun(ordered).slug, "b", "时间相同时先扫描到的胜出");
+  assert.equal(pickLatestRun(ordered, (e) => e.slug !== "b").slug, "c");
+  assert.equal(pickLatestRun(ordered, () => false), null);
+
+  const state = { delegatesDispatched: 0, countedDelegateIds: ["", 7, "a"] };
+  assert.equal(isDelegateCounted(state, " a "), true);
+  assert.equal(countDelegateDispatch(state, "a"), false, "同一 delegateId 不重复计数");
+  assert.equal(state.delegatesDispatched, 0);
+  assert.equal(countDelegateDispatch(state, "b"), true);
+  assert.deepEqual(state.countedDelegateIds, ["a", "b"], "计数时过滤非字符串与空 ID");
+  assert.equal(state.delegatesDispatched, 1);
+  const noIdState = { delegatesDispatched: 3 };
+  assert.equal(countDelegateDispatch(noIdState, ""), true);
+  assert.equal(noIdState.delegatesDispatched, 4);
+  assert.equal("countedDelegateIds" in noIdState, false, "没有 delegateId 时不写 countedDelegateIds");
+  for (let i = 0; i < 205; i++) countDelegateDispatch(state, `d${i}`);
+  assert.equal(state.countedDelegateIds.length, 200, "countedDelegateIds 最多保留 200 个");
+  assert.equal(state.countedDelegateIds.at(-1), "d204");
+  assert.equal(state.delegatesDispatched, 206);
+  assert.equal(releaseDelegateDispatch(state, "d204"), true);
+  assert.equal(state.delegatesDispatched, 205);
+  assert.equal(isDelegateCounted(state, "d204"), false);
+  assert.equal(releaseDelegateDispatch(state, "d204"), false, "已撤销的 delegateId 不能再撤销");
+  assert.equal(releaseDelegateDispatch(state, ""), false);
+  const floorState = { delegatesDispatched: 0, countedDelegateIds: ["x"] };
+  assert.equal(releaseDelegateDispatch(floorState, "x"), true);
+  assert.equal(floorState.delegatesDispatched, 0, "计数不低于 0");
+
+  const usageState = { usage: { costUsd: 0.1, inputTokens: 5, extra: "keep" } };
+  addDelegateUsage(usageState, { cost: 0.2000004, input: 10, output: 20, cacheRead: 3, cacheWrite: 2, turns: 4 });
+  addDelegateUsage(usageState, { cost: "x", input: "7" });
+  assert.deepEqual(usageState.usage, {
+    costUsd: 0.3,
+    inputTokens: 22,
+    outputTokens: 20,
+    cacheReadTokens: 3,
+    cacheWriteTokens: 2,
+    totalTokens: 42,
+    turns: 4,
+    extra: "keep",
+  });
+});
+
+test("run-store：state.json 只在锁内重读后写入，缺失、损坏与重复创建都有确定结果", () => {
+  const busDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-run-store-"));
+  const lockPath = () => `${runStatePath(busDir)}.lock`;
+  try {
+    assert.equal(hasRunState(busDir), false);
+    assert.equal(readRunState(busDir), null);
+    assert.equal(withRunStateLock(busDir, () => "ran"), null, "state.json 缺失时不调用回调");
+    assert.equal(withRunStateLock(busDir, () => "ran", { missing: false }), false);
+
+    const first = createRunStateIfAbsent(busDir, () => ({ runId: "r1", status: "initialized" }));
+    assert.deepEqual(first, { state: { runId: "r1", status: "initialized" }, created: true });
+    const second = createRunStateIfAbsent(busDir, () => ({ runId: "r2" }));
+    assert.equal(second.created, false);
+    assert.equal(second.state.runId, "r1", "已存在时不覆盖");
+    assert.equal(hasRunState(busDir), true);
+
+    const before = fs.readFileSync(runStatePath(busDir), "utf8");
+    assert.equal(withRunStateLock(busDir, (st) => st.runId), "r1");
+    assert.equal(fs.readFileSync(runStatePath(busDir), "utf8"), before, "不调用 commit 就不写");
+    const written = withRunStateLock(busDir, (st, commit) => {
+      st.status = "running";
+      return commit();
+    });
+    assert.equal(written.status, "running");
+    assert.ok(Date.parse(written.updatedAt) > 0, "commit 写入 updatedAt");
+    assert.deepEqual(readRunState(busDir), written);
+    withRunStateLock(busDir, (_st, commit) => commit({ runId: "r1", replaced: true }));
+    assert.equal(readRunState(busDir).replaced, true, "commit 可以写入新对象");
+    assert.equal(fs.existsSync(lockPath()), false, "锁文件已释放");
+
+    fs.writeFileSync(runStatePath(busDir), "[1,2]", "utf8");
+    assert.equal(readRunState(busDir), null, "数组不是合法状态");
+    fs.writeFileSync(runStatePath(busDir), "{broken", "utf8");
+    assert.equal(readRunState(busDir), null);
+    assert.throws(() => withRunStateLock(busDir, () => "ran"), SyntaxError, "锁内读到损坏的 JSON 时抛错");
+    assert.equal(fs.existsSync(lockPath()), false, "抛错后锁文件也已释放");
+  } finally {
+    fs.rmSync(busDir, { recursive: true, force: true });
+  }
+});
+
+test("run-store：listRunEntries 按仓库与 git 根列出运行，跳过损坏条目与不是目录的仓库键", () => {
+  const prevRunsRoot = process.env.ZEE_RUNS_ROOT;
+  const prevStale = process.env.ZEE_NIGHT_STALE_MS;
+  const runsRoot = fs.mkdtempSync(path.join(os.tmpdir(), "zee-run-store-runs-"));
+  const repo = makeTempRepo();
+  const outsider = makeTempRepo();
+  try {
+    process.env.ZEE_RUNS_ROOT = runsRoot;
+    assert.equal(getRunsRoot(), path.resolve(runsRoot), "guard-core 再导出的 getRunsRoot 读取 ZEE_RUNS_ROOT");
+    process.env.ZEE_NIGHT_STALE_MS = "5000";
+    assert.equal(getNightStaleMs(), 5000);
+    process.env.ZEE_NIGHT_STALE_MS = "abc";
+    assert.equal(getNightStaleMs(), 24 * 60 * 60 * 1000);
+
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    const sub = path.join(repo, "packages", "web");
+    fs.mkdirSync(sub, { recursive: true });
+    clearRepoCaches();
+    const repoDir = path.join(runsRoot, repoKeyFor(repo));
+    const writeRun = (slug, content) => {
+      fs.mkdirSync(path.join(repoDir, slug), { recursive: true });
+      fs.writeFileSync(path.join(repoDir, slug, "state.json"), typeof content === "string" ? content : JSON.stringify(content), "utf8");
+    };
+    const iso = (agoMs) => new Date(Date.now() - agoMs).toISOString();
+    writeRun("older", { slug: "older", status: "running", updatedAt: iso(60_000) });
+    writeRun("newer", { slug: "newer", status: "running", createdAt: iso(1_000) });
+    writeRun("array", "[1]");
+    writeRun("broken", "{broken");
+    writeRun("no-ts", { slug: "no-ts", status: "planned" });
+    fs.mkdirSync(path.join(repoDir, "no-state"), { recursive: true });
+    fs.writeFileSync(path.join(runsRoot, repoKeyFor(outsider)), "not a dir", "utf8");
+
+    const fromSub = listRunEntries({ repoPaths: [sub] });
+    assert.deepEqual(
+      fromSub.map((e) => e.slug).sort(),
+      ["newer", "no-ts", "older"],
+      "子目录经 git 根找到运行，跳过损坏与缺失 state.json 的条目",
+    );
+    assert.deepEqual(listRunEntries({ repoPaths: [sub], includeGitRoot: false }), [], "不含 git 根时子目录找不到运行");
+    assert.equal(listRunEntries({ repoPaths: [repo, sub, repo] }).length, 3, "同一运行目录只出现一次");
+    assert.equal(listRunEntries({ all: true }).length, 3, "all 扫描全部仓库并跳过不是目录的仓库键");
+    assert.deepEqual(listRunEntries({ repoPaths: [outsider] }), []);
+    const byslug = Object.fromEntries(fromSub.map((e) => [e.slug, e]));
+    assert.equal(byslug.newer.tsMs, Date.parse(byslug.newer.state.createdAt), "没有 updatedAt 时用 createdAt");
+    assert.equal(byslug["no-ts"].tsMs, fs.statSync(byslug["no-ts"].statePath).mtimeMs, "没有时间字段时用 state.json 的修改时间");
+    assert.equal(byslug.older.runDir, path.join(repoDir, "older"));
+  } finally {
+    if (prevRunsRoot === undefined) delete process.env.ZEE_RUNS_ROOT;
+    else process.env.ZEE_RUNS_ROOT = prevRunsRoot;
+    if (prevStale === undefined) delete process.env.ZEE_NIGHT_STALE_MS;
+    else process.env.ZEE_NIGHT_STALE_MS = prevStale;
+    fs.rmSync(runsRoot, { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(outsider, { recursive: true, force: true });
   }
 });

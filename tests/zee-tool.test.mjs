@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { withFileLock } from "../skills/zee/scripts/lib/fs-atomic.mjs";
 import { renderCliHudSnapshot } from "../skills/zee/scripts/lib/hud-render.mjs";
 import { sanitizeSlug } from "../skills/zee/scripts/lib/repo-utils.mjs";
+import { run as runZeeTool } from "../skills/zee/scripts/zee-tool.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ZEE_TOOL = path.join(REPO_ROOT, "skills", "zee", "scripts", "zee-tool.mjs");
@@ -23,15 +24,25 @@ process.on("exit", cleanupTestRunsRoot);
 const HOST_ENV_RE = /^(?:PI_|ANTIGRAVITY_|T3CODE_|T3_ACP_|CODEX_|CLAUDECODE$|CLAUDE_CODE$|AI_AGENT$|PLUGIN_ROOT$)/;
 const TOOL_BASE_ENV = Object.fromEntries(Object.entries(process.env).filter(([key]) => !HOST_ENV_RE.test(key)));
 
-function runTool(args, { env = {}, allowFail = false, input = undefined } = {}) {
+// 子命令在测试进程内执行（run() 临时替换 process.env 与工作目录，结束后恢复），省去每次起 Node 进程的开销
+async function runTool(args, { env = {}, allowFail = false, input = undefined } = {}) {
+  const res = await runZeeTool(args, {
+    env: { ...TOOL_BASE_ENV, ZEE_RUNS_ROOT: TEST_RUNS_ROOT, ...env },
+    stdin: input,
+  });
+  if (!allowFail) {
+    assert.equal(res.code, 0, `zee-tool ${args.join(" ")} 失败:\nstdout=${res.stdout}\nstderr=${res.stderr}`);
+  }
+  return { status: res.code, stdout: res.stdout, stderr: res.stderr };
+}
+
+// 起真实子进程，用于核对 CLI 入口（退出码、stdout/stderr 落点）与进程内 run() 一致
+function runToolCli(args, { env = {}, input = undefined } = {}) {
   const res = spawnSync(process.execPath, [ZEE_TOOL, ...args], {
     encoding: "utf8",
     input,
     env: { ...TOOL_BASE_ENV, ZEE_RUNS_ROOT: TEST_RUNS_ROOT, ...env },
   });
-  if (!allowFail) {
-    assert.equal(res.status, 0, `zee-tool ${args.join(" ")} 失败:\nstdout=${res.stdout}\nstderr=${res.stderr}`);
-  }
   return { status: res.status, stdout: res.stdout, stderr: res.stderr };
 }
 
@@ -46,17 +57,17 @@ function initGitRepo(prefix = "zee-tool-repo-") {
   return repo;
 }
 
-test("init-run / update-state / list-runs(--repo --decisions) 完整管理任务总线并去重 delegate 计数", () => {
+test("init-run / update-state / list-runs(--repo --decisions) 完整管理任务总线并去重 delegate 计数", async () => {
   const repo = initGitRepo();
   let busDir = "";
   try {
-    const init = JSON.parse(runTool(["init-run", repo, "poke-test", "--mode", "night", "--conversation-id", "c-1"]).stdout);
+    const init = JSON.parse((await runTool(["init-run", repo, "poke-test", "--mode", "night", "--conversation-id", "c-1"])).stdout);
     assert.equal(init.ok, true);
     busDir = init.busDir;
     assert.equal(fs.existsSync(init.statePath), true);
     assert.equal(fs.existsSync(init.tsvPath), true);
 
-    runTool([
+    await runTool([
       "update-state",
       busDir,
       "--status",
@@ -70,15 +81,15 @@ test("init-run / update-state / list-runs(--repo --decisions) 完整管理任务
       "--delegate-id",
       "d-1",
     ]);
-    const upd = JSON.parse(runTool(["update-state", busDir, "--delegate-id", "d-1"]).stdout);
+    const upd = JSON.parse((await runTool(["update-state", busDir, "--delegate-id", "d-1"])).stdout);
     assert.equal(upd.state.status, "running");
     assert.equal(upd.state.resumeNext, "U2");
     assert.equal(upd.state.delegatesDispatched, 1);
     assert.equal(upd.state.units.length, 1);
 
-    runTool(["log-decision", busDir, "--unit", "U1", "--phase", "bug-fix", "--decision", "ruled-out-cache", "--why", "redis miss", "--result", "rejected"]);
+    await runTool(["log-decision", busDir, "--unit", "U1", "--phase", "bug-fix", "--decision", "ruled-out-cache", "--why", "redis miss", "--result", "rejected"]);
 
-    const list = JSON.parse(runTool(["list-runs", "--repo", repo, "--decisions"]).stdout);
+    const list = JSON.parse((await runTool(["list-runs", "--repo", repo, "--decisions"])).stdout);
     assert.equal(list.ok, true);
     assert.ok(list.runs.some((r) => r.slug === "poke-test"));
     assert.ok(list.decisions.some((d) => d.decision === "ruled-out-cache"));
@@ -88,31 +99,31 @@ test("init-run / update-state / list-runs(--repo --decisions) 完整管理任务
   }
 });
 
-test("worktree-create 重复覆盖含 node_modules junction 不崩溃，cleanup-worktrees 保护未合并 detached worktree", () => {
+test("worktree-create 重复覆盖含 node_modules junction 不崩溃，cleanup-worktrees 保护未合并 detached worktree", async () => {
   const repo = initGitRepo("zee-wt-");
   try {
     execFileSync("git", ["branch", "feat"], { cwd: repo });
     fs.mkdirSync(path.join(repo, "node_modules", "demo"), { recursive: true });
     fs.writeFileSync(path.join(repo, "node_modules", "demo", "index.js"), "module.exports = 1;\n", "utf8");
 
-    const created1 = JSON.parse(runTool(["worktree-create", repo, "s1", "lane1", "HEAD", "--branch", "feat/lane1"]).stdout);
+    const created1 = JSON.parse((await runTool(["worktree-create", repo, "s1", "lane1", "HEAD", "--branch", "feat/lane1"])).stdout);
     assert.equal(created1.ok, true);
     assert.equal(created1.flattened, true);
     assert.equal(created1.branch, "feat-lane1");
     assert.equal(fs.existsSync(path.join(created1.worktreePath, "node_modules", "demo", "index.js")), true);
 
     // 同一 lane 第二次覆盖创建（Windows junction 场景）必须成功
-    const created2 = JSON.parse(runTool(["worktree-create", repo, "s1", "lane1", "HEAD", "--branch", "feat/lane1"]).stdout);
+    const created2 = JSON.parse((await runTool(["worktree-create", repo, "s1", "lane1", "HEAD", "--branch", "feat/lane1"])).stdout);
     assert.equal(created2.ok, true);
     assert.equal(created2.reusedExistingBranch, true);
 
     // 创建含未合并提交的 detached worktree，--prune-safe 严禁自动删除
-    const det = JSON.parse(runTool(["worktree-create", repo, "s2", "det-lane", "HEAD"]).stdout);
+    const det = JSON.parse((await runTool(["worktree-create", repo, "s2", "det-lane", "HEAD"])).stdout);
     fs.writeFileSync(path.join(det.worktreePath, "work.txt"), "precious\n", "utf8");
     execFileSync("git", ["-C", det.worktreePath, "add", "work.txt"]);
     execFileSync("git", ["-C", det.worktreePath, "commit", "-qm", "unmerged work"]);
 
-    const cleaned = JSON.parse(runTool(["cleanup-worktrees", repo, "--prune-safe"]).stdout);
+    const cleaned = JSON.parse((await runTool(["cleanup-worktrees", repo, "--prune-safe"])).stdout);
     assert.equal(cleaned.ok, true);
     assert.equal(fs.existsSync(created2.worktreePath), false, "已合并 worktree 应被回收");
     assert.equal(fs.existsSync(det.worktreePath), true, "含未合并 commit 的 detached worktree 严禁被 --prune-safe 删除");
@@ -126,30 +137,30 @@ test("worktree-create 重复覆盖含 node_modules junction 不崩溃，cleanup-
   }
 });
 
-test("cleanup-worktrees 与 worktree-create 覆盖不删除被忽略的本地数据与被配置隐藏的未跟踪文件", () => {
+test("cleanup-worktrees 与 worktree-create 覆盖不删除被忽略的本地数据与被配置隐藏的未跟踪文件", async () => {
   const repo = initGitRepo("zee-wt-unsaved-");
   try {
     fs.writeFileSync(path.join(repo, ".gitignore"), "local-data/\n*.sqlite\ndist/\n", "utf8");
     execFileSync("git", ["add", ".gitignore"], { cwd: repo });
     execFileSync("git", ["commit", "-qm", "ignore"], { cwd: repo });
-    const create = (lane) => JSON.parse(runTool(["worktree-create", repo, "s-unsaved", lane, "HEAD"]).stdout).worktreePath;
+    const create = async (lane) => JSON.parse((await runTool(["worktree-create", repo, "s-unsaved", lane, "HEAD"])).stdout).worktreePath;
 
     // 1. 被忽略但不可再生的本地数据
-    const wtData = create("data");
+    const wtData = await create("data");
     const dataFile = path.join(wtData, "local-data", "db.sqlite");
     fs.mkdirSync(path.dirname(dataFile), { recursive: true });
     fs.writeFileSync(dataFile, "precious\n", "utf8");
     // 2. 只有可再生的构建产物
-    const wtDist = create("dist");
+    const wtDist = await create("dist");
     fs.mkdirSync(path.join(wtDist, "dist"), { recursive: true });
     fs.writeFileSync(path.join(wtDist, "dist", "bundle.js"), "built\n", "utf8");
     // 3. 被 status.showUntrackedFiles=no 隐藏的未跟踪文件
-    const wtHidden = create("hidden");
+    const wtHidden = await create("hidden");
     const hiddenFile = path.join(wtHidden, "notes.txt");
     fs.writeFileSync(hiddenFile, "draft\n", "utf8");
     execFileSync("git", ["config", "status.showUntrackedFiles", "no"], { cwd: repo });
 
-    const cleaned = JSON.parse(runTool(["cleanup-worktrees", repo, "--prune-safe"]).stdout);
+    const cleaned = JSON.parse((await runTool(["cleanup-worktrees", repo, "--prune-safe"])).stdout);
     const info = (p) => cleaned.worktrees.find((w) => w.path === p);
     assert.equal(fs.existsSync(dataFile), true, "被忽略的本地数据严禁被 --prune-safe 删除");
     assert.equal(info(wtData)?.bucket, "keep_dirty");
@@ -160,7 +171,7 @@ test("cleanup-worktrees 与 worktree-create 覆盖不删除被忽略的本地数
 
     // 4. worktree-create 覆盖同一 lane 时同样拒绝
     for (const [lane, file] of [["data", dataFile], ["hidden", hiddenFile]]) {
-      const res = runTool(["worktree-create", repo, "s-unsaved", lane, "HEAD"], { allowFail: true });
+      const res = await runTool(["worktree-create", repo, "s-unsaved", lane, "HEAD"], { allowFail: true });
       assert.notEqual(res.status, 0, `覆盖 lane ${lane} 必须被拒绝`);
       assert.match(res.stderr, /拒绝覆盖/);
       assert.equal(fs.existsSync(file), true);
@@ -177,7 +188,7 @@ test("cleanup-worktrees 与 worktree-create 覆盖不删除被忽略的本地数
   }
 });
 
-test("sandbox-export 与 sandbox-clean 支持 .agents/zee.project.json、export-ignore、无 HEAD 空仓与非 Git 目录", () => {
+test("sandbox-export 与 sandbox-clean 支持 .agents/zee.project.json、export-ignore、无 HEAD 空仓与非 Git 目录", async () => {
   const repo = initGitRepo("zee-sbx-");
   const nonGitDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-nongit-"));
   const noHeadRepo = fs.mkdtempSync(path.join(os.tmpdir(), "zee-nohead-"));
@@ -192,35 +203,35 @@ test("sandbox-export 与 sandbox-clean 支持 .agents/zee.project.json、export-
     execFileSync("git", ["commit", "-qm", "add project json and gitattributes"], { cwd: repo });
 
     fs.writeFileSync(path.join(repo, "untracked.txt"), "hello sandbox\n", "utf8");
-    const exported = JSON.parse(runTool(["sandbox-export", "--repo", repo, "--working-tree", "--prefix", "rev"]).stdout);
+    const exported = JSON.parse((await runTool(["sandbox-export", "--repo", repo, "--working-tree", "--prefix", "rev"])).stdout);
     assert.equal(exported.ok, true);
     assert.equal(fs.readFileSync(path.join(exported.sandboxDir, "untracked.txt"), "utf8"), "hello sandbox\n");
     assert.equal(fs.existsSync(path.join(exported.sandboxDir, "tests", "a.test.js")), true, "export-ignore 不应导致测试目录丢失");
 
     // 即使导出目录含 .agents/zee.project.json，带 marker 的合法沙盒也必须能被 sandbox-clean 正常清理
-    const cleaned = JSON.parse(runTool(["sandbox-clean", exported.sandboxDir]).stdout);
+    const cleaned = JSON.parse((await runTool(["sandbox-clean", exported.sandboxDir])).stdout);
     assert.equal(cleaned.ok, true);
     assert.equal(fs.existsSync(exported.sandboxDir), false);
 
     // 拒绝清理真实仓库
-    const bad = runTool(["sandbox-clean", repo], { allowFail: true });
+    const bad = await runTool(["sandbox-clean", repo], { allowFail: true });
     assert.notEqual(bad.status, 0);
 
     // 2. 纯非 Git 目录 --working-tree 导出并清理
     fs.writeFileSync(path.join(nonGitDir, "hello.txt"), "zero-git\n", "utf8");
-    const nonGitExp = JSON.parse(runTool(["sandbox-export", "--repo", nonGitDir, "--working-tree", "--prefix", "probe"]).stdout);
+    const nonGitExp = JSON.parse((await runTool(["sandbox-export", "--repo", nonGitDir, "--working-tree", "--prefix", "probe"])).stdout);
     assert.equal(nonGitExp.ok, true);
     assert.equal(nonGitExp.nonGit, true);
     assert.equal(fs.readFileSync(path.join(nonGitExp.sandboxDir, "hello.txt"), "utf8"), "zero-git\n");
-    runTool(["sandbox-clean", nonGitExp.sandboxDir]);
+    await runTool(["sandbox-clean", nonGitExp.sandboxDir]);
 
     // 3. 无 HEAD 空仓已暂存文件导出不丢失
     execFileSync("git", ["init", "-q"], { cwd: noHeadRepo });
     fs.writeFileSync(path.join(noHeadRepo, "staged.ts"), "export const s = 1;\n", "utf8");
     execFileSync("git", ["add", "staged.ts"], { cwd: noHeadRepo });
-    const noHeadExp = JSON.parse(runTool(["sandbox-export", "--repo", noHeadRepo, "--working-tree", "--prefix", "probe"]).stdout);
+    const noHeadExp = JSON.parse((await runTool(["sandbox-export", "--repo", noHeadRepo, "--working-tree", "--prefix", "probe"])).stdout);
     assert.equal(fs.readFileSync(path.join(noHeadExp.sandboxDir, "staged.ts"), "utf8"), "export const s = 1;\n");
-    runTool(["sandbox-clean", noHeadExp.sandboxDir]);
+    await runTool(["sandbox-clean", noHeadExp.sandboxDir]);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(nonGitDir, { recursive: true, force: true });
@@ -228,7 +239,7 @@ test("sandbox-export 与 sandbox-clean 支持 .agents/zee.project.json、export-
   }
 });
 
-test("gate-tamper-diff 区分纯新增测试与篡改门禁、支持中文文件名与无 HEAD 未暂存改动、不误拦 IP", () => {
+test("gate-tamper-diff 区分纯新增测试与篡改门禁、支持中文文件名与无 HEAD 未暂存改动、不误拦 IP", async () => {
   const repo = initGitRepo("zee-tamper-");
   const noHeadRepo = fs.mkdtempSync(path.join(os.tmpdir(), "zee-tamper-nohead-"));
   try {
@@ -236,7 +247,7 @@ test("gate-tamper-diff 区分纯新增测试与篡改门禁、支持中文文件
     fs.mkdirSync(path.join(repo, "tests"), { recursive: true });
     fs.writeFileSync(path.join(repo, "server.js"), 'export const LOCAL = "127.0.0.1";\n', "utf8");
     fs.writeFileSync(path.join(repo, "tests", "new-feature.test.mjs"), "// brand new test\n", "utf8");
-    const cleanOut = JSON.parse(runTool(["gate-tamper-diff", "--repo", repo, "--working-tree"]).stdout);
+    const cleanOut = JSON.parse((await runTool(["gate-tamper-diff", "--repo", repo, "--working-tree"])).stdout);
     assert.equal(cleanOut.ok, true);
     assert.equal(cleanOut.requiresCountersign, false, "纯新增测试不应误报门禁篡改");
     assert.ok(cleanOut.testFilesAdded.includes("tests/new-feature.test.mjs"));
@@ -270,7 +281,7 @@ test("gate-tamper-diff 区分纯新增测试与篡改门禁、支持中文文件
       "utf8",
     );
 
-    const dirtyOut = JSON.parse(runTool(["gate-tamper-diff", "--repo", repo, "--working-tree"]).stdout);
+    const dirtyOut = JSON.parse((await runTool(["gate-tamper-diff", "--repo", repo, "--working-tree"])).stdout);
     assert.equal(dirtyOut.requiresCountersign, true);
     assert.ok(dirtyOut.gateFilesTouched.includes("tests/new-feature.test.mjs"));
     assert.ok(dirtyOut.gateFilesTouched.includes("__tests__/ui.js"));
@@ -288,7 +299,7 @@ test("gate-tamper-diff 区分纯新增测试与篡改门禁、支持中文文件
     fs.writeFileSync(path.join(noHeadRepo, "app.ts"), "export const a = 1;\n", "utf8");
     execFileSync("git", ["add", "app.ts"], { cwd: noHeadRepo });
     fs.appendFileSync(path.join(noHeadRepo, "app.ts"), `// ${tsIgnoreTag}\nexport const b = 2;\n`, "utf8");
-    const noHeadTamper = JSON.parse(runTool(["gate-tamper-diff", "--repo", noHeadRepo, "--working-tree"]).stdout);
+    const noHeadTamper = JSON.parse((await runTool(["gate-tamper-diff", "--repo", noHeadRepo, "--working-tree"])).stdout);
     assert.equal(noHeadTamper.requiresCountersign, true);
     assert.ok(noHeadTamper.suppressionsAdded.some((x) => x.pattern === tsIgnoreTag));
   } finally {
@@ -297,15 +308,15 @@ test("gate-tamper-diff 区分纯新增测试与篡改门禁、支持中文文件
   }
 });
 
-test("resolve-model 与 doctor 支持 Schema v3、T3 思考下限钳制、冷却借调/告警、projectProfile 与非激活宿主隔离", () => {
+test("resolve-model 与 doctor 支持 Schema v3、T3 思考下限钳制、冷却借调/告警、projectProfile 与非激活宿主隔离", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zee-cfg-"));
   const cfgPath = path.join(tmp, "zee-config.json");
   const healthPath = path.join(tmp, "provider-health.json");
   const env = { ZEE_CONFIG_PATH: cfgPath, ZEE_PROVIDER_HEALTH_PATH: healthPath };
   try {
-    const missing = runTool(["resolve-model", "--role", "coder"], { env, allowFail: true });
+    const missing = await runTool(["resolve-model", "--role", "coder"], { env, allowFail: true });
     assert.notEqual(missing.status, 0);
-    const standalonePi = JSON.parse(runTool(["resolve-model", "--harness", "pi", "--role", "coder", "--allow-standalone"], { env }).stdout);
+    const standalonePi = JSON.parse((await runTool(["resolve-model", "--harness", "pi", "--role", "coder", "--allow-standalone"], { env })).stdout);
     assert.equal(standalonePi.ok, true);
     assert.equal(standalonePi.standalone, true);
     assert.deepEqual(standalonePi.resolved.subagentArgs, {});
@@ -331,28 +342,28 @@ test("resolve-model 与 doctor 支持 Schema v3、T3 思考下限钳制、冷却
     };
     fs.writeFileSync(cfgPath, JSON.stringify(cfgV3, null, 2), "utf8");
 
-    const docOk = JSON.parse(runTool(["doctor", "--repo", REPO_ROOT], { env }).stdout);
+    const docOk = JSON.parse((await runTool(["doctor", "--repo", REPO_ROOT], { env })).stdout);
     assert.equal(docOk.ok, true);
     assert.equal(docOk.projectProfile.packageManager, "npm");
     assert.equal(docOk.projectProfile.detectedCmds.test, "npm test");
 
     // 3 槽位正常解析（fast / workhorse / adversary）
-    const rScout = JSON.parse(runTool(["resolve-model", "--harness", "pi", "--role", "scout"], { env }).stdout);
+    const rScout = JSON.parse((await runTool(["resolve-model", "--harness", "pi", "--role", "scout"], { env })).stdout);
     assert.equal(rScout.resolved.slot, "fast");
     assert.equal(rScout.resolved.binding.model, "auto/gemini-4-hydrogen");
 
-    const rVerifier = JSON.parse(runTool(["resolve-model", "--harness", "pi", "--role", "verifier"], { env }).stdout);
+    const rVerifier = JSON.parse((await runTool(["resolve-model", "--harness", "pi", "--role", "verifier"], { env })).stdout);
     assert.equal(rVerifier.resolved.slot, "workhorse");
     assert.equal(rVerifier.resolved.subagentArgs.provider, "magpie");
     assert.equal(rVerifier.resolved.subagentArgs.model, "auto/gpt-6.2-astra");
     assert.equal(rVerifier.resolved.subagentArgs.thinkingLevel, "medium");
 
-    const rRev = JSON.parse(runTool(["resolve-model", "--harness", "pi", "--role", "reviewer"], { env }).stdout);
+    const rRev = JSON.parse((await runTool(["resolve-model", "--harness", "pi", "--role", "reviewer"], { env })).stdout);
     assert.equal(rRev.resolved.slot, "adversary");
     assert.equal(rRev.resolved.family, "claude");
 
     // --repo 指向不存在路径必须报错
-    const badRepoDoc = runTool(["doctor", "--repo", path.join(tmp, "does-not-exist")], { env, allowFail: true });
+    const badRepoDoc = await runTool(["doctor", "--repo", path.join(tmp, "does-not-exist")], { env, allowFail: true });
     assert.notEqual(badRepoDoc.status, 0);
 
     // 单槽位 prefer 冷却 -> 自动切 backup
@@ -362,7 +373,7 @@ test("resolve-model 与 doctor 支持 Schema v3、T3 思考下限钳制、冷却
       JSON.stringify({ version: 1, models: { "magpie/auto/gpt-6.2-astra": { cooldownUntil: future, reason: "http_429" } } }),
       "utf8",
     );
-    const rFallback = JSON.parse(runTool(["resolve-model", "--harness", "pi", "--role", "coder"], { env }).stdout);
+    const rFallback = JSON.parse((await runTool(["resolve-model", "--harness", "pi", "--role", "coder"], { env })).stdout);
     assert.equal(rFallback.resolved.binding.model, "auto/gemini-4-hydrogen");
     assert.ok(rFallback.resolved.cooldownFallback);
 
@@ -378,7 +389,7 @@ test("resolve-model 与 doctor 支持 Schema v3、T3 思考下限钳制、冷却
       }),
       "utf8",
     );
-    const fastBorrow = JSON.parse(runTool(["resolve-model", "--harness", "pi", "--role", "scout"], { env }).stdout);
+    const fastBorrow = JSON.parse((await runTool(["resolve-model", "--harness", "pi", "--role", "scout"], { env })).stdout);
     assert.equal(fastBorrow.resolved.binding.model, "auto/gpt-6.2-astra");
     assert.ok(fastBorrow.resolved.cooldownFallback);
 
@@ -395,20 +406,20 @@ test("resolve-model 与 doctor 支持 Schema v3、T3 思考下限钳制、冷却
       }),
       "utf8",
     );
-    const allCooled = JSON.parse(runTool(["resolve-model", "--harness", "pi", "--role", "coder"], { env }).stdout);
+    const allCooled = JSON.parse((await runTool(["resolve-model", "--harness", "pi", "--role", "coder"], { env })).stdout);
     assert.equal(allCooled.resolved.cooldownWarning?.allCooledDown, true);
-    runTool(["provider-health", "--clear"], { env });
+    await runTool(["provider-health", "--clear"], { env });
 
     cfgV3.slots.adversary.prefer.family = "openai";
     fs.writeFileSync(cfgPath, JSON.stringify(cfgV3, null, 2), "utf8");
-    const docBad = runTool(["doctor", "--harness", "pi"], { env, allowFail: true });
+    const docBad = await runTool(["doctor", "--harness", "pi"], { env, allowFail: true });
     assert.notEqual(docBad.status, 0);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test("多宿主严格隔离、T3 options medium 下限钳制与 AGY 代际锁", () => {
+test("多宿主严格隔离、T3 options medium 下限钳制与 AGY 代际锁", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zee-multi-harness-"));
   const cfgPath = path.join(tmp, "zee-config.json");
   const cleanHarnessEnv = {
@@ -429,16 +440,16 @@ test("多宿主严格隔离、T3 options medium 下限钳制与 AGY 代际锁", 
 
   try {
     // 1. 宿主环境变量检测优先级（PI / T3+AGY / AGY）
-    const piDocEnv = JSON.parse(runTool(["doctor"], { env: { ...cleanHarnessEnv, PI_CODING_AGENT: "true" } }).stdout);
+    const piDocEnv = JSON.parse((await runTool(["doctor"], { env: { ...cleanHarnessEnv, PI_CODING_AGENT: "true" } })).stdout);
     assert.equal(piDocEnv.activeHarness, "pi");
 
     const t3DocEnv = JSON.parse(
-      runTool(["doctor"], { env: { ...cleanHarnessEnv, T3CODE_THREAD_ID: "th-1", ANTIGRAVITY_AGENT: "1" } }).stdout,
+      (await runTool(["doctor"], { env: { ...cleanHarnessEnv, T3CODE_THREAD_ID: "th-1", ANTIGRAVITY_AGENT: "1" } })).stdout,
     );
     assert.equal(t3DocEnv.activeHarness, "t3");
     assert.equal(t3DocEnv.runtimeProvider, "antigravity");
 
-    const agyDocEnv = JSON.parse(runTool(["doctor"], { env: { ...cleanHarnessEnv, ANTIGRAVITY_AGENT: "1" } }).stdout);
+    const agyDocEnv = JSON.parse((await runTool(["doctor"], { env: { ...cleanHarnessEnv, ANTIGRAVITY_AGENT: "1" } })).stdout);
     assert.equal(agyDocEnv.activeHarness, "antigravity");
 
     // 2. legacy Pi-only slots 不得串读进 t3 / agy
@@ -453,23 +464,23 @@ test("多宿主严格隔离、T3 options medium 下限钳制与 AGY 代际锁", 
     };
     fs.writeFileSync(cfgPath, JSON.stringify(legacyPiOnly, null, 2), "utf8");
 
-    const t3Blocked = runTool(["resolve-model", "--harness", "t3", "--role", "coder"], { env: cleanHarnessEnv, allowFail: true });
+    const t3Blocked = await runTool(["resolve-model", "--harness", "t3", "--role", "coder"], { env: cleanHarnessEnv, allowFail: true });
     assert.notEqual(t3Blocked.status, 0);
     assert.doesNotMatch(t3Blocked.stdout + t3Blocked.stderr, /magpie/);
 
     const t3Standalone = JSON.parse(
-      runTool(["resolve-model", "--harness", "t3", "--role", "coder", "--allow-standalone"], { env: cleanHarnessEnv }).stdout,
+      (await runTool(["resolve-model", "--harness", "t3", "--role", "coder", "--allow-standalone"], { env: cleanHarnessEnv })).stdout,
     );
     assert.equal(t3Standalone.ok, true);
     assert.equal(t3Standalone.standalone, true);
 
     const agyStandalone = JSON.parse(
-      runTool(["resolve-model", "--harness", "agy", "--role", "reviewer", "--allow-standalone"], { env: cleanHarnessEnv }).stdout,
+      (await runTool(["resolve-model", "--harness", "agy", "--role", "reviewer", "--allow-standalone"], { env: cleanHarnessEnv })).stdout,
     );
     assert.equal(agyStandalone.ok, true);
     assert.equal(agyStandalone.resolved.model, "inherit");
 
-    const docT3Legacy = JSON.parse(runTool(["doctor", "--harness", "t3"], { env: cleanHarnessEnv }).stdout);
+    const docT3Legacy = JSON.parse((await runTool(["doctor", "--harness", "t3"], { env: cleanHarnessEnv })).stdout);
     assert.equal(docT3Legacy.ok, true);
     assert.equal(docT3Legacy.activeHarnessConfigured, false);
     assert.ok(docT3Legacy.warnings.some((w) => /t3/.test(w)));
@@ -513,11 +524,11 @@ test("多宿主严格隔离、T3 options medium 下限钳制与 AGY 代际锁", 
     fs.writeFileSync(cfgPath, JSON.stringify(multiCfg, null, 2), "utf8");
 
     // 查 t3 不应因非激活宿主 pi 同家族配置而报错
-    const t3Doc = JSON.parse(runTool(["doctor", "--harness", "t3"], { env: cleanHarnessEnv }).stdout);
+    const t3Doc = JSON.parse((await runTool(["doctor", "--harness", "t3"], { env: cleanHarnessEnv })).stdout);
     assert.equal(t3Doc.ok, true);
     assert.ok(t3Doc.warnings.some((w) => /\[非当前宿主\]/.test(w)));
 
-    const t3Rev = JSON.parse(runTool(["resolve-model", "--harness", "t3", "--role", "reviewer"], { env: cleanHarnessEnv }).stdout);
+    const t3Rev = JSON.parse((await runTool(["resolve-model", "--harness", "t3", "--role", "reviewer"], { env: cleanHarnessEnv })).stdout);
     assert.equal(t3Rev.resolved.harness, "t3");
     assert.equal(t3Rev.resolved.surface, "delegate_task");
     assert.equal(t3Rev.resolved.family, "openai");
@@ -528,32 +539,32 @@ test("多宿主严格隔离、T3 options medium 下限钳制与 AGY 代际锁", 
     });
 
     // T3 options.thought_level=low 必须被强制提升至 medium
-    const t3Fast = JSON.parse(runTool(["resolve-model", "--harness", "t3", "--role", "scout"], { env: cleanHarnessEnv }).stdout);
+    const t3Fast = JSON.parse((await runTool(["resolve-model", "--harness", "t3", "--role", "scout"], { env: cleanHarnessEnv })).stdout);
     assert.equal(t3Fast.resolved.effort, "medium");
     assert.equal(t3Fast.resolved.delegateTarget.options.thought_level, "medium");
 
     // AGY invoke_subagent 即使旧配置写了 tier=lite/flash_lite 也一律返回 inherit
-    const agyFast = JSON.parse(runTool(["resolve-model", "--harness", "agy", "--role", "scout"], { env: cleanHarnessEnv }).stdout);
+    const agyFast = JSON.parse((await runTool(["resolve-model", "--harness", "agy", "--role", "scout"], { env: cleanHarnessEnv })).stdout);
     assert.equal(agyFast.resolved.harness, "antigravity");
     assert.equal(agyFast.resolved.model, "inherit");
 
     const agySwarmRev = JSON.parse(
-      runTool(["resolve-model", "--harness", "agy", "--surface", "swarm", "--role", "reviewer"], { env: cleanHarnessEnv }).stdout,
+      (await runTool(["resolve-model", "--harness", "agy", "--surface", "swarm", "--role", "reviewer"], { env: cleanHarnessEnv })).stdout,
     );
     assert.equal(agySwarmRev.resolved.model, "gemini-4-carbon-medium");
 
     // AGY swarm 下 carbon 最高钳制到 high
     const agyCarbonSwarm = JSON.parse(
-      runTool(["resolve-model", "--harness", "agy", "--surface", "swarm", "--role", "coder"], { env: cleanHarnessEnv }).stdout,
+      (await runTool(["resolve-model", "--harness", "agy", "--surface", "swarm", "--role", "coder"], { env: cleanHarnessEnv })).stdout,
     );
     assert.equal(agyCarbonSwarm.resolved.model, "gemini-4-carbon-high");
 
-    const agyDocPass = JSON.parse(runTool(["doctor", "--harness", "agy"], { env: cleanHarnessEnv }).stdout);
+    const agyDocPass = JSON.parse((await runTool(["doctor", "--harness", "agy"], { env: cleanHarnessEnv })).stdout);
     assert.equal(agyDocPass.ok, true);
     assert.equal(agyDocPass.activeHarnessConfigured, true);
     assert.ok(agyDocPass.warnings.some((w) => /singleFamily/.test(w)));
 
-    const piCoder = JSON.parse(runTool(["resolve-model", "--harness", "pi", "--role", "coder"], { env: cleanHarnessEnv }).stdout);
+    const piCoder = JSON.parse((await runTool(["resolve-model", "--harness", "pi", "--role", "coder"], { env: cleanHarnessEnv })).stdout);
     assert.deepEqual(piCoder.resolved.subagentArgs, {
       provider: "magpie",
       model: "auto/gpt-6.2-astra",
@@ -563,14 +574,14 @@ test("多宿主严格隔离、T3 options medium 下限钳制与 AGY 代际锁", 
     // t3 未开启 singleFamily 且同家族 -> doctor 报错
     multiCfg.harnesses.t3.slots.adversary.prefer = { family: "gemini", effort: "medium", providerInstanceId: "antigravity", model: "gemini-4-carbon" };
     fs.writeFileSync(cfgPath, JSON.stringify(multiCfg, null, 2), "utf8");
-    const t3BadDoc = runTool(["doctor", "--harness", "t3"], { env: cleanHarnessEnv, allowFail: true });
+    const t3BadDoc = await runTool(["doctor", "--harness", "t3"], { env: cleanHarnessEnv, allowFail: true });
     assert.notEqual(t3BadDoc.status, 0);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test("recommend-models 剥离 ANSI/警告行、对齐能力梯队与预算阶梯、支持 T3 capabilities/inherit-parent 与主流公开模型", () => {
+test("recommend-models 剥离 ANSI/警告行、对齐能力梯队与预算阶梯、支持 T3 capabilities/inherit-parent 与主流公开模型", async () => {
   const noisyCatalog = [
     "\x1b[33mWarning: deprecated flag\x1b[0m",
     "\x1b[1mprovider  model                                   context  max-out  thinking  images\x1b[0m",
@@ -586,7 +597,7 @@ test("recommend-models 剥离 ANSI/警告行、对齐能力梯队与预算阶梯
   ].join("\n");
 
   // 1. Pi 9 模型含 ANSI/警告行实测目录 (--budget medium)：零 deepseek，去重优先 auto/*
-  const piMed = JSON.parse(runTool(["recommend-models", "--harness", "pi", "--budget", "medium"], { input: noisyCatalog }).stdout);
+  const piMed = JSON.parse((await runTool(["recommend-models", "--harness", "pi", "--budget", "medium"], { input: noisyCatalog })).stdout);
   assert.equal(piMed.ok, true);
   const piSlots = piMed.harnessConfig.slots;
   assert.doesNotMatch(JSON.stringify(piSlots), /Warning|deprecated|"model":"model"|deepseek/i);
@@ -608,12 +619,12 @@ test("recommend-models 剥离 ANSI/警告行、对齐能力梯队与预算阶梯
     { providerInstanceId: "codex", model: "gpt-6.2-astra" },
     { providerInstanceId: "t3", model: "gemini-4-hydrogen" },
   ]);
-  const largeRes = JSON.parse(runTool(["recommend-models", "--harness", "pi", "--budget", "large"], { input: carbonCatalog }).stdout);
+  const largeRes = JSON.parse((await runTool(["recommend-models", "--harness", "pi", "--budget", "large"], { input: carbonCatalog })).stdout);
   assert.equal(largeRes.harnessConfig.slots.workhorse.prefer.effort, "xhigh");
   assert.equal(largeRes.harnessConfig.slots.adversary.prefer.effort, "high");
   assert.equal(largeRes.harnessConfig.slots.fast.prefer.effort, "high");
 
-  const smallRes = JSON.parse(runTool(["recommend-models", "--harness", "pi", "--budget", "small"], { input: noisyCatalog }).stdout);
+  const smallRes = JSON.parse((await runTool(["recommend-models", "--harness", "pi", "--budget", "small"], { input: noisyCatalog })).stdout);
   assert.equal(smallRes.harnessConfig.slots.workhorse.prefer.effort, "medium");
   assert.equal(smallRes.harnessConfig.slots.adversary.prefer.effort, "medium");
   assert.equal(smallRes.harnessConfig.slots.fast.prefer.effort, "medium");
@@ -657,7 +668,7 @@ test("recommend-models 剥离 ANSI/警告行、对齐能力梯队与预算阶梯
       },
     ],
   });
-  const t3Med = JSON.parse(runTool(["recommend-models", "--harness", "t3", "--budget", "medium"], { input: t3Caps }).stdout);
+  const t3Med = JSON.parse((await runTool(["recommend-models", "--harness", "t3", "--budget", "medium"], { input: t3Caps })).stdout);
   const t3Slots = t3Med.harnessConfig.slots;
   assert.equal(t3Slots.workhorse.prefer.providerInstanceId, "antigravity");
   assert.equal(t3Slots.workhorse.prefer.model, "gemini-4-neon");
@@ -672,15 +683,15 @@ test("recommend-models 剥离 ANSI/警告行、对齐能力梯队与预算阶梯
 
   // 4. 仅剩 optInOnly 模型时自动兜底放行并标记 fallbackToOptIn
   const optInOnlyInput = JSON.stringify([{ providerInstanceId: "magpie", model: "auto/deepseek-v4.1-flash" }]);
-  const optRes = JSON.parse(runTool(["recommend-models", "--harness", "pi", "--budget", "medium"], { input: optInOnlyInput }).stdout);
+  const optRes = JSON.parse((await runTool(["recommend-models", "--harness", "pi", "--budget", "medium"], { input: optInOnlyInput })).stdout);
   assert.equal(optRes.fallbackToOptIn, true);
   assert.equal(optRes.harnessConfig.slots.workhorse.prefer.model, "auto/deepseek-v4.1-flash");
 
   // 5. AGY 输入带 -high/-medium 后缀时不生成双后缀
   const agyRes = JSON.parse(
-    runTool(["recommend-models", "--harness", "agy", "--budget", "medium"], {
+    (await runTool(["recommend-models", "--harness", "agy", "--budget", "medium"], {
       input: JSON.stringify(["gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-hydrogen-high", "gemini-4-carbon-high"]),
-    }).stdout,
+    })).stdout,
   );
   assert.equal(agyRes.harnessConfig.slots.workhorse.prefer.swarmModel, "gemini-4-neon-high");
   assert.equal(agyRes.harnessConfig.slots.fast.prefer.swarmModel, "gemini-4-hydrogen-medium");
@@ -688,9 +699,9 @@ test("recommend-models 剥离 ANSI/警告行、对齐能力梯队与预算阶梯
 
   // 6. 主流公开模型（gemini-2.5-pro 不被踢进 optInOnly）
   const publicRes = JSON.parse(
-    runTool(["recommend-models", "--harness", "codex", "--budget", "medium"], {
+    (await runTool(["recommend-models", "--harness", "codex", "--budget", "medium"], {
       input: JSON.stringify(["claude-opus-4-6", "gpt-5-codex", "gemini-2.5-pro", "o3"]),
-    }).stdout,
+    })).stdout,
   );
   assert.equal(publicRes.optInModels.length, 0);
   assert.equal(publicRes.harnessConfig.slots.workhorse.prefer.family, "claude");
@@ -731,24 +742,24 @@ test("recommend-models 剥离 ANSI/警告行、对齐能力梯队与预算阶梯
       }),
       "utf8",
     );
-    const doc = JSON.parse(runTool(["doctor", "--harness", "pi"], { env: { ZEE_CONFIG_PATH: cfgPath } }).stdout);
+    const doc = JSON.parse((await runTool(["doctor", "--harness", "pi"], { env: { ZEE_CONFIG_PATH: cfgPath } })).stdout);
     assert.equal(doc.ok, true);
     assert.ok(doc.warnings.some((w) => /父模型别名/.test(w)));
     assert.ok(doc.warnings.some((w) => /最低思考档位/.test(w)));
 
-    const piFastRes = JSON.parse(runTool(["resolve-model", "--harness", "pi", "--role", "scout"], { env: { ZEE_CONFIG_PATH: cfgPath } }).stdout);
+    const piFastRes = JSON.parse((await runTool(["resolve-model", "--harness", "pi", "--role", "scout"], { env: { ZEE_CONFIG_PATH: cfgPath } })).stdout);
     assert.equal(piFastRes.resolved.inheritParent, true);
     assert.deepEqual(piFastRes.resolved.subagentArgs, { thinkingLevel: "medium" });
 
-    const piRes = JSON.parse(runTool(["resolve-model", "--harness", "pi", "--role", "coder"], { env: { ZEE_CONFIG_PATH: cfgPath } }).stdout);
+    const piRes = JSON.parse((await runTool(["resolve-model", "--harness", "pi", "--role", "coder"], { env: { ZEE_CONFIG_PATH: cfgPath } })).stdout);
     assert.equal(piRes.resolved.inheritParent, true);
     assert.deepEqual(piRes.resolved.subagentArgs, { thinkingLevel: "high" });
 
-    const t3Res = JSON.parse(runTool(["resolve-model", "--harness", "t3", "--role", "coder"], { env: { ZEE_CONFIG_PATH: cfgPath } }).stdout);
+    const t3Res = JSON.parse((await runTool(["resolve-model", "--harness", "t3", "--role", "coder"], { env: { ZEE_CONFIG_PATH: cfgPath } })).stdout);
     assert.equal(t3Res.resolved.inheritParent, true);
     assert.equal(t3Res.resolved.delegateTarget, null);
 
-    const agyInheritRes = JSON.parse(runTool(["resolve-model", "--harness", "agy", "--role", "coder"], { env: { ZEE_CONFIG_PATH: cfgPath } }).stdout);
+    const agyInheritRes = JSON.parse((await runTool(["resolve-model", "--harness", "agy", "--role", "coder"], { env: { ZEE_CONFIG_PATH: cfgPath } })).stdout);
     assert.equal(agyInheritRes.resolved.inheritParent, true);
     assert.equal(agyInheritRes.resolved.model, "inherit");
   } finally {
@@ -815,7 +826,7 @@ test("v5.2.0 基础设施加固：sanitizeSlug、UUID 锁防误删、update-stat
   const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-v52-auto-"));
   let busDir = "";
   try {
-    const init = JSON.parse(runTool(["init-run", emptyDir, "bootstrap-app", "--ensure-git"]).stdout);
+    const init = JSON.parse((await runTool(["init-run", emptyDir, "bootstrap-app", "--ensure-git"])).stdout);
     busDir = init.busDir;
     assert.equal(init.gitBootstrap?.initializedGit, true);
     assert.equal(init.gitBootstrap?.createdBaselineCommit, true);
@@ -827,7 +838,7 @@ test("v5.2.0 基础设施加固：sanitizeSlug、UUID 锁防误删、update-stat
       execFileSync("git", ["init", "-q"], { cwd: stagedNoHead });
       fs.writeFileSync(path.join(stagedNoHead, "staged-user.ts"), "export const keep = 1;\n", "utf8");
       execFileSync("git", ["add", "staged-user.ts"], { cwd: stagedNoHead });
-      const stagedInit = JSON.parse(runTool(["init-run", stagedNoHead, "keep-index", "--ensure-git"]).stdout);
+      const stagedInit = JSON.parse((await runTool(["init-run", stagedNoHead, "keep-index", "--ensure-git"])).stdout);
       stagedBusDir = stagedInit.busDir;
       assert.equal(stagedInit.gitBootstrap?.createdBaselineCommit, true);
       const headFiles = execFileSync("git", ["-C", stagedNoHead, "ls-tree", "-r", "--name-only", "HEAD"], { encoding: "utf8" }).trim();
@@ -839,24 +850,24 @@ test("v5.2.0 基础设施加固：sanitizeSlug、UUID 锁防误删、update-stat
       fs.rmSync(stagedNoHead, { recursive: true, force: true });
     }
 
-    const badUpd = runTool(["update-state", busDir, "--budget", "[]"], { allowFail: true });
+    const badUpd = await runTool(["update-state", busDir, "--budget", "[]"], { allowFail: true });
     assert.notEqual(badUpd.status, 0);
     assert.equal(fs.existsSync(path.join(busDir, "state.json.lock")), false, "非法参数退出不得遗留 state.json.lock");
 
     // 园艺队列：累计 3 次标 systemic: true，resolve 后关闭
     for (let i = 1; i <= 3; i++) {
-      runTool(["finding", "add", "--repo", emptyDir, "--pattern", "missing-seam", "--summary", `occ ${i}`, "--file", `src/a${i}.ts`]);
+      await runTool(["finding", "add", "--repo", emptyDir, "--pattern", "missing-seam", "--summary", `occ ${i}`, "--file", `src/a${i}.ts`]);
     }
-    const listed = JSON.parse(runTool(["finding", "list", "--repo", emptyDir]).stdout);
+    const listed = JSON.parse((await runTool(["finding", "list", "--repo", emptyDir])).stdout);
     assert.equal(listed.systemicCount, 1);
     assert.equal(listed.clusters[0].pattern, "missing-seam");
     assert.equal(listed.clusters[0].systemic, true);
     assert.equal(listed.clusters[0].openCount, 3);
 
-    runTool(["finding", "resolve", "--repo", emptyDir, "--pattern", "missing-seam", "--note", "added lint rule"]);
-    const afterResolve = JSON.parse(runTool(["finding", "list", "--repo", emptyDir]).stdout);
+    await runTool(["finding", "resolve", "--repo", emptyDir, "--pattern", "missing-seam", "--note", "added lint rule"]);
+    const afterResolve = JSON.parse((await runTool(["finding", "list", "--repo", emptyDir])).stdout);
     assert.equal(afterResolve.openClusters, 0);
-    const withResolved = JSON.parse(runTool(["finding", "list", "--repo", emptyDir, "--include-resolved"]).stdout);
+    const withResolved = JSON.parse((await runTool(["finding", "list", "--repo", emptyDir, "--include-resolved"])).stdout);
     assert.equal(withResolved.clusters[0].lastNote, "added lint rule");
   } finally {
     if (busDir) fs.rmSync(path.dirname(busDir), { recursive: true, force: true });
@@ -875,7 +886,7 @@ test("update-state 6 并发无锁冲突、hasChildRefs、过期锁 TTL、T3 跨�
     // 0. 无 HEAD commit 空仓 -> doctor 给出基线警告
     fs.mkdirSync(noHeadRepo, { recursive: true });
     execFileSync("git", ["init", "-q"], { cwd: noHeadRepo });
-    const emptyDoc = JSON.parse(runTool(["doctor", "--repo", noHeadRepo]).stdout);
+    const emptyDoc = JSON.parse((await runTool(["doctor", "--repo", noHeadRepo])).stdout);
     assert.equal(emptyDoc.repoStatus.hasHeadCommit, false);
     assert.ok(emptyDoc.warnings.some((w) => /HEAD|基线/.test(w)));
 
@@ -887,20 +898,20 @@ test("update-state 6 并发无锁冲突、hasChildRefs、过期锁 TTL、T3 跨�
     execFileSync("git", ["add", "."], { cwd: repo });
     execFileSync("git", ["commit", "-qm", "init"], { cwd: repo });
 
-    const init = JSON.parse(runTool(["init-run", repo, "conc-cli"]).stdout);
+    const init = JSON.parse((await runTool(["init-run", repo, "conc-cli"])).stdout);
     busDir = init.busDir;
 
     // 1. --units-file / stdin + 多 --unit-upsert / --units / --decision
     const unitsFile = path.join(tmpDir, "units.json");
     fs.writeFileSync(unitsFile, JSON.stringify([{ id: "U1", status: "pending" }, { id: "U2", status: "done" }]), "utf8");
-    runTool(["update-state", busDir, "--units-file", unitsFile]);
+    await runTool(["update-state", busDir, "--units-file", unitsFile]);
     const stdinRes = spawnSync(process.execPath, [ZEE_TOOL, "update-state", busDir, "--units-file", "-"], {
       input: JSON.stringify([{ id: "U3", status: "pending" }]),
       encoding: "utf8",
       env: { ...TOOL_BASE_ENV, ZEE_RUNS_ROOT: TEST_RUNS_ROOT },
     });
     assert.equal(stdinRes.status, 0, stdinRes.stderr);
-    runTool([
+    await runTool([
       "update-state",
       busDir,
       "--unit-upsert",
@@ -935,7 +946,7 @@ test("update-state 6 并发无锁冲突、hasChildRefs、过期锁 TTL、T3 跨�
     assert.equal(dirEntries.some((n) => n.includes(".tmp.") || n.endsWith(".lock")), false);
 
     // 2. log-decision 防公式注入、ANSI 剥离与保留 "-"
-    runTool([
+    await runTool([
       "log-decision",
       busDir,
       "--unit",
@@ -959,7 +970,7 @@ test("update-state 6 并发无锁冲突、hasChildRefs、过期锁 TTL、T3 跨�
 
     // 3. worktree-create hasChildRefs：已有 feat/u1 时建 --branch feat 自动扁平为 feat-wt
     execFileSync("git", ["branch", "feat/u1"], { cwd: repo });
-    const wtCreated = JSON.parse(runTool(["worktree-create", repo, "v510-cli", "lane1", "HEAD", "--branch", "feat"]).stdout);
+    const wtCreated = JSON.parse((await runTool(["worktree-create", repo, "v510-cli", "lane1", "HEAD", "--branch", "feat"])).stdout);
     assert.equal(wtCreated.branch, "feat-wt");
     assert.equal(wtCreated.flattened, true);
 
@@ -1035,7 +1046,7 @@ test("update-state 6 并发无锁冲突、hasChildRefs、过期锁 TTL、T3 跨�
     assert.equal(resolvedJudge.resolved.family, "gemini", "resolve-model --role judge --author-family openai 必须跳过同家族备胎");
 
     // --help 正常返回退出码 0
-    const helpRes = runTool(["--help"]);
+    const helpRes = await runTool(["--help"]);
     assert.equal(helpRes.status, 0);
     assert.match(helpRes.stdout, /zee-tool\.mjs v5\.4\.0/);
   } finally {
@@ -1044,7 +1055,7 @@ test("update-state 6 并发无锁冲突、hasChildRefs、过期锁 TTL、T3 跨�
   }
 });
 
-test("v5.3.0 trustLevel 硬闸门自动降级、Feature Map 探测与单仓只读 recall（含密钥脱敏）", () => {
+test("v5.3.0 trustLevel 硬闸门自动降级、Feature Map 探测与单仓只读 recall（含密钥脱敏）", async () => {
   const repo = initGitRepo("zee-v53-");
   const txDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-v53-tx-"));
   let busDir = "";
@@ -1052,24 +1063,24 @@ test("v5.3.0 trustLevel 硬闸门自动降级、Feature Map 探测与单仓只�
     // 1. 无 verify-ctl/typecheck 却配置 trustLevel=T3 -> 强制钳制回 T1 并列出缺口
     fs.mkdirSync(path.join(repo, ".agents"), { recursive: true });
     fs.writeFileSync(path.join(repo, ".agents", "zee.project.json"), JSON.stringify({ trustLevel: "T3", denyCommands: ["npm publish"] }), "utf8");
-    const clamped = JSON.parse(runTool(["doctor", "--repo", repo]).stdout);
+    const clamped = JSON.parse((await runTool(["doctor", "--repo", repo])).stdout);
     assert.equal(clamped.projectProfile.configuredTrust, "T3");
     assert.equal(clamped.projectProfile.effectiveTrust, "T1");
     assert.ok(clamped.projectProfile.trustGateGaps.length >= 2);
     assert.ok(clamped.warnings.some((w) => /强制降级/.test(w)));
 
     // 2. zee 自身仓库（已自举 verify-ctl + Feature Map + typecheck + denyCommands）-> ready + T3
-    const selfDoc = JSON.parse(runTool(["doctor", "--repo", REPO_ROOT]).stdout);
+    const selfDoc = JSON.parse((await runTool(["doctor", "--repo", REPO_ROOT])).stdout);
     assert.equal(selfDoc.ok, true);
     assert.equal(selfDoc.projectProfile.verifiability, "ready");
     assert.equal(selfDoc.projectProfile.effectiveTrust, "T3");
     assert.ok(selfDoc.projectProfile.verifyFeaturesMap);
 
     // 3. 单仓 recall 聚合决策、园艺队列、ADR、GLOSSARY 与脱敏转录
-    const init = JSON.parse(runTool(["init-run", repo, "recall-demo"]).stdout);
+    const init = JSON.parse((await runTool(["init-run", repo, "recall-demo"])).stdout);
     busDir = init.busDir;
-    runTool(["log-decision", busDir, "--unit", "U1", "--phase", "bug-fix", "--decision", "retry-lock-fix", "--why", "prevent duplicate job", "--result", "pass"]);
-    runTool(["finding", "add", "--repo", repo, "--pattern", "retry-leak", "--summary", "retry lock leaks on crash"]);
+    await runTool(["log-decision", busDir, "--unit", "U1", "--phase", "bug-fix", "--decision", "retry-lock-fix", "--why", "prevent duplicate job", "--result", "pass"]);
+    await runTool(["finding", "add", "--repo", repo, "--pattern", "retry-leak", "--summary", "retry lock leaks on crash"]);
 
     fs.mkdirSync(path.join(repo, "docs", "adr"), { recursive: true });
     fs.writeFileSync(
@@ -1089,7 +1100,7 @@ test("v5.3.0 trustLevel 硬闸门自动降级、Feature Map 探测与单仓只�
       "utf8",
     );
 
-    const recalled = JSON.parse(runTool(["recall", "--repo", repo, "--topic", "retry", "--transcripts-dir", txDir]).stdout);
+    const recalled = JSON.parse((await runTool(["recall", "--repo", repo, "--topic", "retry", "--transcripts-dir", txDir])).stdout);
     assert.equal(recalled.ok, true);
     assert.equal(recalled.capsule.decisions.length, 1);
     assert.equal(recalled.capsule.openFindings[0].pattern, "retry-leak");
@@ -1103,7 +1114,7 @@ test("v5.3.0 trustLevel 硬闸门自动降级、Feature Map 探测与单仓只�
     assert.match(recalled.capsule.transcriptHits[0].excerpt, /\[REDACTED\]/);
 
     const recalledWithSup = JSON.parse(
-      runTool(["recall", "--repo", repo, "--topic", "retry", "--include-superseded"]).stdout,
+      (await runTool(["recall", "--repo", repo, "--topic", "retry", "--include-superseded"])).stdout,
     );
     assert.equal(recalledWithSup.capsule.adrs.length, 1);
     assert.equal(recalledWithSup.capsule.adrs[0].status, "superseded by ADR-0002");
@@ -1114,7 +1125,7 @@ test("v5.3.0 trustLevel 硬闸门自动降级、Feature Map 探测与单仓只�
   }
 });
 
-test("doctor 识别项目内形式化校验技能：同步 / 过期 / sync commit 不存在 三态并给出告警", () => {
+test("doctor 识别项目内形式化校验技能：同步 / 过期 / sync commit 不存在 三态并给出告警", async () => {
   const repo = initGitRepo("zee-formal-");
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zee-formal-cfg-"));
   const env = { ZEE_CONFIG_PATH: path.join(tmp, "zee-config.json"), ZEE_PROVIDER_HEALTH_PATH: path.join(tmp, "provider-health.json") };
@@ -1143,7 +1154,7 @@ test("doctor 识别项目内形式化校验技能：同步 / 过期 / sync commi
     git("add", ".");
     git("commit", "-qm", "add formal skills");
 
-    const doc1 = JSON.parse(runTool(["doctor", "--repo", repo], { env }).stdout);
+    const doc1 = JSON.parse((await runTool(["doctor", "--repo", repo], { env })).stdout);
     const byName = (doc) => Object.fromEntries(doc.projectProfile.formalChecks.map((c) => [c.name, c]));
     let checks = byName(doc1);
     assert.equal(checks["order-check"].status, "in-sync");
@@ -1154,9 +1165,9 @@ test("doctor 识别项目内形式化校验技能：同步 / 过期 / sync commi
 
     // 覆盖范围外的文件改动不触发过期；覆盖文件改动触发
     fs.writeFileSync(path.join(repo, "src", "other.js"), "y\n", "utf8");
-    assert.equal(byName(JSON.parse(runTool(["doctor", "--repo", repo], { env }).stdout))["order-check"].status, "in-sync");
+    assert.equal(byName(JSON.parse((await runTool(["doctor", "--repo", repo], { env })).stdout))["order-check"].status, "in-sync");
     fs.writeFileSync(path.join(repo, "src", "orders.js"), "export const submit = () => 2;\n", "utf8");
-    const doc2 = JSON.parse(runTool(["doctor", "--repo", repo], { env }).stdout);
+    const doc2 = JSON.parse((await runTool(["doctor", "--repo", repo], { env })).stdout);
     checks = byName(doc2);
     assert.equal(checks["order-check"].status, "stale");
     assert.deepEqual(checks["order-check"].changedFiles, ["src/orders.js"]);
@@ -1167,32 +1178,32 @@ test("doctor 识别项目内形式化校验技能：同步 / 过期 / sync commi
   }
 });
 
-test("v5.4.0 P0-2 / P0-3：严格 SUBCOMMAND_SCHEMAS 防吞参、status 纠偏、authorFamily 自动推导、riskPaths/.only/package.json 篡改与精确行号", () => {
+test("v5.4.0 P0-2 / P0-3：严格 SUBCOMMAND_SCHEMAS 防吞参、status 纠偏、authorFamily 自动推导、riskPaths/.only/package.json 篡改与精确行号", async () => {
   const repo = initGitRepo("zee-v54-p02-");
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zee-v54-cfg-"));
   const cfgPath = path.join(tmp, "zee-config.json");
   let busDir = "";
   try {
     // 1. 未知 flag 立即输出 INVALID_ARGS 错误 JSON 且绝不吞位置参数
-    const badPrune = runTool(["cleanup-worktrees", "--prune", repo], { allowFail: true });
+    const badPrune = await runTool(["cleanup-worktrees", "--prune", repo], { allowFail: true });
     assert.notEqual(badPrune.status, 0);
     const badPruneJson = JSON.parse(badPrune.stderr);
     assert.equal(badPruneJson.ok, false);
     assert.equal(badPruneJson.code, "INVALID_ARGS");
     assert.match(badPruneJson.hint, /--prune-safe/);
 
-    const badBaseRef = runTool(["gate-tamper-diff", "--repo", repo, "--base-ref", "HEAD"], { allowFail: true });
+    const badBaseRef = await runTool(["gate-tamper-diff", "--repo", repo, "--base-ref", "HEAD"], { allowFail: true });
     assert.notEqual(badBaseRef.status, 0);
     assert.equal(JSON.parse(badBaseRef.stderr).code, "INVALID_ARGS");
 
-    const init = JSON.parse(runTool(["init-run", repo, "schema-check"]).stdout);
+    const init = JSON.parse((await runTool(["init-run", repo, "schema-check"])).stdout);
     busDir = init.busDir;
     assert.equal(init.zeeVersion, "5.4.0");
     assert.ok(init.runId);
     assert.ok(init.skillsDigest);
 
     // 2. update-state --status done 拒绝并提示改用 completed
-    const badDone = runTool(["update-state", busDir, "--status", "done"], { allowFail: true });
+    const badDone = await runTool(["update-state", busDir, "--status", "done"], { allowFail: true });
     assert.notEqual(badDone.status, 0);
     const badDoneJson = JSON.parse(badDone.stderr);
     assert.equal(badDoneJson.code, "INVALID_ARGS");
@@ -1229,7 +1240,7 @@ test("v5.4.0 P0-2 / P0-3：严格 SUBCOMMAND_SCHEMAS 防吞参、status 纠偏�
     const env = { ZEE_CONFIG_PATH: cfgPath, ZEE_PROVIDER_HEALTH_PATH: path.join(tmp, "health.json"), PI_MODEL: "" };
 
     // 未传 --author-family，自动取 workhorse (openai)，跳过同族 prefer 切到异构 claude backup
-    const autoCross = JSON.parse(runTool(["resolve-model", "--harness", "pi", "--role", "reviewer"], { env }).stdout);
+    const autoCross = JSON.parse((await runTool(["resolve-model", "--harness", "pi", "--role", "reviewer"], { env })).stdout);
     assert.equal(autoCross.ok, true);
     assert.equal(autoCross.resolved.family, "claude");
     assert.equal(autoCross.resolved.singleFamilyDegraded, false);
@@ -1240,7 +1251,7 @@ test("v5.4.0 P0-2 / P0-3：严格 SUBCOMMAND_SCHEMAS 防吞参、status 纠偏�
     delete sameOnlyCfg.harnesses.pi.slots.adversary.backup;
     sameOnlyCfg.harnesses.pi.slots.fast.prefer = { providerInstanceId: "magpie", model: "auto/gpt-6.1-sol", family: "openai" };
     fs.writeFileSync(cfgPath, JSON.stringify(sameOnlyCfg), "utf8");
-    const blockedNoFlag = runTool(["resolve-model", "--harness", "pi", "--role", "reviewer"], {
+    const blockedNoFlag = await runTool(["resolve-model", "--harness", "pi", "--role", "reviewer"], {
       env: { ...env, PI_MODEL: "auto/gpt-6.2-astra" },
       allowFail: true,
     });
@@ -1248,7 +1259,7 @@ test("v5.4.0 P0-2 / P0-3：严格 SUBCOMMAND_SCHEMAS 防吞参、status 纠偏�
     assert.match(blockedNoFlag.stdout, /跨家族拦截/);
 
     // AGY singleFamily 模式下输出 singleFamilyDegraded: true
-    const agyAdv = JSON.parse(runTool(["resolve-model", "--harness", "agy", "--surface", "swarm", "--role", "reviewer"], { env }).stdout);
+    const agyAdv = JSON.parse((await runTool(["resolve-model", "--harness", "agy", "--surface", "swarm", "--role", "reviewer"], { env })).stdout);
     assert.equal(agyAdv.resolved.singleFamilyDegraded, true);
 
     // 4. gate-tamper-diff：riskPaths、新建测试含聚焦标记、package.json#scripts.test 与无锁新增依赖 + 精确 lineNumber
@@ -1285,7 +1296,7 @@ test("v5.4.0 P0-2 / P0-3：严格 SUBCOMMAND_SCHEMAS 防吞参、status 纠偏�
     const onlyCall = ["test", "only"].join(".");
     fs.writeFileSync(path.join(repo, "tests", "sneaky.test.mjs"), `import test from "node:test";\n${onlyCall}("only me", () => {});\n`, "utf8");
 
-    const tamper = JSON.parse(runTool(["gate-tamper-diff", "--repo", repo, "--working-tree"]).stdout);
+    const tamper = JSON.parse((await runTool(["gate-tamper-diff", "--repo", repo, "--working-tree"])).stdout);
     assert.equal(tamper.requiresCountersign, true);
     assert.ok(tamper.gateFilesTouched.includes("src/billing/charge.ts"), "riskPaths 改动必须计入 gateFilesTouched");
     assert.ok(tamper.gateFilesTouched.includes("package.json"), "scripts.test 篡改必须计入 gateFilesTouched");
@@ -1301,7 +1312,7 @@ test("v5.4.0 P0-2 / P0-3：严格 SUBCOMMAND_SCHEMAS 防吞参、status 纠偏�
   }
 });
 
-test("v5.4.0 P0-1 / P0-4 / P0-5 / P1-1..3：完成硬闸门、最小图防撞、两败锁 blocked、预算硬断路、契约装配验真、AGY recall 与 CLI HUD", () => {
+test("v5.4.0 P0-1 / P0-4 / P0-5 / P1-1..3：完成硬闸门、最小图防撞、两败锁 blocked、预算硬断路、契约装配验真、AGY recall 与 CLI HUD", async () => {
   const repo = initGitRepo("zee-v54-full-");
   const txDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-v54-agy-tx-"));
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zee-v54-tmp-"));
@@ -1326,19 +1337,19 @@ test("v5.4.0 P0-1 / P0-4 / P0-5 / P1-1..3：完成硬闸门、最小图防撞、
     );
     const env = { ZEE_CONFIG_PATH: cfgPath, ZEE_PROVIDER_HEALTH_PATH: path.join(tmp, "health.json") };
 
-    const init = JSON.parse(runTool(["init-run", repo, "night-pipeline", "--mode", "night"], { env }).stdout);
+    const init = JSON.parse((await runTool(["init-run", repo, "night-pipeline", "--mode", "night"], { env })).stdout);
     busDir = init.busDir;
     fs.writeFileSync(path.join(busDir, "plan.md"), "# Night Plan\n- 交付验收项 1：订单幂等\n", "utf8");
 
     // 1. P1-2：dependsOn 悬空与依赖环硬拦截
-    const dangling = runTool(
+    const dangling = await runTool(
       ["update-state", busDir, "--unit-upsert", JSON.stringify({ id: "U1", status: "pending", dependsOn: ["NO_SUCH"] })],
       { allowFail: true },
     );
     assert.notEqual(dangling.status, 0);
     assert.equal(JSON.parse(dangling.stderr).code, "DANGLING_DEPENDENCY");
 
-    const cycle = runTool(
+    const cycle = await runTool(
       [
         "update-state",
         busDir,
@@ -1355,7 +1366,7 @@ test("v5.4.0 P0-1 / P0-4 / P0-5 / P1-1..3：完成硬闸门、最小图防撞、
 
     // 2. P1-2：同波次文件碰撞 laneCollisions + 不冲突 readyParallelBatch 计算
     const planned = JSON.parse(
-      runTool([
+      (await runTool([
         "update-state",
         busDir,
         "--status",
@@ -1369,7 +1380,7 @@ test("v5.4.0 P0-1 / P0-4 / P0-5 / P1-1..3：完成硬闸门、最小图防撞、
           { id: "U3", status: "pending", files: ["src/independent.ts"] },
           { id: "U4", status: "pending", dependsOn: ["U1"], files: ["src/after-u1.ts"] },
         ]),
-      ]).stdout,
+      ])).stdout,
     );
     assert.equal(planned.state.laneCollisions.length, 1);
     assert.deepEqual(planned.state.laneCollisions[0].units, ["U1", "U2"]);
@@ -1377,18 +1388,18 @@ test("v5.4.0 P0-1 / P0-4 / P0-5 / P1-1..3：完成硬闸门、最小图防撞、
     assert.equal(planned.state.allRemainingBlocked, false);
 
     // 3. P0-1：尚有未完结单元或缺 morning-report.md 时硬拒 --status completed
-    const rejectPending = runTool(["update-state", busDir, "--status", "completed"], { allowFail: true });
+    const rejectPending = await runTool(["update-state", busDir, "--status", "completed"], { allowFail: true });
     assert.notEqual(rejectPending.status, 0);
     assert.equal(JSON.parse(rejectPending.stderr).code, "INCOMPLETE_UNITS");
 
     // 4. P1-1：单单元连续 2 次 failed 自动钳制为 blocked；当剩余均受阻塞时计算 allRemainingBlocked: true
-    runTool(["update-state", busDir, "--unit-upsert", JSON.stringify({ id: "U2", status: "done" })]);
-    runTool(["update-state", busDir, "--unit-upsert", JSON.stringify({ id: "U3", status: "done" })]);
-    const fail1 = JSON.parse(runTool(["update-state", busDir, "--unit-upsert", JSON.stringify({ id: "U1", status: "failed" })]).stdout);
+    await runTool(["update-state", busDir, "--unit-upsert", JSON.stringify({ id: "U2", status: "done" })]);
+    await runTool(["update-state", busDir, "--unit-upsert", JSON.stringify({ id: "U3", status: "done" })]);
+    const fail1 = JSON.parse((await runTool(["update-state", busDir, "--unit-upsert", JSON.stringify({ id: "U1", status: "failed" })])).stdout);
     assert.equal(fail1.state.units.find((u) => u.id === "U1").status, "failed");
     assert.equal(fail1.state.units.find((u) => u.id === "U1").failures, 1);
 
-    const fail2 = JSON.parse(runTool(["update-state", busDir, "--unit-upsert", JSON.stringify({ id: "U1", status: "failed" })]).stdout);
+    const fail2 = JSON.parse((await runTool(["update-state", busDir, "--unit-upsert", JSON.stringify({ id: "U1", status: "failed" })])).stdout);
     const u1After2 = fail2.state.units.find((u) => u.id === "U1");
     assert.equal(u1After2.status, "blocked", "第 2 次失败应自动钳制为 blocked");
     assert.equal(fail2.state.allRemainingBlocked, true, "U1 blocked 且 U4 依赖 U1 时应标记 allRemainingBlocked: true");
@@ -1397,7 +1408,7 @@ test("v5.4.0 P0-1 / P0-4 / P0-5 / P1-1..3：完成硬闸门、最小图防撞、
     const dirtyFile = path.join(repo, "uncommitted.js");
     fs.writeFileSync(dirtyFile, "export const z = 1;\n", "utf8");
     const withReceiptWarn = JSON.parse(
-      runTool([
+      (await runTool([
         "update-state",
         busDir,
         "--unit-upsert",
@@ -1409,22 +1420,22 @@ test("v5.4.0 P0-1 / P0-4 / P0-5 / P1-1..3：完成硬闸门、最小图防撞、
           worktree: repo,
           receipt: "Return: STATUS: DONE | BRANCH: main | HEAD_SHA: 1234567",
         }),
-      ]).stdout,
+      ])).stdout,
     );
     assert.ok(withReceiptWarn.receiptWarnings.some((w) => /DIRTY_WORKTREE/.test(w)));
     fs.rmSync(dirtyFile, { force: true });
 
-    runTool(["update-state", busDir, "--unit-upsert", JSON.stringify({ id: "U4", status: "done" })]);
-    const rejectNoReport = runTool(["update-state", busDir, "--status", "completed"], { allowFail: true });
+    await runTool(["update-state", busDir, "--unit-upsert", JSON.stringify({ id: "U4", status: "done" })]);
+    const rejectNoReport = await runTool(["update-state", busDir, "--status", "completed"], { allowFail: true });
     assert.notEqual(rejectNoReport.status, 0);
     assert.equal(JSON.parse(rejectNoReport.stderr).code, "MISSING_MORNING_REPORT");
 
     // 5. P0-5 + P1-1：resolve-model 生成 role-brief-<role>.md，且与 worktree-create 共享 delegate-id 幂等记账 + 超 100% 硬阻断
     const revModel = JSON.parse(
-      runTool(
+      (await runTool(
         ["resolve-model", "--harness", "pi", "--role", "reviewer", "--bus", busDir, "--unit", "U1", "--delegate-id", "del-1"],
         { env },
-      ).stdout,
+      )).stdout,
     );
     assert.equal(revModel.ok, true);
     assert.ok(revModel.briefFile && fs.existsSync(revModel.briefFile));
@@ -1434,25 +1445,25 @@ test("v5.4.0 P0-1 / P0-4 / P0-5 / P1-1..3：完成硬闸门、最小图防撞、
 
     // 相同 delegate-id 调 worktree-create 幂等不重复扣费
     const wt1 = JSON.parse(
-      runTool(["worktree-create", repo, "night-pipeline", "lane-a", "HEAD", "--bus", busDir, "--delegate-id", "del-1"], { env }).stdout,
+      (await runTool(["worktree-create", repo, "night-pipeline", "lane-a", "HEAD", "--bus", busDir, "--delegate-id", "del-1"], { env })).stdout,
     );
     assert.equal(wt1.budget.delegatesDispatched, 1);
 
     // 第 2 次不同 delegate 达 2/2 上限
     const scoutModel = JSON.parse(
-      runTool(["resolve-model", "--harness", "pi", "--role", "scout", "--bus", busDir, "--delegate-id", "del-2"], { env }).stdout,
+      (await runTool(["resolve-model", "--harness", "pi", "--role", "scout", "--bus", busDir, "--delegate-id", "del-2"], { env })).stdout,
     );
     assert.equal(scoutModel.budget.delegatesDispatched, 2);
 
     // 第 3 次派发超 100% (maxDelegates=2) -> resolve-model 与 worktree-create 均硬阻断
-    const overModel = runTool(
+    const overModel = await runTool(
       ["resolve-model", "--harness", "pi", "--role", "scout", "--bus", busDir, "--delegate-id", "del-3"],
       { env, allowFail: true },
     );
     assert.notEqual(overModel.status, 0);
     assert.equal(JSON.parse(overModel.stderr).code, "BUDGET_EXHAUSTED");
 
-    const overWt = runTool(["worktree-create", repo, "night-pipeline", "lane-b", "HEAD", "--bus", busDir], { env, allowFail: true });
+    const overWt = await runTool(["worktree-create", repo, "night-pipeline", "lane-b", "HEAD", "--bus", busDir], { env, allowFail: true });
     assert.notEqual(overWt.status, 0);
     assert.equal(JSON.parse(overWt.stderr).code, "BUDGET_EXHAUSTED");
 
@@ -1460,32 +1471,32 @@ test("v5.4.0 P0-1 / P0-4 / P0-5 / P1-1..3：完成硬闸门、最小图防撞、
 
     // 6. P1-2 + P1-3：doctor --repo --hud 输出 activeRuns / systemicFindings / hudLines，list-runs --hud 同样渲染面板
     for (let i = 0; i < 3; i++) {
-      runTool(["finding", "add", "--repo", repo, "--pattern", "flaky-clock", "--summary", `clock skew ${i}`]);
+      await runTool(["finding", "add", "--repo", repo, "--pattern", "flaky-clock", "--summary", `clock skew ${i}`]);
     }
-    const docHud = JSON.parse(runTool(["doctor", "--repo", repo, "--hud"], { env }).stdout);
+    const docHud = JSON.parse((await runTool(["doctor", "--repo", repo, "--hud"], { env })).stdout);
     assert.equal(docHud.ok, true);
     assert.ok(docHud.activeRuns.some((r) => r.slug === "night-pipeline"));
     assert.ok(docHud.systemicFindings.some((f) => f.pattern === "flaky-clock" && f.openCount === 3));
     assert.ok(Array.isArray(docHud.hudLines) && docHud.hudLines.length >= 4);
     assert.match(docHud.hud, /ZEE HUD.*night-pipeline/);
 
-    const listHud = JSON.parse(runTool(["list-runs", "--repo", repo, "--hud"]).stdout);
+    const listHud = JSON.parse((await runTool(["list-runs", "--repo", repo, "--hud"])).stdout);
     assert.ok(Array.isArray(listHud.hudLines) && listHud.hud.includes("night-pipeline"));
 
     // 写出晨报后成功标为 completed
     fs.writeFileSync(path.join(busDir, "morning-report.md"), "# 晨报\n全部 4 个单元已完成验证。\n", "utf8");
-    const completedOk = JSON.parse(runTool(["update-state", busDir, "--status", "completed"]).stdout);
+    const completedOk = JSON.parse((await runTool(["update-state", busDir, "--status", "completed"])).stdout);
     assert.equal(completedOk.state.status, "completed");
 
     // 7. P0-4 + P1-3：decisions.tsv 写前密钥脱敏、phase=audit supersede 折叠、AGY USER_INPUT/PLANNER_RESPONSE 转录解析与多词元排序
     const rawTok = `ghp_${"SecretTokenValue1234567890"}`;
-    runTool(["log-decision", busDir, "--unit", "U1", "--phase", "exec", "--decision", "old-retry-lock-choice", "--why", `leaked ${rawTok}`, "--result", "pass"]);
+    await runTool(["log-decision", busDir, "--unit", "U1", "--phase", "exec", "--decision", "old-retry-lock-choice", "--why", `leaked ${rawTok}`, "--result", "pass"]);
     const rawTsv = fs.readFileSync(path.join(busDir, "decisions.tsv"), "utf8");
     assert.doesNotMatch(rawTsv, /SecretTokenValue1234567890/);
     assert.match(rawTsv, /\[REDACTED\]/);
 
     // 追加 phase=audit 的 supersede 纠偏行
-    runTool(["log-decision", busDir, "--unit", "U1", "--phase", "audit", "--decision", "supersede old-retry-lock-choice with lease-v2", "--result", "corrected"]);
+    await runTool(["log-decision", busDir, "--unit", "U1", "--phase", "audit", "--decision", "supersede old-retry-lock-choice with lease-v2", "--result", "corrected"]);
 
     fs.mkdirSync(path.join(repo, "docs", "adr"), { recursive: true });
     fs.writeFileSync(path.join(repo, "docs", "adr", "0001-retry-only.md"), "status: accepted\n# Retry backoff policy\n", "utf8");
@@ -1499,7 +1510,7 @@ test("v5.4.0 P0-1 / P0-4 / P0-5 / P1-1..3：完成硬闸门、最小图防撞、
     ].join("\n") + "\n";
     fs.writeFileSync(path.join(txDir, "agy-real.jsonl"), agyLines, "utf8");
 
-    const rec = JSON.parse(runTool(["recall", "--repo", repo, "--topic", "retry lock", "--transcripts-dir", txDir]).stdout);
+    const rec = JSON.parse((await runTool(["recall", "--repo", repo, "--topic", "retry lock", "--transcripts-dir", txDir])).stdout);
     assert.equal(rec.ok, true);
     // 多词元命中率排序：同时命中 retry+lock 的 0002-retry-lock.md 排在仅命中 retry 的 0001-retry-only.md 之前
     assert.equal(rec.capsule.adrs[0].file, "0002-retry-lock.md");
@@ -1547,13 +1558,13 @@ test("Batch R3：并行 --unit 原子 role-brief 隔离、--dry 零写盘、sand
     const env = { ZEE_CONFIG_PATH: cfgPath, ZEE_PROVIDER_HEALTH_PATH: healthPath };
 
     // 1. init-run 默认预算按 mode 统一（night=12, standard=40），且 renderCliHudSnapshot 对齐默认预算
-    const nightInit = JSON.parse(runTool(["init-run", repo, "r3-night", "--mode", "night"], { env }).stdout);
+    const nightInit = JSON.parse((await runTool(["init-run", repo, "r3-night", "--mode", "night"], { env })).stdout);
     busDir = nightInit.busDir;
     assert.equal(path.dirname(path.dirname(busDir)), TEST_RUNS_ROOT, "init-run 必须尊重 ZEE_RUNS_ROOT");
     const nightState0 = JSON.parse(fs.readFileSync(nightInit.statePath, "utf8"));
     assert.equal(nightState0.budget?.maxDelegates, 12);
 
-    const stdInit = JSON.parse(runTool(["init-run", repo, "r3-std"], { env }).stdout);
+    const stdInit = JSON.parse((await runTool(["init-run", repo, "r3-std"], { env })).stdout);
     stdBusDir = stdInit.busDir;
     const stdState0 = JSON.parse(fs.readFileSync(stdInit.statePath, "utf8"));
     assert.equal(stdState0.budget?.maxDelegates, 40);
@@ -1564,10 +1575,10 @@ test("Batch R3：并行 --unit 原子 role-brief 隔离、--dry 零写盘、sand
     assert.match(hudStdDefault, /0\/40/);
 
     // 兼容 --budget '{"maxSubagents": 6}' 覆盖默认 maxDelegates
-    const subBudget = JSON.parse(runTool(["update-state", stdBusDir, "--budget", JSON.stringify({ maxSubagents: 6 })]).stdout);
+    const subBudget = JSON.parse((await runTool(["update-state", stdBusDir, "--budget", JSON.stringify({ maxSubagents: 6 })])).stdout);
     assert.equal(subBudget.state.budget.maxDelegates, 6);
 
-    runTool([
+    await runTool([
       "update-state",
       busDir,
       "--status",
@@ -1587,10 +1598,10 @@ test("Batch R3：并行 --unit 原子 role-brief 隔离、--dry 零写盘、sand
     assert.deepEqual(fs.readdirSync(artDir), []);
 
     const dryRes = JSON.parse(
-      runTool(
+      (await runTool(
         ["resolve-model", "--harness", "pi", "--role", "coder", "--bus", busDir, "--unit", "U1", "--delegate-id", "dry-1", "--dry"],
         { env },
-      ).stdout,
+      )).stdout,
     );
     assert.equal(dryRes.ok, true);
     assert.equal(dryRes.briefFile, undefined);
@@ -1629,7 +1640,7 @@ test("Batch R3：并行 --unit 原子 role-brief 隔离、--dry 零写盘、sand
     fs.mkdirSync(path.join(repo, "node_modules", "sample-pkg"), { recursive: true });
     fs.writeFileSync(path.join(repo, "node_modules", "sample-pkg", "index.js"), "module.exports = 42;\n", "utf8");
     const sbxMount = JSON.parse(
-      runTool(["sandbox-export", "--repo", repo, "--working-tree", "--prefix", "probe", "--mount-node-modules"]).stdout,
+      (await runTool(["sandbox-export", "--repo", repo, "--working-tree", "--prefix", "probe", "--mount-node-modules"])).stdout,
     );
     assert.equal(sbxMount.ok, true);
     assert.equal(sbxMount.mountedNodeModules, true);
@@ -1638,7 +1649,7 @@ test("Batch R3：并行 --unit 原子 role-brief 隔离、--dry 零写盘、sand
     assert.equal(fs.realpathSync(mountedNm), fs.realpathSync(path.join(repo, "node_modules")));
     assert.equal(fs.readFileSync(path.join(mountedNm, "sample-pkg", "index.js"), "utf8"), "module.exports = 42;\n");
 
-    runTool(["sandbox-clean", sbxMount.sandboxDir]);
+    await runTool(["sandbox-clean", sbxMount.sandboxDir]);
     assert.equal(fs.existsSync(sbxMount.sandboxDir), false);
     assert.equal(
       fs.existsSync(path.join(repo, "node_modules", "sample-pkg", "index.js")),
@@ -1650,24 +1661,24 @@ test("Batch R3：并行 --unit 原子 role-brief 隔离、--dry 零写盘、sand
     fs.writeFileSync(path.join(nonGitDir, "app.js"), "console.log(1);\n", "utf8");
     fs.mkdirSync(path.join(nonGitDir, "node_modules", "ng-pkg"), { recursive: true });
     fs.writeFileSync(path.join(nonGitDir, "node_modules", "ng-pkg", "index.js"), "module.exports = 7;\n", "utf8");
-    const ngNoMount = JSON.parse(runTool(["sandbox-export", "--repo", nonGitDir, "--working-tree", "--prefix", "probe"]).stdout);
+    const ngNoMount = JSON.parse((await runTool(["sandbox-export", "--repo", nonGitDir, "--working-tree", "--prefix", "probe"])).stdout);
     assert.equal(ngNoMount.mountedNodeModules, false);
     assert.equal(fs.existsSync(path.join(ngNoMount.sandboxDir, "node_modules")), false);
-    runTool(["sandbox-clean", ngNoMount.sandboxDir]);
+    await runTool(["sandbox-clean", ngNoMount.sandboxDir]);
 
     const ngMount = JSON.parse(
-      runTool(["sandbox-export", "--repo", nonGitDir, "--working-tree", "--prefix", "probe", "--mount-node-modules"]).stdout,
+      (await runTool(["sandbox-export", "--repo", nonGitDir, "--working-tree", "--prefix", "probe", "--mount-node-modules"])).stdout,
     );
     assert.equal(ngMount.mountedNodeModules, true);
     assert.equal(fs.lstatSync(path.join(ngMount.sandboxDir, "node_modules")).isSymbolicLink(), true);
-    runTool(["sandbox-clean", ngMount.sandboxDir]);
+    await runTool(["sandbox-clean", ngMount.sandboxDir]);
     assert.equal(fs.existsSync(path.join(nonGitDir, "node_modules", "ng-pkg", "index.js")), true);
 
     // 5. (d) doctor --repo 精简 repoStatus 冗余字段，同时保留顶层 activeRuns / systemicFindings / hudLines 与 repoStatus.hasHeadCommit
     for (let i = 0; i < 3; i++) {
-      runTool(["finding", "add", "--repo", repo, "--pattern", "dup-check", "--summary", `issue ${i}`]);
+      await runTool(["finding", "add", "--repo", repo, "--pattern", "dup-check", "--summary", `issue ${i}`]);
     }
-    const docCompact = JSON.parse(runTool(["doctor", "--repo", repo, "--hud"], { env }).stdout);
+    const docCompact = JSON.parse((await runTool(["doctor", "--repo", repo, "--hud"], { env })).stdout);
     assert.equal(docCompact.ok, true);
     assert.equal(docCompact.runsRoot, TEST_RUNS_ROOT);
     assert.equal(docCompact.repoStatus.hasHeadCommit, true);
@@ -1681,7 +1692,7 @@ test("Batch R3：并行 --unit 原子 role-brief 隔离、--dry 零写盘、sand
     assert.equal(typeof docCompact.projectProfile.dirtyFilesCount, "number");
 
     // 6. 批处理 isSquashMergedByPatchId：squash-merge 后的分支 worktree 必须被识别为 squash-patch-id 并安全回收
-    const sqWt = JSON.parse(runTool(["worktree-create", repo, "r3-sq", "sq-lane", "HEAD", "--branch", "feat-squash"]).stdout);
+    const sqWt = JSON.parse((await runTool(["worktree-create", repo, "r3-sq", "sq-lane", "HEAD", "--branch", "feat-squash"])).stdout);
     fs.writeFileSync(path.join(sqWt.worktreePath, "feature.txt"), "squash feature line 1\n", "utf8");
     execFileSync("git", ["-C", sqWt.worktreePath, "add", "feature.txt"]);
     execFileSync("git", ["-C", sqWt.worktreePath, "commit", "-qm", "feat commit 1"]);
@@ -1699,7 +1710,7 @@ test("Batch R3：并行 --unit 原子 role-brief 隔离、--dry 零写盘、sand
     execFileSync("git", ["-C", repo, "add", "after-squash.txt"]);
     execFileSync("git", ["-C", repo, "commit", "-qm", "post squash"]);
 
-    const sqClean = JSON.parse(runTool(["cleanup-worktrees", repo, "--prune-safe"]).stdout);
+    const sqClean = JSON.parse((await runTool(["cleanup-worktrees", repo, "--prune-safe"])).stdout);
     const sqInfo = sqClean.worktrees.find((w) => w.path === sqWt.worktreePath);
     assert.equal(sqInfo?.mergeMethod, "squash-patch-id");
     assert.equal(sqInfo?.pruned, true);
@@ -1727,15 +1738,15 @@ test("Batch R3：并行 --unit 原子 role-brief 隔离、--dry 零写盘、sand
     const v2Env = { ZEE_CONFIG_PATH: v2CfgPath, ZEE_PROVIDER_HEALTH_PATH: healthPath };
     // reviewers[0] 与 authorFamily=openai 同家族 -> 切到 reviewers[1] (claude)
     const v2Cross = JSON.parse(
-      runTool(["resolve-model", "--harness", "pi", "--role", "reviewer", "--author-family", "openai"], { env: v2Env }).stdout,
+      (await runTool(["resolve-model", "--harness", "pi", "--role", "reviewer", "--author-family", "openai"], { env: v2Env })).stdout,
     );
     assert.equal(v2Cross.resolved.family, "claude");
     assert.equal(v2Cross.resolved.binding.model, "magpie-2/vm/claude-sonnet-5-5");
 
     // 冷却 reviewers[1] (claude) -> 继续迭代切到 reviewers[2] (gemini)
-    runTool(["provider-health", "--record", "magpie/magpie-2/vm/claude-sonnet-5-5", "--kind", "rate_limit"], { env: v2Env });
+    await runTool(["provider-health", "--record", "magpie/magpie-2/vm/claude-sonnet-5-5", "--kind", "rate_limit"], { env: v2Env });
     const v2SkipCooled = JSON.parse(
-      runTool(["resolve-model", "--harness", "pi", "--role", "reviewer", "--author-family", "openai"], { env: v2Env }).stdout,
+      (await runTool(["resolve-model", "--harness", "pi", "--role", "reviewer", "--author-family", "openai"], { env: v2Env })).stdout,
     );
     assert.equal(v2SkipCooled.resolved.family, "gemini");
     assert.equal(v2SkipCooled.resolved.binding.model, "auto/gemini-4-neon");
@@ -1748,7 +1759,7 @@ test("Batch R3：并行 --unit 原子 role-brief 隔离、--dry 零写盘、sand
   }
 });
 
-test("resolve-model 生成的审查员简报写明作者与审查模型家族", () => {
+test("resolve-model 生成的审查员简报写明作者与审查模型家族", async () => {
   const repo = initGitRepo("zee-brief-family-");
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zee-brief-family-tmp-"));
   const cfgPath = path.join(tmp, "zee-config.json");
@@ -1770,9 +1781,9 @@ test("resolve-model 生成的审查员简报写明作者与审查模型家族", 
       "utf8",
     );
     const env = { ZEE_CONFIG_PATH: cfgPath, ZEE_PROVIDER_HEALTH_PATH: path.join(tmp, "health.json"), PI_MODEL: "" };
-    const busDir = JSON.parse(runTool(["init-run", repo, "brief-family"], { env }).stdout).busDir;
+    const busDir = JSON.parse((await runTool(["init-run", repo, "brief-family"], { env })).stdout).busDir;
     const res = JSON.parse(
-      runTool(["resolve-model", "--harness", "pi", "--role", "reviewer", "--bus", busDir, "--author-family", "claude"], { env }).stdout,
+      (await runTool(["resolve-model", "--harness", "pi", "--role", "reviewer", "--bus", busDir, "--author-family", "claude"], { env })).stdout,
     );
     assert.equal(res.ok, true);
     const brief = fs.readFileSync(res.briefFile, "utf8");
@@ -1785,15 +1796,15 @@ test("resolve-model 生成的审查员简报写明作者与审查模型家族", 
   }
 });
 
-test("recall 从仓库子目录调用也能找到运行（候选键包含 git 根）", () => {
+test("recall 从仓库子目录调用也能找到运行（候选键包含 git 根）", async () => {
   const repo = initGitRepo("zee-recall-sub-");
   try {
-    runTool(["init-run", repo, "recall-sub"]);
+    await runTool(["init-run", repo, "recall-sub"]);
     const sub = path.join(repo, "packages", "web");
     fs.mkdirSync(sub, { recursive: true });
-    const fromRoot = JSON.parse(runTool(["recall", "--repo", repo]).stdout);
+    const fromRoot = JSON.parse((await runTool(["recall", "--repo", repo])).stdout);
     assert.ok(fromRoot.capsule.runs.some((r) => r.slug === "recall-sub"));
-    const fromSub = JSON.parse(runTool(["recall", "--repo", sub]).stdout);
+    const fromSub = JSON.parse((await runTool(["recall", "--repo", sub])).stdout);
     assert.ok(fromSub.capsule.runs.some((r) => r.slug === "recall-sub"), "从子目录 recall 应找到仓库根下的运行");
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
@@ -1926,6 +1937,75 @@ test("配置读取：zee-config.json 缺失、损坏、类型异常与 zee.proje
       assert.equal(r[`proj_${name}`].json.projectProfile.configuredTrust, null, name);
     }
     assert.equal(r.proj_valid.json.projectProfile.configuredTrust, "T3");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("进程内 run() 与 CLI 子进程输出、退出码一致，调用后恢复 process.env 与工作目录", async () => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "zee-run-io-")));
+  const catalog = JSON.stringify(["auto/gpt-6.1-sol", "auto/claude-opus-5-5", "auto/gemini-4-hydrogen"]);
+  try {
+    // 1. 冒烟：同一组参数分别走 CLI 子进程与进程内 run()，stdout、stderr、退出码逐字一致
+    const cases = [
+      { args: ["--help"] },
+      { args: ["no-such-cmd"] },
+      { args: ["doctor", "--no-such-flag"] },
+      { args: ["update-state", path.join(tmp, "missing-bus"), "--status", "running"] },
+      { args: ["update-state", path.join(tmp, "missing-bus"), "--status", "done"] },
+      { args: ["recommend-models", "--harness", "pi", "--budget", "medium"], input: catalog },
+      { args: ["recommend-models", "--harness", "pi", "--budget", "huge"], input: catalog },
+      { args: ["recommend-models", "--harness", "pi"], input: "" },
+      { args: ["list-runs", tmp] },
+    ];
+    for (const { args, input } of cases) {
+      const cli = runToolCli(args, { input });
+      const inProc = await runTool(args, { input, allowFail: true });
+      assert.deepEqual(inProc, cli, `run() 与 CLI 不一致：${args.join(" ")}`);
+    }
+    assert.equal(runToolCli(["--help"]).status, 0);
+    assert.equal(runToolCli(["no-such-cmd"]).status, 1);
+    assert.equal(JSON.parse(runToolCli(["update-state", path.join(tmp, "missing-bus")]).stderr).code, "STATE_NOT_FOUND");
+
+    // 2. io.env 整体替换 process.env，结束后恢复原值；io.stdout / io.stderr 回调收到同样的输出
+    process.env.ZEE_RUN_IO_PROBE = "keep";
+    const envBefore = { ...process.env };
+    const seen = [];
+    const piHelp = await runZeeTool(["--help"], { env: { PI_CODING_AGENT: "true" }, stdout: (t) => seen.push(t) });
+    assert.equal(piHelp.code, 0);
+    assert.match(piHelp.stdout, /宿主: pi/);
+    assert.equal(seen.join(""), piHelp.stdout);
+    assert.deepEqual({ ...process.env }, envBefore);
+    delete process.env.ZEE_RUN_IO_PROBE;
+
+    // 3. 并发调用按顺序排队，各自看到自己的 env；前一个失败不影响后一个
+    const [t3Help, bad, agyHelp] = await Promise.all([
+      runZeeTool(["--help"], { env: { T3CODE_THREAD_ID: "t-1" } }),
+      runZeeTool(["no-such-cmd"], { env: {} }),
+      runZeeTool(["--help"], { env: { ANTIGRAVITY_AGENT: "1" } }),
+    ]);
+    assert.match(t3Help.stdout, /宿主: t3/);
+    assert.equal(bad.code, 1);
+    assert.equal(JSON.parse(bad.stderr).code, "INVALID_ARGS");
+    assert.match(agyHelp.stdout, /宿主: antigravity/);
+
+    // 4. io.cwd 只在本次调用内生效；sandbox-clean 在沙盒内 chdir 后，调用方的工作目录仍复原
+    const cwdBefore = process.cwd();
+    const repo = initGitRepo("zee-run-cwd-");
+    try {
+      const recalled = await runZeeTool(["recall"], { cwd: repo, env: { ...TOOL_BASE_ENV, ZEE_RUNS_ROOT: TEST_RUNS_ROOT } });
+      assert.equal(recalled.code, 0, recalled.stderr);
+      assert.equal(fs.realpathSync(JSON.parse(recalled.stdout).repoRoot), fs.realpathSync(repo));
+      assert.equal(process.cwd(), cwdBefore);
+
+      const sbx = JSON.parse((await runTool(["sandbox-export", "--repo", repo, "--prefix", "probe"])).stdout);
+      const cleaned = await runZeeTool(["sandbox-clean", sbx.sandboxDir], { cwd: sbx.sandboxDir, env: { ...TOOL_BASE_ENV, ZEE_RUNS_ROOT: TEST_RUNS_ROOT } });
+      assert.equal(cleaned.code, 0, cleaned.stderr);
+      assert.equal(fs.existsSync(sbx.sandboxDir), false);
+      assert.equal(process.cwd(), cwdBefore);
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

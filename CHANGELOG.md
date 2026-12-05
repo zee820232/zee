@@ -66,6 +66,12 @@
   - 原先 `zee-config.json` 的路径解析有 5 份、读取有 4 份（`zee-tool` 的 resolve-model 与 doctor、`provider-health.mjs`、Pi 扩展），`zee.project.json` 的读取有 2 份（`guard-core.mjs` 的缓存读取、`zee-tool` 的 `detectProjectProfile`），各自 `JSON.parse` 加 `try/catch`；现在都调 `zee-config.mjs`，读取结果带错误码（`CONFIG_NOT_FOUND`、`CONFIG_NOT_FILE`、`CONFIG_UNREADABLE`、`CONFIG_INVALID_JSON`、`CONFIG_NOT_OBJECT`），由调用方决定报错、告警还是按没有配置处理；
   - 新增特征测试：配置缺失、JSON 损坏、内容为 null/数组/数字、配置路径是目录、相对路径与环境变量带空格、缓存改写与失效、项目配置损坏与字段类型错误；
   - 新旧对照：CLI 102 项、库函数 58 项全部一致。行为不变：各命令的输出文案和退出码与原先相同。
+- **`zee-tool` 子命令可在进程内调用（`zee-tool.mjs` 导出 `run(args, io)`）**：
+  - 子命令原先直接调 `console.log` / `console.error` / `process.exit`（共 84 处），只能起子进程测试。现在输出经 `printOut` / `printErr`，退出改为抛 `CliExit`，由入口统一转成退出码；CLI 入口只负责把结果写到终端并设置 `process.exitCode`；
+  - `run(args, { env, cwd, stdin, stdout, stderr })` 返回 `{ code, stdout, stderr }`，调用期间临时替换 `process.env` 与工作目录、清空 git 根目录与项目配置缓存，结束后恢复；多次调用排队执行；
+  - `tests/zee-tool.test.mjs` 改为进程内调用，另加一条冒烟测试核对 9 组参数下 `run()` 与 CLI 子进程的 stdout、stderr、退出码逐字一致；
+  - 新旧对照：原 19 个用例的 151 次调用，新 CLI 与旧 CLI 归一化后全部一致（只有 `doctor` 统计的本仓库未提交改动数随工作区变化）；进程内 `run()` 与旧 CLI 的差别只有 git 子进程自己写的 `Preparing worktree ...` 提示，它直接写到宿主 stderr，不进 `run()` 的返回值；
+  - `zee-tool.test.mjs` 耗时 39.1s → 24.8s（不含新增冒烟测试）；`npm test` 同机前后各跑一次 47.3s → 29.9s。剩余时间主要花在用例自己起的 git 进程上。
 
 ### Added — 专项技能与 HUD 扩展能力
 - 从 `cursor/plugins/pstack`（commit `4d5593e`）移植 3 个专项技能，全部只能显式调用：

@@ -18,6 +18,8 @@
  *   resolve-model [--harness pi|t3|agy|codex|claude] [--surface delegate_task|invoke_subagent|swarm|zee_subagent] --role <role> [--author-family <fam>] [--config <path>] [--repo <path>] [--bus <busDir>] [--unit <id>] [--delegate-id <id>] [--dry] [--allow-standalone] [--ignore-cooldown]
  *   provider-health [--clear [modelKey] | --record <modelKey> [--provider <p>] [--kind rate_limit|transient_5xx] [--reason <r>] [--ttl-ms <ms>]]
  *   doctor [--repo <path>] [--harness <h>] [--hud]
+ *
+ * 进程内调用：import { run } from "./zee-tool.mjs"; await run(["doctor"], { env, cwd, stdin })
  */
 
 import crypto from "node:crypto";
@@ -58,9 +60,10 @@ import {
   recordModelCooldown,
   resolveProviderHealthPath,
 } from "./lib/provider-health.mjs";
-import { readProjectConfig, readZeeConfig, resolveZeeConfigPath } from "./lib/zee-config.mjs";
+import { clearProjectConfigCache, readProjectConfig, readZeeConfig, resolveZeeConfigPath } from "./lib/zee-config.mjs";
 import {
   appendBusEvent,
+  clearRepoCaches,
   detectHostConversationId,
   ensureNodeModulesMount,
   isWorktreeActiveLocked,
@@ -76,6 +79,44 @@ import {
 } from "./lib/repo-utils.mjs";
 
 const ZEE_VERSION = "5.4.0";
+
+// 子命令只经 activeIo 输出和读 stdin；退出码用 CliExit 抛给入口，CLI 与进程内 run() 共用同一套子命令
+class CliExit extends Error {
+  constructor(code) {
+    super(`zee-tool exit ${code}`);
+    this.name = "CliExit";
+    this.exitCode = code;
+  }
+}
+
+const PROCESS_IO = Object.freeze({
+  writeOut: (text) => process.stdout.write(text),
+  writeErr: (text) => process.stderr.write(text),
+  readStdin: async () => {
+    const chunks = [];
+    for await (const chunk of process.stdin) chunks.push(chunk);
+    return Buffer.concat(chunks).toString("utf8");
+  },
+  stdinIsTTY: () => Boolean(process.stdin.isTTY),
+});
+let activeIo = PROCESS_IO;
+let runQueue = Promise.resolve();
+
+function printOut(text) {
+  activeIo.writeOut(`${text}\n`);
+}
+
+function printErr(text) {
+  activeIo.writeErr(`${text}\n`);
+}
+
+function writeErrRaw(text) {
+  activeIo.writeErr(String(text));
+}
+
+function exitCli(code) {
+  throw new CliExit(code);
+}
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SOURCE_SKILLS_DIR = path.resolve(SCRIPT_DIR, "..", "..");
 const SANDBOX_MARKER_FILE = ".zee-sandbox-marker";
@@ -199,7 +240,7 @@ export const SUBCOMMAND_SCHEMAS = {
 };
 
 function failInvalidArgs(error, hint = "", extra = {}) {
-  console.error(
+  printErr(
     JSON.stringify(
       {
         ok: false,
@@ -212,7 +253,7 @@ function failInvalidArgs(error, hint = "", extra = {}) {
       2,
     ),
   );
-  process.exit(1);
+  exitCli(1);
 }
 
 function suggestClosestFlag(unknownKey, allowedFlags) {
@@ -385,7 +426,7 @@ function detectRuntimeProvider() {
 }
 
 function usage() {
-  console.log(`zee-tool.mjs v${ZEE_VERSION} — zee 核心确定性原语（宿主: ${detectActiveHarness()}）
+  printOut(`zee-tool.mjs v${ZEE_VERSION} — zee 核心确定性原语（宿主: ${detectActiveHarness()}）
 
 可用命令：
   init-run <repoRoot> <slug> [--mode night|standard] [--conversation-id <cid>] [--ensure-git]
@@ -793,7 +834,7 @@ function cmdInitRun(args) {
     activeHarness,
     conversationId: createdRunState?.conversationId ?? resolvedCid,
   });
-  console.log(JSON.stringify({
+  printOut(JSON.stringify({
     ok: true,
     activeHarness,
     runId: createdRunState?.runId || null,
@@ -843,8 +884,8 @@ async function cmdUpdateState(args) {
 
   const statePath = path.join(busDir, "state.json");
   const exitStateNotFound = () => {
-    console.error(JSON.stringify({ ok: false, code: "STATE_NOT_FOUND", error: `更新失败：未找到 ${statePath}，请先运行 init-run` }));
-    process.exit(1);
+    printErr(JSON.stringify({ ok: false, code: "STATE_NOT_FOUND", error: `更新失败：未找到 ${statePath}，请先运行 init-run` }));
+    exitCli(1);
   };
   if (!hasRunState(busDir)) exitStateNotFound();
 
@@ -1089,8 +1130,8 @@ async function cmdUpdateState(args) {
 
   if (st === stateMissing) exitStateNotFound();
   if (validationError) {
-    console.error(JSON.stringify(validationError, null, 2));
-    process.exit(1);
+    printErr(JSON.stringify(validationError, null, 2));
+    exitCli(1);
   }
 
   if (parsedDecision) appendDecisionRow(busDir, parsedDecision);
@@ -1104,7 +1145,7 @@ async function cmdUpdateState(args) {
     ...(receiptWarnings.length > 0 ? { receiptWarnings } : {}),
   });
 
-  console.log(
+  printOut(
     JSON.stringify(
       {
         ok: true,
@@ -1138,7 +1179,7 @@ function cmdLogDecision(args) {
     evidence: flags.evidence,
     result: flags.result,
   });
-  console.log(JSON.stringify({ ok: true, ...res }, null, 2));
+  printOut(JSON.stringify({ ok: true, ...res }, null, 2));
 }
 
 function readDecisionsFromRun(runDir, slug) {
@@ -1230,7 +1271,7 @@ function cmdListRuns(args) {
   const runsRoot = getRunsRoot();
   if (!fs.existsSync(runsRoot)) {
     const hudLines = wantHud ? renderCliHudSnapshot({ state: null, maxWidth }) : undefined;
-    console.log(
+    printOut(
       JSON.stringify(
         {
           ok: true,
@@ -1298,7 +1339,7 @@ function cmdListRuns(args) {
     out.hudLines = hudLines;
     out.hud = hudLines.join("\n");
   }
-  console.log(JSON.stringify(out, null, 2));
+  printOut(JSON.stringify(out, null, 2));
 }
 
 function redactSecretsForRecall(text) {
@@ -1528,8 +1569,8 @@ function cmdRecall(args) {
   const rawRepo = typeof flags.repo === "string" && flags.repo.trim() ? flags.repo.trim() : positional[0] || process.cwd();
   const repoRoot = path.resolve(rawRepo);
   if (!fs.existsSync(repoRoot)) {
-    console.error(JSON.stringify({ ok: false, error: `仓库路径不存在：${repoRoot}` }));
-    process.exit(1);
+    printErr(JSON.stringify({ ok: false, error: `仓库路径不存在：${repoRoot}` }));
+    exitCli(1);
   }
   const topic = typeof flags.topic === "string" ? flags.topic.trim() : "";
   const topicLow = topic.toLowerCase();
@@ -1607,7 +1648,7 @@ function cmdRecall(args) {
     : null;
   const transcriptHits = transcriptsDir ? scanScopedTranscripts(transcriptsDir, { topic, cutoffMs, limit }) : [];
 
-  console.log(JSON.stringify({
+  printOut(JSON.stringify({
     ok: true,
     repoRoot,
     topic: topic || null,
@@ -1631,8 +1672,8 @@ function cmdFinding(args) {
   const action = String(positional[0] || "list").trim().toLowerCase();
   const repoRoot = path.resolve(typeof flags.repo === "string" && flags.repo.trim() ? flags.repo.trim() : process.cwd());
   if (!fs.existsSync(repoRoot)) {
-    console.error(JSON.stringify({ ok: false, error: `仓库路径不存在：${repoRoot}` }));
-    process.exit(1);
+    printErr(JSON.stringify({ ok: false, error: `仓库路径不存在：${repoRoot}` }));
+    exitCli(1);
   }
   const queuePath = path.join(repoRoot, ".agents", "gardening-queue.jsonl");
 
@@ -1667,7 +1708,7 @@ function cmdFinding(args) {
       fs.mkdirSync(path.dirname(queuePath), { recursive: true });
       fs.appendFileSync(queuePath, JSON.stringify(entry) + "\n", "utf8");
     });
-    console.log(JSON.stringify({ ok: true, queuePath, added: entry }, null, 2));
+    printOut(JSON.stringify({ ok: true, queuePath, added: entry }, null, 2));
     return;
   }
 
@@ -1686,7 +1727,7 @@ function cmdFinding(args) {
       fs.mkdirSync(path.dirname(queuePath), { recursive: true });
       fs.appendFileSync(queuePath, JSON.stringify(entry) + "\n", "utf8");
     });
-    console.log(JSON.stringify({ ok: true, queuePath, resolved: entry }, null, 2));
+    printOut(JSON.stringify({ ok: true, queuePath, resolved: entry }, null, 2));
     return;
   }
 
@@ -1718,7 +1759,7 @@ function cmdFinding(args) {
       .map((g) => ({ ...g, systemic: g.openCount >= 3 }))
       .sort((a, b) => Number(b.systemic) - Number(a.systemic) || b.openCount - a.openCount || a.pattern.localeCompare(b.pattern));
 
-    console.log(JSON.stringify({
+    printOut(JSON.stringify({
       ok: true,
       queuePath,
       openClusters: clusters.filter((c) => c.openCount > 0).length,
@@ -1745,8 +1786,8 @@ function cmdWorktreeCreate(args) {
   try {
     execFileSync("git", ["-C", absRepo, "rev-parse", "--verify", "--quiet", baseRef], { stdio: ["ignore", "pipe", "pipe"] });
   } catch {
-    console.error(JSON.stringify({ ok: false, error: `创建 worktree 失败：基准引用 "${baseRef}" 不存在（0→1 空仓请先执行 init-run --ensure-git 或创建首次 git commit）` }));
-    process.exit(1);
+    printErr(JSON.stringify({ ok: false, error: `创建 worktree 失败：基准引用 "${baseRef}" 不存在（0→1 空仓请先执行 init-run --ensure-git 或创建首次 git commit）` }));
+    exitCli(1);
   }
 
   const cleanSlug = sanitizeSlug(slug);
@@ -1766,8 +1807,8 @@ function cmdWorktreeCreate(args) {
     budgetCheck = checkBudgetGate(targetBusDir, { delegateId });
     if (!budgetCheck.allowed) {
       appendBusEvent(targetBusDir, { type: "budget_blocked", source: "worktree-create", lane: cleanLane, delegateId, reason: budgetCheck.reason });
-      console.error(JSON.stringify({ ok: false, code: "BUDGET_EXHAUSTED", error: budgetCheck.reason, budget: budgetCheck.metrics }, null, 2));
-      process.exit(1);
+      printErr(JSON.stringify({ ok: false, code: "BUDGET_EXHAUSTED", error: budgetCheck.reason, budget: budgetCheck.metrics }, null, 2));
+      exitCli(1);
     }
   }
 
@@ -1777,16 +1818,16 @@ function cmdWorktreeCreate(args) {
 
   if (fs.existsSync(wtPath)) {
     if (isWorktreeActiveLocked(wtPath)) {
-      console.error(JSON.stringify({ ok: false, error: `拒绝覆盖：目标 worktree 正被活跃子代理锁定：${wtPath}` }));
-      process.exit(1);
+      printErr(JSON.stringify({ ok: false, error: `拒绝覆盖：目标 worktree 正被活跃子代理锁定：${wtPath}` }));
+      exitCli(1);
     }
     const unsaved = listUnsavedWorktreeEntries(wtPath);
     if (!unsaved || unsaved.changed.length > 0 || unsaved.ignored.length > 0) {
       const detail = unsaved
         ? `未提交改动 ${unsaved.changed.length} 项，被忽略的本地数据 ${unsaved.ignored.length} 项`
         : "无法读取 git 状态";
-      console.error(JSON.stringify({ ok: false, error: `拒绝覆盖：目标 worktree 存在未保存的数据（${detail}）：${wtPath}` }));
-      process.exit(1);
+      printErr(JSON.stringify({ ok: false, error: `拒绝覆盖：目标 worktree 存在未保存的数据（${detail}）：${wtPath}` }));
+      exitCli(1);
     }
     unmountNodeModulesLink(wtPath);
     try {
@@ -1833,7 +1874,7 @@ function cmdWorktreeCreate(args) {
     });
   }
 
-  console.log(JSON.stringify({
+  printOut(JSON.stringify({
     ok: true,
     repoRoot: absRepo,
     worktreePath: wtPath,
@@ -1911,8 +1952,8 @@ function cmdCleanupWorktrees(args) {
   try {
     porcelain = execFileSync("git", ["-C", absRepo, "worktree", "list", "--porcelain"], { encoding: "utf8" });
   } catch (e) {
-    console.error(`检查失败：${absRepo} 不是合法的 Git 仓库（${e.message}）`);
-    process.exit(1);
+    printErr(`检查失败：${absRepo} 不是合法的 Git 仓库（${e.message}）`);
+    exitCli(1);
   }
 
   const worktrees = [];
@@ -1981,7 +2022,7 @@ function cmdCleanupWorktrees(args) {
   if (pruneSafe) {
     try { execFileSync("git", ["-C", absRepo, "worktree", "prune"], { stdio: "ignore" }); } catch {}
   }
-  console.log(JSON.stringify({ ok: true, readOnly: !pruneSafe, repoRoot: absRepo, baseRef: explicitBase || defaultBase, checkedBaseRefs: baseRefs, prunedCount: pruned.length, pruned, worktrees }, null, 2));
+  printOut(JSON.stringify({ ok: true, readOnly: !pruneSafe, repoRoot: absRepo, baseRef: explicitBase || defaultBase, checkedBaseRefs: baseRefs, prunedCount: pruned.length, pruned, worktrees }, null, 2));
 }
 
 function copyDirectoryTreeSkippingHeavy(srcDir, dstDir) {
@@ -2068,8 +2109,8 @@ function cmdSandboxExport(args) {
   if (flags.help) { usage(); return; }
   const repoRoot = path.resolve(flags.repo || positional[0] || process.cwd());
   if (!fs.existsSync(repoRoot)) {
-    console.error(JSON.stringify({ ok: false, error: `目标目录不存在：${repoRoot}` }));
-    process.exit(1);
+    printErr(JSON.stringify({ ok: false, error: `目标目录不存在：${repoRoot}` }));
+    exitCli(1);
   }
   const workingTree = Boolean(flags["working-tree"]);
   const mountNodeModules = Boolean(flags["mount-node-modules"]);
@@ -2086,21 +2127,21 @@ function cmdSandboxExport(args) {
 
   if (!isGitRepo) {
     if (!workingTree) {
-      console.error(JSON.stringify({ ok: false, error: `${repoRoot} 不是合法的 Git 仓库（非 Git 目录请附加 --working-tree）` }));
-      process.exit(1);
+      printErr(JSON.stringify({ ok: false, error: `${repoRoot} 不是合法的 Git 仓库（非 Git 目录请附加 --working-tree）` }));
+      exitCli(1);
     }
     const sandboxDir = fs.mkdtempSync(path.join(os.tmpdir(), `zee-${prefix}-`));
     try {
       copyDirectoryTreeSkippingHeavy(repoRoot, sandboxDir);
       const mountedNodeModules = mountNodeModules ? mountSandboxNodeModules(repoRoot, sandboxDir) : false;
       writeSandboxMarker(sandboxDir, repoRoot);
-      console.log(JSON.stringify({ ok: true, sandboxDir, mode: "working-tree", nonGit: true, ref: "WORKING_TREE", sha: null, mountedNodeModules }, null, 2));
+      printOut(JSON.stringify({ ok: true, sandboxDir, mode: "working-tree", nonGit: true, ref: "WORKING_TREE", sha: null, mountedNodeModules }, null, 2));
       return;
     } catch (e) {
       unmountNodeModulesLink(sandboxDir);
       fs.rmSync(sandboxDir, { recursive: true, force: true });
-      console.error(JSON.stringify({ ok: false, error: `sandbox-export 失败：${e.message}` }));
-      process.exit(1);
+      printErr(JSON.stringify({ ok: false, error: `sandbox-export 失败：${e.message}` }));
+      exitCli(1);
     }
   }
 
@@ -2114,8 +2155,8 @@ function cmdSandboxExport(args) {
     hasCommit = Boolean(resolvedSha);
   } catch {
     if (!workingTree) {
-      console.error(JSON.stringify({ ok: false, error: `无法解析提交引用：${targetRef}` }));
-      process.exit(1);
+      printErr(JSON.stringify({ ok: false, error: `无法解析提交引用：${targetRef}` }));
+      exitCli(1);
     }
   }
 
@@ -2184,12 +2225,12 @@ function cmdSandboxExport(args) {
     }
     const mountedNodeModules = mountNodeModules ? mountSandboxNodeModules(repoRoot, sandboxDir) : false;
     writeSandboxMarker(sandboxDir, repoRoot);
-    console.log(JSON.stringify({ ok: true, sandboxDir, mode: workingTree ? "working-tree" : "sha", ref: workingTree ? "WORKING_TREE" : targetRef, sha: resolvedSha, mountedNodeModules }, null, 2));
+    printOut(JSON.stringify({ ok: true, sandboxDir, mode: workingTree ? "working-tree" : "sha", ref: workingTree ? "WORKING_TREE" : targetRef, sha: resolvedSha, mountedNodeModules }, null, 2));
   } catch (e) {
     unmountNodeModulesLink(sandboxDir);
     fs.rmSync(sandboxDir, { recursive: true, force: true });
-    console.error(JSON.stringify({ ok: false, error: `sandbox-export 失败：${e.message}` }));
-    process.exit(1);
+    printErr(JSON.stringify({ ok: false, error: `sandbox-export 失败：${e.message}` }));
+    exitCli(1);
   }
 }
 
@@ -2198,8 +2239,8 @@ function cmdSandboxClean(args) {
   if (flags.help) { usage(); return; }
   const rawDir = flags.dir || positional[0];
   if (!rawDir) {
-    console.error(JSON.stringify({ ok: false, error: "用法：sandbox-clean <sandboxDir>" }));
-    process.exit(1);
+    printErr(JSON.stringify({ ok: false, error: "用法：sandbox-clean <sandboxDir>" }));
+    exitCli(1);
   }
   const sandboxDir = path.resolve(rawDir);
   const baseName = path.basename(sandboxDir);
@@ -2210,8 +2251,8 @@ function cmdSandboxClean(args) {
     !/^zee-(?:mut|rev|probe|sim|retro|verify)-[a-z0-9][a-z0-9_.-]*$/i.test(baseName) ||
     looksLikeRealRepo
   ) {
-    console.error(JSON.stringify({ ok: false, error: `拒绝清理非法的沙盒目录 "${sandboxDir}"` }));
-    process.exit(1);
+    printErr(JSON.stringify({ ok: false, error: `拒绝清理非法的沙盒目录 "${sandboxDir}"` }));
+    exitCli(1);
   }
   const relCwd = path.relative(sandboxDir, process.cwd());
   if (relCwd === "" || (!relCwd.startsWith("..") && !path.isAbsolute(relCwd))) {
@@ -2219,7 +2260,7 @@ function cmdSandboxClean(args) {
   }
   unmountNodeModulesLink(sandboxDir);
   fs.rmSync(sandboxDir, { recursive: true, force: true });
-  console.log(JSON.stringify({ ok: true, removed: true, sandboxDir }, null, 2));
+  printOut(JSON.stringify({ ok: true, removed: true, sandboxDir }, null, 2));
 }
 
 function isPureTestFilePath(rawRelPath) {
@@ -2356,7 +2397,7 @@ async function gitOutputsInOrder(repo, calls) {
   })));
   const outputs = [];
   for (const r of settled) {
-    if (r.stderr) process.stderr.write(r.stderr);
+    if (r.stderr) writeErrRaw(r.stderr);
     if (r.error) throw r.error;
     outputs.push(r.stdout);
   }
@@ -2368,8 +2409,8 @@ async function cmdGateTamperDiff(args) {
   if (flags.help) { usage(); return; }
   const repoRoot = path.resolve(flags.repo || positional[0] || process.cwd());
   if (!fs.existsSync(repoRoot)) {
-    console.error(JSON.stringify({ ok: false, error: `目录不存在：${repoRoot}` }));
-    process.exit(1);
+    printErr(JSON.stringify({ ok: false, error: `目录不存在：${repoRoot}` }));
+    exitCli(1);
   }
 
   const suppressionsAdded = [];
@@ -2479,7 +2520,7 @@ async function cmdGateTamperDiff(args) {
       testGamingAdded.length > 0 ||
       secretsAdded.length > 0 ||
       encodingIssues.length > 0;
-    console.log(JSON.stringify({
+    printOut(JSON.stringify({
       ok: true,
       nonGit: true,
       repoRoot,
@@ -2695,7 +2736,7 @@ async function cmdGateTamperDiff(args) {
     });
   }
 
-  console.log(JSON.stringify({
+  printOut(JSON.stringify({
     ok: true,
     repoRoot,
     mode: useWorkingTree ? "working-tree" : "range",
@@ -2958,8 +2999,8 @@ function cmdResolveModel(args) {
         delegateId: delegateId || null,
         reason: preBudget.reason,
       });
-      console.error(JSON.stringify({ ok: false, code: "BUDGET_EXHAUSTED", error: preBudget.reason, budget: preBudget.metrics }, null, 2));
-      process.exit(1);
+      printErr(JSON.stringify({ ok: false, code: "BUDGET_EXHAUSTED", error: preBudget.reason, budget: preBudget.metrics }, null, 2));
+      exitCli(1);
     }
   }
 
@@ -3001,7 +3042,7 @@ function cmdResolveModel(args) {
       ...(briefInfo ? { briefFile: briefInfo.briefFile, expectedReturn: briefInfo.expectedReturn } : {}),
       ...(postBudget ? { budget: postBudget.metrics, ...(postBudget.warning ? { budgetWarning: postBudget.reason } : {}) } : {}),
     };
-    console.log(JSON.stringify(out, null, 2));
+    printOut(JSON.stringify(out, null, 2));
   };
 
   const authorFamilyRaw = typeof flags["author-family"] === "string" ? flags["author-family"].trim() : "";
@@ -3016,13 +3057,13 @@ function cmdResolveModel(args) {
       );
       return;
     }
-    console.log(JSON.stringify({ ok: false, error: `未找到配置文件：${configPath}`, configPath }, null, 2));
-    process.exit(1);
+    printOut(JSON.stringify({ ok: false, error: `未找到配置文件：${configPath}`, configPath }, null, 2));
+    exitCli(1);
   }
 
   if (!loadedConfig.ok) {
-    console.log(JSON.stringify({ ok: false, error: `配置文件解析失败：${loadedConfig.error}`, configPath }, null, 2));
-    process.exit(1);
+    printOut(JSON.stringify({ ok: false, error: `配置文件解析失败：${loadedConfig.error}`, configPath }, null, 2));
+    exitCli(1);
   }
   const cfg = loadedConfig.value;
 
@@ -3042,17 +3083,17 @@ function cmdResolveModel(args) {
       return;
     }
     if (missingForHarness) {
-      console.log(JSON.stringify({
+      printOut(JSON.stringify({
         ok: false,
         error: `配置中未找到当前宿主 (${harness}) 的模型槽位（已有宿主：${listConfiguredHarnesses(cfg).join(", ") || "无"}），请运行 /zee-setup 或附加 --allow-standalone`,
         configPath,
         harness,
         role,
       }, null, 2));
-      process.exit(1);
+      exitCli(1);
     }
-    console.log(JSON.stringify({ ok: false, error: `配置中未定义角色槽位 "${role}"`, configPath, role }, null, 2));
-    process.exit(1);
+    printOut(JSON.stringify({ ok: false, error: `配置中未定义角色槽位 "${role}"`, configPath, role }, null, 2));
+    exitCli(1);
   }
 
   // P0-3: adversary 槽位缺省 --author-family 时自动推导默认作者家族
@@ -3193,7 +3234,7 @@ function cmdResolveModel(args) {
 
   const finalFamCheck = getCandidateFamily(activeSpec, activeBinding);
   if (needsCrossFamily && !allowSingleFamily && finalFamCheck && finalFamCheck === authorFam) {
-    console.log(
+    printOut(
       JSON.stringify(
         {
           ok: false,
@@ -3206,7 +3247,7 @@ function cmdResolveModel(args) {
         2,
       ),
     );
-    process.exit(1);
+    exitCli(1);
   }
 
   const effort = enforceEffortFloor(activeSpec?.effort || "medium");
@@ -3372,16 +3413,16 @@ function cmdProviderHealth(args) {
       ...(typeof flags["error-snippet"] === "string" ? { errorSnippet: flags["error-snippet"] } : {}),
       ...(Number.isFinite(ttlMs) && ttlMs > 0 ? { ttlMs } : {}),
     });
-    console.log(JSON.stringify({ ok: Boolean(rec), recorded: rec }, null, 2));
+    printOut(JSON.stringify({ ok: Boolean(rec), recorded: rec }, null, 2));
     return;
   }
   if (flags.clear !== undefined && flags.clear !== false) {
     const targetKey = typeof flags.clear === "string" ? flags.clear : positional[0];
-    console.log(JSON.stringify({ ok: true, ...clearModelCooldown(targetKey) }, null, 2));
+    printOut(JSON.stringify({ ok: true, ...clearModelCooldown(targetKey) }, null, 2));
     return;
   }
   const cooldowns = listActiveCooldowns();
-  console.log(JSON.stringify({ ok: true, healthPath: resolveProviderHealthPath(), activeCount: cooldowns.length, cooldowns }, null, 2));
+  printOut(JSON.stringify({ ok: true, healthPath: resolveProviderHealthPath(), activeCount: cooldowns.length, cooldowns }, null, 2));
 }
 
 function isParentAliasSlot(pref) {
@@ -3427,10 +3468,8 @@ function validateSlotTable(slotsObj, label, allowSingleFamily, errors, warnings,
   }
 }
 
-async function readStdinText() {
-  const chunks = [];
-  for await (const chunk of process.stdin) chunks.push(chunk);
-  return Buffer.concat(chunks).toString("utf8");
+function readStdinText() {
+  return activeIo.readStdin();
 }
 
 function extractOptionFromT3Model(modelObj) {
@@ -3592,8 +3631,8 @@ async function cmdRecommendModels(args) {
   const budgetKey = String(flags.budget || "medium").trim().toLowerCase();
   const budgetSpec = catalog.budgets?.[budgetKey];
   if (!budgetSpec) {
-    console.error(JSON.stringify({ ok: false, error: `未知 budget "${budgetKey}"，可选：${Object.keys(catalog.budgets || {}).join(", ")}` }));
-    process.exit(1);
+    printErr(JSON.stringify({ ok: false, error: `未知 budget "${budgetKey}"，可选：${Object.keys(catalog.budgets || {}).join(", ")}` }));
+    exitCli(1);
   }
 
   let rawText = typeof flags.models === "string" ? flags.models : "";
@@ -3601,19 +3640,19 @@ async function cmdRecommendModels(args) {
     const fileArg = typeof flags["models-file"] === "string" ? flags["models-file"] : null;
     if (fileArg === "-") rawText = await readStdinText();
     else if (fileArg) rawText = fs.readFileSync(path.resolve(fileArg), "utf8");
-    else if (!process.stdin.isTTY) rawText = await readStdinText();
+    else if (!activeIo.stdinIsTTY()) rawText = await readStdinText();
   }
   if (!rawText || !rawText.trim()) {
-    console.error(JSON.stringify({ ok: false, error: "缺少输入模型清单：请通过 stdin、--models 或 --models-file 传入" }));
-    process.exit(1);
+    printErr(JSON.stringify({ ok: false, error: "缺少输入模型清单：请通过 stdin、--models 或 --models-file 传入" }));
+    exitCli(1);
   }
 
   let parsed;
   try {
     parsed = parseCandidateModelsInput(rawText, harness);
   } catch (e) {
-    console.error(JSON.stringify({ ok: false, error: `模型清单解析失败：${e.message}` }));
-    process.exit(1);
+    printErr(JSON.stringify({ ok: false, error: `模型清单解析失败：${e.message}` }));
+    exitCli(1);
   }
 
   const preferProvider = String(flags["prefer-provider"] || parsed.inferredPreferProvider || "").trim().toLowerCase();
@@ -3696,8 +3735,8 @@ async function cmdRecommendModels(args) {
     warnings.push("未检测到 Tier S/A 旗舰候选，已兜底使用 opt-in 轻量/第三方模型。");
   }
   if (eligible.length === 0) {
-    console.error(JSON.stringify({ ok: false, error: "过滤后没有可用于子代理的候选模型", harness }));
-    process.exit(1);
+    printErr(JSON.stringify({ ok: false, error: "过滤后没有可用于子代理的候选模型", harness }));
+    exitCli(1);
   }
 
   const flagshipRanked = [...eligible].sort((a, b) => b.flagshipScore - a.flagshipScore || b.fastScore - a.fastScore);
@@ -3758,7 +3797,7 @@ async function cmdRecommendModels(args) {
     },
   };
 
-  console.log(JSON.stringify({
+  printOut(JSON.stringify({
     ok: true,
     harness,
     budget: budgetKey,
@@ -4224,7 +4263,7 @@ function cmdDoctor(args) {
   if (wantHud && !topHudLines) {
     topHudLines = renderCliHudSnapshot({ state: null, maxWidth });
   }
-  console.log(JSON.stringify({
+  printOut(JSON.stringify({
     ok,
     zeeVersion: ZEE_VERSION,
     activeHarness,
@@ -4243,7 +4282,7 @@ function cmdDoctor(args) {
     ...(topHudLines ? { hudLines: topHudLines, hud: topHudLines.join("\n") } : {}),
     providerHealth: { activeCount: cooldowns.length, cooldowns },
   }, null, 2));
-  process.exit(ok ? 0 : 1);
+  exitCli(ok ? 0 : 1);
 }
 
 const isMainCliEntry = (() => {
@@ -4257,9 +4296,9 @@ const isMainCliEntry = (() => {
   }
 })();
 
-if (isMainCliEntry) {
+async function dispatchCommand(argv) {
+  const [cmd, ...rest] = argv;
   try {
-    const [, , cmd, ...rest] = process.argv;
     switch (cmd) {
       case "init-run": cmdInitRun(rest); break;
       case "update-state": await cmdUpdateState(rest); break;
@@ -4281,15 +4320,74 @@ if (isMainCliEntry) {
       case "help":
       case undefined:
         usage();
-        process.exit(0);
+        break;
       default:
         failInvalidArgs(
           `未知子命令 "${cmd}"`,
           `支持的 15 个子命令：${Object.keys(SUBCOMMAND_SCHEMAS).join(", ")}`,
         );
     }
+    return 0;
   } catch (err) {
-    console.error(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
-    process.exit(1);
+    if (err instanceof CliExit) return err.exitCode;
+    printErr(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+    return 1;
   }
+}
+
+function replaceProcessEnv(next) {
+  const snapshot = { ...process.env };
+  const assign = (src) => {
+    for (const key of Object.keys(process.env)) delete process.env[key];
+    for (const [key, value] of Object.entries(src)) {
+      if (value !== undefined && value !== null) process.env[key] = String(value);
+    }
+  };
+  assign(next);
+  return () => assign(snapshot);
+}
+
+async function runInProcess(args, io) {
+  const stdout = [];
+  const stderr = [];
+  const stdinText = io.stdin == null ? null : Buffer.isBuffer(io.stdin) ? io.stdin.toString("utf8") : String(io.stdin);
+  const prevIo = activeIo;
+  const prevCwd = process.cwd();
+  const restoreEnv = io.env ? replaceProcessEnv(io.env) : null;
+  activeIo = {
+    writeOut: (text) => { stdout.push(text); io.stdout?.(text); },
+    writeErr: (text) => { stderr.push(text); io.stderr?.(text); },
+    readStdin: async () => stdinText ?? "",
+    stdinIsTTY: () => stdinText === null,
+  };
+  // 每次调用都等价于新进程：清空 git 根目录与项目配置缓存
+  clearRepoCaches();
+  clearProjectConfigCache();
+  try {
+    if (io.cwd) process.chdir(io.cwd);
+    const code = await dispatchCommand(args.map(String));
+    return { code, stdout: stdout.join(""), stderr: stderr.join("") };
+  } finally {
+    activeIo = prevIo;
+    try { process.chdir(prevCwd); } catch {}
+    restoreEnv?.();
+  }
+}
+
+/**
+ * 进程内执行一个子命令，结果与起进程调用 CLI 一致（git 子进程自身的 stderr 除外，它直接写到宿主 stderr）。
+ * io.env 整体替换 process.env，io.cwd 临时切换工作目录，调用结束后都会恢复；io.stdin 省略时视为终端输入。
+ * 多次调用按顺序排队执行，不会并发改动 process.env 与工作目录。
+ * @param {string[]} args 子命令及其参数，例如 ["doctor", "--repo", "."]
+ * @param {{ env?: Record<string, string>, cwd?: string, stdin?: string | Buffer, stdout?: (text: string) => void, stderr?: (text: string) => void }} [io]
+ * @returns {Promise<{ code: number, stdout: string, stderr: string }>}
+ */
+export function run(args, io = {}) {
+  const task = runQueue.then(() => runInProcess(args, io));
+  runQueue = task.then(() => {}, () => {});
+  return task;
+}
+
+if (isMainCliEntry) {
+  process.exitCode = await dispatchCommand(process.argv.slice(2));
 }

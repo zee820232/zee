@@ -73,6 +73,12 @@
   - 新旧对照：原 19 个用例的 151 次调用，新 CLI 与旧 CLI 归一化后全部一致（只有 `doctor` 统计的本仓库未提交改动数随工作区变化）；进程内 `run()` 与旧 CLI 的差别只有 git 子进程自己写的 `Preparing worktree ...` 提示，它直接写到宿主 stderr，不进 `run()` 的返回值；
   - `zee-tool.test.mjs` 耗时 39.1s → 24.8s（不含新增冒烟测试）；`npm test` 同机前后各跑一次 47.3s → 29.9s。剩余时间主要花在用例自己起的 git 进程上。
   - `provider-health.mjs` 的默认记录路径（`~/.local/state/zee/provider-health.json`）与 `ZEE_COOLDOWN_429_MS` / `ZEE_COOLDOWN_5XX_MS` 原先在模块加载时读取，进程内换 `env` 调 `run()` 会写到加载时的 HOME、沿用加载时的冷却时长；现改为调用时读取（导出 `defaultProviderHealthPath()`，`DEFAULT_PROVIDER_HEALTH_PATH` 常量移除）。附带变化：`ZEE_COOLDOWN_*` 为负数或 `Infinity` 时原先原样生效，现在回落到默认值（30 分钟 / 5 分钟），与 0、非数字的处理一致。
+- **HUD 宽度计算与单元状态只实现一次（`hud-render.mjs`）**：
+  - `pi-extension/hud.ts` 原先自带一份 `codePointWidth` / `textWidth` / `clipText` / `unitGlyph` / 预算截断线计算，与 `skills/zee/scripts/lib/hud-render.mjs` 重复。现在 `hud-render.mjs` 导出 `unitStatusKind`、`unitGlyph`、`progressFilledCells`、`deriveDelegateBudget`，Pi HUD 经 `lib-bridge.ts` 复用，`hud.ts` 继续导出 `textWidth` / `clipText` / `deriveDelegateBudget`，调用方不用改。
+  - `pi-extension/index.ts` 的 `deriveUnitProgressFromHudRun` 与 `readActiveRunUnitProgress` 共用一个 `unitProgressOf`。
+  - 新增特征夹具 `tests/fixtures/hud-render-snapshots.json`（由迁移前代码生成）：11 种运行状态在 24/40/90/160 列宽下的渲染、21 条宽度与截断语料、8 组预算输入，`tests/pi-extension.test.mjs` 逐行比对。
+  - 新旧对照：160 组渲染快照与 147 组截断结果逐字节一致；随机 2 万轮 CLI 快照、Pi 渲染与预算计算 0 差异。
+  - 行为变化：Pi HUD 的 `deriveDelegateBudget(null)` 原先抛错，现在返回默认预算；`delegatesDispatched` 为负数时 Pi HUD 原先抛 `Invalid count value`，现在按 0 画进度条。
 
 ### Added — 专项技能与 HUD 扩展能力
 - 从 `cursor/plugins/pstack`（commit `4d5593e`）移植 3 个专项技能，全部只能显式调用：

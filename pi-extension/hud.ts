@@ -5,7 +5,9 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { resolveDefaultMaxDelegates } from "./lib-bridge.ts";
+import { clipText, deriveDelegateBudget, progressFilledCells, textWidth, unitStatusKind } from "./lib-bridge.ts";
+
+export { clipText, deriveDelegateBudget, textWidth };
 
 export type HudMode = "auto" | "on" | "off";
 
@@ -91,49 +93,7 @@ export const HUD_FINISHED_RETENTION_MS = 10 * 60 * 1000;
 export const HUD_MAX_RUNNING_ROWS = 4;
 export const HUD_MAX_FINISHED_ROWS = 3;
 
-// ---------- 宽度计算（CJK 双宽，ANSI 零宽） ----------
-
-const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
-
-function codePointWidth(cp: number): number {
-	if (cp === 0 || cp < 32 || (cp >= 0x7f && cp < 0xa0)) return 0;
-	if ((cp >= 0x300 && cp <= 0x36f) || (cp >= 0x200b && cp <= 0x200f) || (cp >= 0xfe00 && cp <= 0xfe0f)) return 0;
-	if (
-		(cp >= 0x1100 && cp <= 0x115f) ||
-		(cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
-		(cp >= 0xac00 && cp <= 0xd7a3) ||
-		(cp >= 0xf900 && cp <= 0xfaff) ||
-		(cp >= 0xfe30 && cp <= 0xfe4f) ||
-		(cp >= 0xff00 && cp <= 0xff60) ||
-		(cp >= 0xffe0 && cp <= 0xffe6) ||
-		(cp >= 0x1f300 && cp <= 0x1f64f) ||
-		(cp >= 0x1f900 && cp <= 0x1f9ff) ||
-		(cp >= 0x20000 && cp <= 0x3fffd)
-	)
-		return 2;
-	return 1;
-}
-
-export function textWidth(text: string): number {
-	let w = 0;
-	for (const ch of text.replace(ANSI_RE, "")) w += codePointWidth(ch.codePointAt(0) ?? 0);
-	return w;
-}
-
-/** 按可见宽度截断纯文本，超出时以 … 收尾 */
-export function clipText(text: string, max: number): string {
-	if (max <= 0) return "";
-	if (textWidth(text) <= max) return text;
-	let out = "";
-	let w = 0;
-	for (const ch of text) {
-		const cw = codePointWidth(ch.codePointAt(0) ?? 0);
-		if (w + cw > max - 1) break;
-		out += ch;
-		w += cw;
-	}
-	return `${out}…`;
-}
+// ---------- 宽度计算（textWidth / clipText 来自 hud-render.mjs） ----------
 
 function padText(text: string, width: number): string {
 	return text + " ".repeat(Math.max(0, width - textWidth(text)));
@@ -218,17 +178,7 @@ export function describeToolArgs(args: unknown): string {
 	}
 }
 
-// ---------- 运行总线快照 ----------
-
-export function deriveDelegateBudget(st: Record<string, unknown>): { maxDelegates: number; cutoffAt: number } {
-	const budget = (st.budget && typeof st.budget === "object" ? st.budget : {}) as Record<string, unknown>;
-	const maxDelegates = Math.max(
-		1,
-		Number(budget.maxDelegates ?? budget.maxSubagents) || resolveDefaultMaxDelegates(String(st.mode || "")),
-	);
-	const cutoffRatio = Math.min(0.95, Math.max(0.5, Number(budget.cutoffRatio) || 0.7));
-	return { maxDelegates, cutoffAt: Math.max(1, Math.ceil(maxDelegates * cutoffRatio)) };
-}
+// ---------- 运行总线快照（deriveDelegateBudget 来自 hud-render.mjs） ----------
 
 /** 只读 decisions.tsv 尾部 8KB 取最后一条决策，避免大文件全量读取 */
 export function readLastDecision(runDir: string): HudDecision | null {
@@ -312,20 +262,20 @@ export function shouldShowHud(mode: HudMode, routingMode: string, model: Pick<Hu
 
 // ---------- 渲染 ----------
 
-const UNIT_DONE = new Set(["done", "completed", "passed"]);
-const UNIT_ACTIVE = new Set(["in_progress", "running", "active"]);
-const UNIT_FAILED = new Set(["failed", "blocked", "error"]);
+const UNIT_GLYPH_SEG: Record<string, Seg> = {
+	done: seg("■", "success"),
+	active: seg("▣", "accent"),
+	failed: seg("✗", "error"),
+	skipped: seg("▫", "dim"),
+	pending: seg("□", "dim"),
+};
 
 function unitGlyph(status: string): Seg {
-	if (UNIT_DONE.has(status)) return seg("■", "success");
-	if (UNIT_ACTIVE.has(status)) return seg("▣", "accent");
-	if (UNIT_FAILED.has(status)) return seg("✗", "error");
-	if (status === "skipped") return seg("▫", "dim");
-	return seg("□", "dim");
+	return UNIT_GLYPH_SEG[unitStatusKind(status)];
 }
 
 function bar(done: number, total: number, cells: number, color: string): Seg[] {
-	const filled = total > 0 ? Math.round((Math.min(done, total) / total) * cells) : 0;
+	const filled = progressFilledCells(done, total, cells);
 	return [seg("▰".repeat(filled), color), seg("▱".repeat(cells - filled), "dim")];
 }
 
@@ -394,15 +344,16 @@ export function renderZeeHud(model: HudModel, width: number, theme: HudTheme = P
 		// 单元带：逐格状态（≤30 个）或进度条；▸ 当前执行单元
 		const total = run.units.length;
 		if (total > 0) {
-			const done = run.units.filter((u) => UNIT_DONE.has(u.status)).length;
-			const failed = run.units.filter((u) => UNIT_FAILED.has(u.status)).length;
-			const active = run.units.filter((u) => UNIT_ACTIVE.has(u.status));
+			const kinds = run.units.map((u) => unitStatusKind(u.status));
+			const done = kinds.filter((k) => k === "done").length;
+			const failed = kinds.filter((k) => k === "failed").length;
+			const active = run.units.filter((_u, i) => kinds[i] === "active");
 			const segs: Seg[] = [seg("单元 ", "muted")];
 			if (total <= 30) segs.push(...run.units.map((u) => unitGlyph(u.status)));
 			else segs.push(...bar(done, total, 20, "success"));
 			segs.push(seg(` ${done}/${total}`, "text", true));
 			if (failed) segs.push(seg(` ✗${failed}`, "error"));
-			const cur = active[0] ?? run.units.find((u) => !UNIT_DONE.has(u.status) && !UNIT_FAILED.has(u.status) && u.status !== "skipped");
+			const cur = active[0] ?? run.units.find((_u, i) => kinds[i] === "pending");
 			if (run.allRemainingBlocked) {
 				segs.push(seg("  ⚠ 剩余单元全部阻塞", "error", true));
 			} else if (cur) {

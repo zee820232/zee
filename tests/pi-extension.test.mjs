@@ -2796,3 +2796,20 @@ test("配置读取：zee-config.json 损坏、改写与路径解析时 Pi 侧归
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("HUD 渲染特征夹具：renderZeeHud、textWidth、clipText、deriveDelegateBudget 输出与迁移前逐行一致", () => {
+  const fixture = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "tests", "fixtures", "hud-render-snapshots.json"), "utf8"));
+  const tagTheme = { fg: (c, t) => `<${c}>${t}</${c}>`, bold: (t) => `*${t}*` };
+  assert.ok(fixture.cases.length >= 20, "夹具用例过少");
+  for (const c of fixture.cases) {
+    assert.deepEqual(hudLib.renderZeeHud(fixture.models[c.name], c.width, tagTheme), c.lines, `${c.name}@${c.width}`);
+    for (const l of hudLib.renderZeeHud(fixture.models[c.name], c.width)) {
+      assert.ok(hudLib.textWidth(l) <= Math.max(24, c.width), `${c.name}@${c.width} 行超宽: ${l}`);
+    }
+  }
+  for (const w of fixture.widths) {
+    assert.equal(hudLib.textWidth(w.text), w.width, `textWidth(${JSON.stringify(w.text)})`);
+    assert.deepEqual(fixture.clipMax.map((m) => hudLib.clipText(w.text, m)), w.clip, `clipText(${JSON.stringify(w.text)})`);
+  }
+  for (const b of fixture.budgets) assert.deepEqual(hudLib.deriveDelegateBudget(b.input), b.output, JSON.stringify(b.input));
+});

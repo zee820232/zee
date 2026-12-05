@@ -18,6 +18,7 @@ type RepoUtilsModule = typeof import("../skills/zee/scripts/lib/repo-utils.mjs")
 type RunStoreModule = typeof import("../skills/zee/scripts/lib/run-store.mjs");
 type ShellParseModule = typeof import("../skills/zee/scripts/lib/shell-parse.mjs");
 type ZeeConfigModule = typeof import("../skills/zee/scripts/lib/zee-config.mjs");
+type HudRenderModule = typeof import("../skills/zee/scripts/lib/hud-render.mjs");
 
 type JitiRequireFn = ((id: string) => unknown) & {
 	evalModule?: unknown;
@@ -76,6 +77,9 @@ const shellParseMod = (jitiRequire
 const zeeConfigMod = (jitiRequire
 	? jitiRequire("../skills/zee/scripts/lib/zee-config.mjs")
 	: await import("../skills/zee/scripts/lib/zee-config.mjs")) as ZeeConfigModule;
+const hudRenderMod = (jitiRequire
+	? jitiRequire("../skills/zee/scripts/lib/hud-render.mjs")
+	: await import("../skills/zee/scripts/lib/hud-render.mjs")) as HudRenderModule;
 
 const compatGuardCore = resolveCompatGuardCore(guardCoreMod);
 
@@ -155,3 +159,11 @@ export const {
 } = runStoreMod;
 
 export const { readZeeConfigCached } = zeeConfigMod;
+
+// HUD 宽度与单元状态只在 hud-render.mjs 实现一次；CLI 快照与 Pi HUD 共用
+export const textWidth: (text: string) => number = hudRenderMod.cliTextWidth;
+export const clipText: (text: string, max: number) => string = hudRenderMod.cliClipText;
+export const deriveDelegateBudget: (st: Record<string, unknown>) => { maxDelegates: number; cutoffAt: number } =
+	hudRenderMod.deriveDelegateBudget;
+export const progressFilledCells: (done: number, total: number, cells: number) => number = hudRenderMod.progressFilledCells;
+export const unitStatusKind = hudRenderMod.unitStatusKind as (status: unknown) => "done" | "active" | "failed" | "skipped" | "pending";

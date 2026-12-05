@@ -3,6 +3,7 @@
  *
  * 供 `zee-tool.mjs list-runs --hud` 与 `doctor --repo --hud` 在 AGY / T3 / CLI 下
  * 输出与 Pi `/zee-hud status` 同构的紧凑仪表面板。
+ * 宽度计算、单元状态分类、进度格数与预算截断线也供 Pi HUD（pi-extension/hud.ts 经 lib-bridge）复用。
  */
 
 import { resolveDefaultMaxDelegates } from "./guard-core.mjs";
@@ -55,19 +56,38 @@ export function cliClipText(text, max) {
 const UNIT_DONE = new Set(["done", "completed", "passed"]);
 const UNIT_ACTIVE = new Set(["in_progress", "running", "active"]);
 const UNIT_FAILED = new Set(["failed", "blocked", "error"]);
+const UNIT_GLYPH = { done: "■", active: "▣", failed: "✗", skipped: "▫", pending: "□" };
 
-function unitGlyph(status) {
+/** 单元状态归为 done / active / failed / skipped / pending 五类，大小写不敏感，未知状态算 pending */
+export function unitStatusKind(status) {
   const low = String(status || "pending").toLowerCase();
-  if (UNIT_DONE.has(low)) return "■";
-  if (UNIT_ACTIVE.has(low)) return "▣";
-  if (UNIT_FAILED.has(low)) return "✗";
-  if (low === "skipped") return "▫";
-  return "□";
+  if (UNIT_DONE.has(low)) return "done";
+  if (UNIT_ACTIVE.has(low)) return "active";
+  if (UNIT_FAILED.has(low)) return "failed";
+  if (low === "skipped") return "skipped";
+  return "pending";
+}
+
+export function unitGlyph(status) {
+  return UNIT_GLYPH[unitStatusKind(status)];
+}
+
+/** 进度条实心格数，结果在 0..cells 之间 */
+export function progressFilledCells(done, total, cells) {
+  return total > 0 ? Math.round((Math.min(Math.max(0, done), total) / total) * cells) : 0;
 }
 
 function progressBar(done, total, cells = 10) {
-  const filled = total > 0 ? Math.round((Math.min(Math.max(0, done), total) / total) * cells) : 0;
+  const filled = progressFilledCells(done, total, cells);
   return "▰".repeat(filled) + "▱".repeat(Math.max(0, cells - filled));
+}
+
+/** 派发上限与截断线：maxDelegates 缺省按 mode 取默认值，cutoffRatio 限制在 0.5..0.95，缺省 0.7 */
+export function deriveDelegateBudget(st) {
+  const budget = st && typeof st.budget === "object" && st.budget ? st.budget : {};
+  const maxDelegates = Math.max(1, Number(budget.maxDelegates ?? budget.maxSubagents) || resolveDefaultMaxDelegates(String(st?.mode || "")));
+  const cutoffRatio = Math.min(0.95, Math.max(0.5, Number(budget.cutoffRatio) || 0.7));
+  return { maxDelegates, cutoffAt: Math.max(1, Math.ceil(maxDelegates * cutoffRatio)) };
 }
 
 export function renderCliHudSnapshot({ state = null, decisions = [], events = [], maxWidth = 88 } = {}) {
@@ -96,12 +116,12 @@ export function renderCliHudSnapshot({ state = null, decisions = [], events = []
 
   const units = Array.isArray(state.units) ? state.units.filter((u) => u && typeof u === "object") : [];
   if (units.length > 0) {
-    const done = units.filter((u) => UNIT_DONE.has(String(u.status || "").toLowerCase())).length;
-    const failed = units.filter((u) => UNIT_FAILED.has(String(u.status || "").toLowerCase())).length;
+    const done = units.filter((u) => unitStatusKind(u.status) === "done").length;
+    const failed = units.filter((u) => unitStatusKind(u.status) === "failed").length;
     const glyphs = units.length <= 24 ? units.map((u) => unitGlyph(u.status)).join("") : progressBar(done, units.length, 16);
     const activeUnit =
-      units.find((u) => UNIT_ACTIVE.has(String(u.status || "").toLowerCase())) ||
-      units.find((u) => !UNIT_DONE.has(String(u.status || "").toLowerCase()) && !UNIT_FAILED.has(String(u.status || "").toLowerCase()));
+      units.find((u) => unitStatusKind(u.status) === "active") ||
+      units.find((u) => !["done", "failed"].includes(unitStatusKind(u.status)));
     let unitLine = `单元 ${glyphs} ${done}/${units.length}`;
     if (failed > 0) unitLine += ` ✗${failed}`;
     if (activeUnit) unitLine += `  ▸ ${activeUnit.id}${activeUnit.title ? ` ${activeUnit.title}` : ""}`;
@@ -124,9 +144,7 @@ export function renderCliHudSnapshot({ state = null, decisions = [], events = []
 
   const budget = state.budget && typeof state.budget === "object" ? state.budget : {};
   const dispatched = Number(state.delegatesDispatched) || 0;
-  const maxDelegates = Math.max(1, Number(budget.maxDelegates ?? budget.maxSubagents) || resolveDefaultMaxDelegates(mode));
-  const cutoffRatio = Math.min(0.95, Math.max(0.5, Number(budget.cutoffRatio) || 0.7));
-  const cutoffAt = Math.max(1, Math.ceil(maxDelegates * cutoffRatio));
+  const { maxDelegates, cutoffAt } = deriveDelegateBudget(state);
   const costUsd = Number(state.usage?.costUsd ?? state.usage?.cost ?? 0) || 0;
   const maxCostUsd = Number(budget.maxCostUsd) > 0 ? Number(budget.maxCostUsd) : null;
   let budgetLine = `预算 ${progressBar(dispatched, maxDelegates, 10)} 派发 ${dispatched}/${maxDelegates} (截断 ${cutoffAt})`;

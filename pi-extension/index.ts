@@ -735,18 +735,18 @@ function findLatestActiveRun(
 
 export function deriveUnitProgressFromHudRun(run: HudRun | null): ActiveUnitProgress | null {
 	if (!run || !Array.isArray(run.units) || run.units.length === 0) return null;
-	const total = run.units.length;
-	const done = run.units.filter((u) => {
-		const us = String(u?.status || "").toLowerCase();
-		return us === "done" || us === "completed";
-	}).length;
-	const active =
-		run.units.find((u) => String(u?.status || "").toLowerCase() === "in_progress") ||
-		run.units.find((u) => String(u?.status || "").toLowerCase() === "pending") ||
-		null;
+	return unitProgressOf(run.slug, run.units);
+}
+
+/** 状态栏进度：只把 done / completed 算完成；当前单元取首个 in_progress，其次首个 pending */
+function unitProgressOf(slug: string, units: Array<{ id?: unknown; status?: unknown }>): ActiveUnitProgress {
+	const total = units.length;
+	const statusOf = (u: { status?: unknown }) => String(u?.status || "").toLowerCase();
+	const done = units.filter((u) => statusOf(u) === "done" || statusOf(u) === "completed").length;
+	const active = units.find((u) => statusOf(u) === "in_progress") || units.find((u) => statusOf(u) === "pending") || null;
 	const currentUnitId = active?.id ? String(active.id) : null;
 	const label = currentUnitId ? `${currentUnitId}(${done}/${total})` : `${done}/${total}`;
-	return { slug: run.slug, currentUnitId, done, total, label };
+	return { slug, currentUnitId, done, total, label };
 }
 
 /** HUD 用：不要求已拆分 units，running 但尚未规划的运行也展示 */
@@ -759,18 +759,7 @@ export function readActiveRunUnitProgress(cwd: string): ActiveUnitProgress | nul
 	const found = findLatestActiveRun(cwd, (s) => Array.isArray(s.units) && s.units.length > 0);
 	if (!found) return null;
 	const st = found.st as { slug?: string; units: Array<{ id?: string; status?: string }> };
-	const total = st.units.length;
-	const done = st.units.filter((u) => {
-		const us = String(u?.status || "").toLowerCase();
-		return us === "done" || us === "completed";
-	}).length;
-	const active =
-		st.units.find((u) => String(u?.status || "").toLowerCase() === "in_progress") ||
-		st.units.find((u) => String(u?.status || "").toLowerCase() === "pending") ||
-		null;
-	const currentUnitId = active?.id ? String(active.id) : null;
-	const label = currentUnitId ? `${currentUnitId}(${done}/${total})` : `${done}/${total}`;
-	return { slug: st.slug || found.slug, currentUnitId, done, total, label };
+	return unitProgressOf(st.slug || found.slug, st.units);
 }
 
 export function formatZeeStatusBadge({

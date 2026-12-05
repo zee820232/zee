@@ -38,12 +38,14 @@ import {
 	classifyTransientProviderFailure,
 	clearModelCooldown,
 	countDelegateDispatch,
+	deriveDelegateBudget,
 	enforcePiRoleTools,
 	ensureNodeModulesMount,
 	evaluateDestructiveCommand,
 	evaluateNightContinuation,
 	extractModelFamily,
 	findHealthyPiFallback,
+	getInvalidProjectConfigWarning,
 	getModelCooldown,
 	getNightStaleMs,
 	getRunsRoot,
@@ -448,13 +450,7 @@ export function recordSubagentBudgetAndCutoff(
 				if (usageDelta) addDelegateUsage(st, usageDelta);
 				commit();
 			}
-			const budget = (st.budget && typeof st.budget === "object" ? st.budget : {}) as Record<string, unknown>;
-			const maxDelegates = Math.max(
-				1,
-				Number(budget.maxDelegates ?? budget.maxSubagents) || resolveDefaultMaxDelegates(String(st.mode || "")),
-			);
-			const cutoffRatio = Math.min(0.95, Math.max(0.5, Number(budget.cutoffRatio) || 0.7));
-			const cutoffAt = Math.max(1, Math.ceil(maxDelegates * cutoffRatio));
+			const { maxDelegates, cutoffAt } = deriveDelegateBudget(st);
 			return {
 				dispatched,
 				maxDelegates,
@@ -1290,8 +1286,21 @@ export default function zeeExtension(pi: ExtensionAPI) {
 		return undefined;
 	});
 
+	let lastInvalidProjectConfigWarn = "";
+	const notifyInvalidProjectConfigIfNeeded = (cwd: string, ctx: ExtensionContext) => {
+		const warn = getInvalidProjectConfigWarning(cwd);
+		if (!warn) {
+			lastInvalidProjectConfigWarn = "";
+			return;
+		}
+		if (warn === lastInvalidProjectConfigWarn) return;
+		lastInvalidProjectConfigWarn = warn;
+		if (!isSilentSession(ctx)) ctx.ui.notify(warn, "warning");
+	};
+
 	pi.on("tool_call", (event, ctx) => {
 		if (isToolCallEventType("bash", event) || isToolCallEventType("powershell", event)) {
+			notifyInvalidProjectConfigIfNeeded(ctx.cwd, ctx);
 			const command = String((event.input as { command?: unknown } | undefined)?.command ?? "");
 			const denyReason = checkProjectDenyCommands(command, ctx.cwd);
 			if (denyReason) {
@@ -1306,12 +1315,15 @@ export default function zeeExtension(pi: ExtensionAPI) {
 			}
 			return undefined;
 		}
-		if (writeGate !== "none" && (isToolCallEventType("write", event) || isToolCallEventType("edit", event))) {
-			const rawPath = String((event.input as { path?: unknown } | undefined)?.path ?? "");
-			if (!sharedIsWriteAllowedUnderGate(rawPath, ctx.cwd, writeGate)) {
-				const reason = `当前处于 zee-${writeGate} 保护锁，禁止修改 "${rawPath}"。如需写代码请回复“开始实施”或调用 /zee 执行计划。`;
-				if (!isSilentSession(ctx)) ctx.ui.notify(reason, "warning");
-				return { block: true, reason };
+		if (isToolCallEventType("write", event) || isToolCallEventType("edit", event)) {
+			notifyInvalidProjectConfigIfNeeded(ctx.cwd, ctx);
+			if (writeGate !== "none") {
+				const rawPath = String((event.input as { path?: unknown } | undefined)?.path ?? "");
+				if (!sharedIsWriteAllowedUnderGate(rawPath, ctx.cwd, writeGate)) {
+					const reason = `当前处于 zee-${writeGate} 保护锁，禁止修改 "${rawPath}"。如需写代码请回复“开始实施”或调用 /zee 执行计划。`;
+					if (!isSilentSession(ctx)) ctx.ui.notify(reason, "warning");
+					return { block: true, reason };
+				}
 			}
 		}
 		return undefined;

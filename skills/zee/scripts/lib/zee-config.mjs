@@ -46,6 +46,7 @@ function parseJsonFile(filePath) {
   } catch (e) {
     return { ok: false, code: "CONFIG_UNREADABLE", error: e.message, configPath: filePath };
   }
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
   try {
     return { ok: true, value: JSON.parse(text), configPath: filePath };
   } catch (e) {
@@ -111,39 +112,57 @@ export function readProjectConfig(filePath) {
 }
 
 /**
- * 守卫用：按 mtime、size 缓存；读取失败或内容不是对象时缓存 null；文件消失或不是普通文件时删除缓存项。
- * 缓存命中不调整顺序，满 128 条时淘汰最早插入的一条。
+ * 守卫用：区分文件缺失、读取成功与配置损坏（非普通文件、不可读、JSON 损坏、顶层非对象）。
+ * 按 mtime、size 缓存；文件缺失或不是普通文件时清理对应缓存项；满 128 条时淘汰最早插入的一条。
  * @param {unknown} projFile
- * @returns {Record<string, any> | null}
+ * @returns {{ status: "missing", config: null, configPath: string } | { status: "ok", config: Record<string, any>, configPath: string } | { status: "invalid", config: null, code: ConfigErrorCode, error?: string, configPath: string }}
  */
-export function readProjectConfigCached(projFile) {
-  if (!projFile || typeof projFile !== "string") return null;
+export function readProjectConfigStateCached(projFile) {
+  if (!projFile || typeof projFile !== "string") {
+    return { status: "missing", config: null, configPath: "" };
+  }
   const resolved = path.resolve(projFile);
   let stat;
   try {
     stat = fs.statSync(resolved);
-  } catch {
+  } catch (e) {
     projectConfigCache.delete(resolved);
-    return null;
+    if (e && (e.code === "ENOENT" || e.code === "ENOTDIR")) {
+      return { status: "missing", config: null, configPath: resolved };
+    }
+    return { status: "invalid", config: null, code: "CONFIG_UNREADABLE", error: e?.message, configPath: resolved };
   }
   if (!stat.isFile()) {
     projectConfigCache.delete(resolved);
-    return null;
+    return { status: "invalid", config: null, code: "CONFIG_NOT_FILE", configPath: resolved };
   }
   const cached = projectConfigCache.get(resolved);
   if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-    return cached.config;
+    return cached.state;
   }
   const loaded = requireObject(parseJsonFile(resolved));
-  const parsed = loaded.ok ? loaded.value : null;
+  const state = loaded.ok
+    ? { status: "ok", config: loaded.value, configPath: resolved }
+    : { status: "invalid", config: null, code: loaded.code, error: loaded.error, configPath: resolved };
   if (projectConfigCache.has(resolved)) {
     projectConfigCache.delete(resolved);
   } else if (projectConfigCache.size >= PROJECT_CONFIG_CACHE_MAX) {
     const oldestKey = projectConfigCache.keys().next().value;
     if (oldestKey !== undefined) projectConfigCache.delete(oldestKey);
   }
-  projectConfigCache.set(resolved, { mtimeMs: stat.mtimeMs, size: stat.size, config: parsed });
-  return parsed;
+  projectConfigCache.set(resolved, { mtimeMs: stat.mtimeMs, size: stat.size, state });
+  return state;
+}
+
+/**
+ * 守卫用：按 mtime、size 缓存；读取失败或内容不是对象时缓存 null；文件消失或不是普通文件时删除缓存项。
+ * 缓存命中不调整顺序，满 128 条时淘汰最早插入的一条。
+ * @param {unknown} projFile
+ * @returns {Record<string, any> | null}
+ */
+export function readProjectConfigCached(projFile) {
+  const state = readProjectConfigStateCached(projFile);
+  return state.status === "ok" ? state.config : null;
 }
 
 export function clearProjectConfigCache() {

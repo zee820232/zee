@@ -15,11 +15,13 @@ import {
   evaluateNightContinuation,
   extractModelFamily,
   getAllNestedCommands,
+  getInvalidProjectConfigWarning,
   getRunsRoot,
   isAllowedZeeTmpPath,
   isProtectedGateOrRiskPath,
   isReadOnlyRoleWriteAllowed,
   isWriteAllowedUnderGate,
+  normalizeCutoffRatio,
   readProjectConfigCached,
   resolveDefaultMaxDelegates,
   stripHeredocBodies,
@@ -1251,6 +1253,95 @@ test("项目配置：zee.project.json 缺失、损坏、类型异常时 denyComm
     const reread = readProjectConfigCached(lruFiles[0]);
     assert.deepEqual(reread, { i: 0 });
     assert.notEqual(reread, first[0], "第 129 条淘汰最早插入的一条（命中缓存不调整顺序），重新读盘");
+  } finally {
+    clearGuardCaches();
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test("项目配置损坏时 fail-closed 拦截、主会话告警、UTF-8 BOM 读取与 cutoffRatio 统一边界", () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "zee-proj-failclosed-"));
+  try {
+    const mkRepo = (name, body, asDir = false) => {
+      const dir = path.join(parent, name);
+      fs.mkdirSync(path.join(dir, ".agents"), { recursive: true });
+      fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+      fs.writeFileSync(path.join(dir, "src", "app.js"), "console.log(1);\n", "utf8");
+      const cfgPath = path.join(dir, ".agents", "zee.project.json");
+      if (asDir) fs.mkdirSync(cfgPath);
+      else if (body !== null) fs.writeFileSync(cfgPath, body, "utf8");
+      return dir;
+    };
+
+    clearGuardCaches();
+
+    // 1. 损坏、非对象、非普通文件、字段类型错：子代理 failClosedOnInvalidConfig=true 硬拦截，主会话 getInvalidProjectConfigWarning 告警
+    const badCases = [
+      ["brokenJson", "{"],
+      ["emptyFile", ""],
+      ["nullRoot", "null"],
+      ["arrayRoot", "[]"],
+      ["riskPathsString", JSON.stringify({ riskPaths: "secret/**" })],
+      ["denyCommandsString", JSON.stringify({ denyCommands: "npm publish" })],
+      ["dirConfig", null, true],
+    ];
+    for (const [name, body, asDir] of badCases) {
+      const repo = mkRepo(name, body, Boolean(asDir));
+      const target = path.join(repo, "src", "app.js");
+      const hit = isProtectedGateOrRiskPath(target, repo, { failClosedOnInvalidConfig: true });
+      assert.equal(hit?.protected, true, `${name}: riskPath 应 fail-closed 拦截`);
+      assert.equal(hit?.ruleId, "gate:project-policy-invalid", `${name}: ruleId`);
+      const deny = checkProjectDenyCommands("echo ok", repo, { failClosedOnInvalidConfig: true });
+      assert.ok(deny && deny.includes(".agents/zee.project.json"), `${name}: denyCommands 应 fail-closed 拦截`);
+      const warn = getInvalidProjectConfigWarning(repo);
+      assert.ok(warn && warn.includes("[zee 配置告警]"), `${name}: 应产生配置告警`);
+    }
+
+    // 2. 缺失或合法配置（含 UTF-8 BOM）：不误拦普通路径和普通命令，且 BOM 配置规则生效
+    const missingRepo = mkRepo("missing", null);
+    assert.equal(isProtectedGateOrRiskPath(path.join(missingRepo, "src", "app.js"), missingRepo, { failClosedOnInvalidConfig: true }), null);
+    assert.equal(checkProjectDenyCommands("echo ok", missingRepo, { failClosedOnInvalidConfig: true }), null);
+    assert.equal(getInvalidProjectConfigWarning(missingRepo), null);
+
+    const bomRepo = mkRepo(
+      "bomValid",
+      `\uFEFF${JSON.stringify({ denyCommands: ["npm publish"], riskPaths: ["secret/**"] })}`,
+    );
+    fs.mkdirSync(path.join(bomRepo, "secret"), { recursive: true });
+    fs.writeFileSync(path.join(bomRepo, "secret", "key.txt"), "k", "utf8");
+    assert.equal(getInvalidProjectConfigWarning(bomRepo), null);
+    assert.equal(isProtectedGateOrRiskPath(path.join(bomRepo, "src", "app.js"), bomRepo, { failClosedOnInvalidConfig: true }), null);
+    assert.equal(
+      isProtectedGateOrRiskPath(path.join(bomRepo, "secret", "key.txt"), bomRepo, { failClosedOnInvalidConfig: true })?.ruleId,
+      "riskPath:secret/**",
+    );
+    assert.match(checkProjectDenyCommands("npm publish", bomRepo, { failClosedOnInvalidConfig: true }) || "", /denyCommands/);
+
+    // 3. cutoffRatio 统一边界：非正数与非法值回退 0.7，正数钳制在 0.5..0.95
+    assert.equal(normalizeCutoffRatio(undefined), 0.7);
+    assert.equal(normalizeCutoffRatio(0), 0.7);
+    assert.equal(normalizeCutoffRatio(-0.2), 0.7);
+    assert.equal(normalizeCutoffRatio("bad"), 0.7);
+    assert.equal(normalizeCutoffRatio(0.3), 0.5);
+    assert.equal(normalizeCutoffRatio(0.8), 0.8);
+    assert.equal(normalizeCutoffRatio(0.99), 0.95);
+
+    const now = Date.now();
+    const gateLow = checkBudgetGate(null, {
+      now,
+      state: { createdAt: new Date(now).toISOString(), delegatesDispatched: 4, budget: { maxDelegates: 10, cutoffRatio: 0.3 } },
+    });
+    assert.equal(gateLow.metrics.cutoffRatio, 0.5);
+    assert.equal(gateLow.metrics.cutoffAt, 5);
+    assert.equal(gateLow.warning, false);
+
+    const gateNeg = checkBudgetGate(null, {
+      now,
+      state: { createdAt: new Date(now).toISOString(), delegatesDispatched: 6, budget: { maxDelegates: 10, cutoffRatio: -0.2 } },
+    });
+    assert.equal(gateNeg.metrics.cutoffRatio, 0.7);
+    assert.equal(gateNeg.metrics.cutoffAt, 7);
+    assert.equal(gateNeg.warning, false);
   } finally {
     clearGuardCaches();
     fs.rmSync(parent, { recursive: true, force: true });

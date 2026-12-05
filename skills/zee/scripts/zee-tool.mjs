@@ -32,6 +32,7 @@ import {
   assembleRoleBrief,
   checkBudgetGate,
   extractModelFamily,
+  getInvalidProjectConfigWarning,
   getRunsRoot,
   isAllowedZeeTmpPath,
   isProtectedGateOrRiskPath,
@@ -3974,15 +3975,14 @@ function detectProjectProfile(targetRepo, verifyCtlPath, verifySkillPath) {
   let configuredTrust = null;
   const projectConfig = readProjectConfig(path.join(targetRepo, ".agents", "zee.project.json"));
   if (projectConfig.ok) {
-    // trustLevel 是极深的嵌套数组时 String() 会报 RangeError，按未配置处理
-    try {
-      const pcfg = projectConfig.value;
-      hasDenyCommands = Array.isArray(pcfg.denyCommands) && pcfg.denyCommands.length > 0;
-      const rawTrust = String(pcfg.trustLevel || "").trim().toUpperCase();
+    const pcfg = projectConfig.value;
+    hasDenyCommands = Array.isArray(pcfg.denyCommands) && pcfg.denyCommands.length > 0;
+    if (typeof pcfg.trustLevel === "string") {
+      const rawTrust = pcfg.trustLevel.trim().toUpperCase();
       if (rawTrust === "T1" || rawTrust === "T2" || rawTrust === "T3") {
         configuredTrust = rawTrust;
       }
-    } catch {}
+    }
   }
 
   const hasVerify = Boolean(verifyCtlPath || verifySkillPath);
@@ -4181,55 +4181,77 @@ function cmdDoctor(args) {
   } else {
     try {
       cfg = loadedConfig.value;
-      configuredHarnesses = listConfiguredHarnesses(cfg);
-      const activeKeys = new Set(getHarnessKeys(activeHarness));
-      const hasHarnessesSlots = Boolean(
-        cfg.harnesses &&
-          typeof cfg.harnesses === "object" &&
-          Object.values(cfg.harnesses).some((h) => h && typeof h === "object" && h.slots && typeof h.slots === "object"),
-      );
-      if (hasHarnessesSlots) {
-        for (const [hKey, hCfg] of Object.entries(cfg.harnesses)) {
-          if (!hCfg || typeof hCfg !== "object" || !hCfg.slots || typeof hCfg.slots !== "object") continue;
-          const allowSingle = Boolean(hCfg.singleFamily) || hKey === "agy" || hKey === "antigravity";
-          const isActiveTarget = activeKeys.has(hKey) || activeHarness === "local";
-          validateSlotTable(hCfg.slots, `harnesses.${hKey}.slots`, allowSingle, errors, warnings, isActiveTarget);
-        }
-      }
-      if (cfg.slots && typeof cfg.slots === "object") {
-        validateSlotTable(cfg.slots, "slots", Boolean(cfg.singleFamily), errors, warnings, !hasHarnessesSlots || activeHarness === "local");
-      }
-      if (!hasHarnessesSlots && !(cfg.slots && typeof cfg.slots === "object")) {
-        if (cfg.roles && typeof cfg.roles === "object") {
-          warnings.push("当前为 legacy v2 roles 配置，建议升级为按宿主隔离的 3 槽位 schema v3 (harnesses.<h>.slots)");
-        } else {
-          errors.push("zee-config.json 缺少 harnesses / slots (v3) 或 roles (v2)");
-        }
-      }
+      if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) {
+        errors.push("配置文件字段类型错误: 顶层配置必须为 JSON 对象");
+      } else {
+        const hasHarnessesField = cfg.harnesses !== undefined;
+        const hasSlotsField = cfg.slots !== undefined;
+        const hasRolesField = cfg.roles !== undefined;
+        const harnessesValid = !hasHarnessesField || (Boolean(cfg.harnesses) && typeof cfg.harnesses === "object" && !Array.isArray(cfg.harnesses));
+        const slotsValid = !hasSlotsField || (Boolean(cfg.slots) && typeof cfg.slots === "object" && !Array.isArray(cfg.slots));
+        const rolesValid = !hasRolesField || (Boolean(cfg.roles) && typeof cfg.roles === "object" && !Array.isArray(cfg.roles));
+        if (!harnessesValid) errors.push("配置文件字段类型错误: harnesses 必须为 JSON 对象");
+        if (!slotsValid) errors.push("配置文件字段类型错误: slots 必须为 JSON 对象");
+        if (!rolesValid) errors.push("配置文件字段类型错误: roles 必须为 JSON 对象");
 
-      const hs = getHarnessSection(cfg, activeHarness);
-      activeHarnessConfigured = Boolean(hs?.section?.slots && typeof hs.section.slots === "object" && Object.keys(hs.section.slots).length > 0);
-      if (!activeHarnessConfigured && cfg.slots && typeof cfg.slots === "object") {
-        const hKeys = getHarnessKeys(activeHarness);
-        const slotEntries = ["fast", "workhorse", "adversary"].map((k) => cfg.slots[k]).filter(Boolean);
-        if (slotEntries.length > 0) {
-          activeHarnessConfigured = slotEntries.every((s) => {
-            const pref = s?.prefer || s;
-            if (specHasExplicitBindings(pref)) return hKeys.some((k) => Boolean(pref.bindings[k]));
-            return Boolean(pref?.modelHint || pref?.model || pref?.providerInstanceId);
-          });
-        }
-      }
-      if (!activeHarnessConfigured && cfg.roles && typeof cfg.roles === "object") {
-        activeHarnessConfigured = true;
-      }
-      if (!activeHarnessConfigured) {
-        warnings.push(
-          `当前宿主 (${activeHarness}) 尚未配置专属模型槽位（已有宿主：${configuredHarnesses.join(", ") || "无"}），可直接单兵开箱运行或按需跑 /zee-setup。`,
+        configuredHarnesses = harnessesValid && slotsValid ? listConfiguredHarnesses(cfg) : [];
+        const activeKeys = new Set(getHarnessKeys(activeHarness));
+        const hasHarnessesSlots = Boolean(
+          harnessesValid &&
+            cfg.harnesses &&
+            Object.values(cfg.harnesses).some((h) => h && typeof h === "object" && !Array.isArray(h) && h.slots && typeof h.slots === "object" && !Array.isArray(h.slots)),
         );
+        if (harnessesValid && cfg.harnesses) {
+          for (const [hKey, hCfg] of Object.entries(cfg.harnesses)) {
+            if (!hCfg || typeof hCfg !== "object" || Array.isArray(hCfg)) {
+              errors.push(`配置文件字段类型错误: harnesses.${hKey} 必须为 JSON 对象`);
+              continue;
+            }
+            if (hCfg.slots !== undefined && (!hCfg.slots || typeof hCfg.slots !== "object" || Array.isArray(hCfg.slots))) {
+              errors.push(`配置文件字段类型错误: harnesses.${hKey}.slots 必须为 JSON 对象`);
+              continue;
+            }
+            if (!hCfg.slots) continue;
+            const allowSingle = Boolean(hCfg.singleFamily) || hKey === "agy" || hKey === "antigravity";
+            const isActiveTarget = activeKeys.has(hKey) || activeHarness === "local";
+            validateSlotTable(hCfg.slots, `harnesses.${hKey}.slots`, allowSingle, errors, warnings, isActiveTarget);
+          }
+        }
+        if (slotsValid && cfg.slots) {
+          validateSlotTable(cfg.slots, "slots", Boolean(cfg.singleFamily), errors, warnings, !hasHarnessesSlots || activeHarness === "local");
+        }
+        if (harnessesValid && slotsValid && rolesValid && !hasHarnessesSlots && !cfg.slots) {
+          if (cfg.roles) {
+            warnings.push("当前为 legacy v2 roles 配置，建议升级为按宿主隔离的 3 槽位 schema v3 (harnesses.<h>.slots)");
+          } else {
+            errors.push("zee-config.json 缺少 harnesses / slots (v3) 或 roles (v2)");
+          }
+        }
+
+        const hs = harnessesValid ? getHarnessSection(cfg, activeHarness) : null;
+        activeHarnessConfigured = Boolean(hs?.section?.slots && typeof hs.section.slots === "object" && !Array.isArray(hs.section.slots) && Object.keys(hs.section.slots).length > 0);
+        if (!activeHarnessConfigured && slotsValid && cfg.slots) {
+          const hKeys = getHarnessKeys(activeHarness);
+          const slotEntries = ["fast", "workhorse", "adversary"].map((k) => cfg.slots[k]).filter(Boolean);
+          if (slotEntries.length > 0) {
+            activeHarnessConfigured = slotEntries.every((s) => {
+              const pref = s?.prefer || s;
+              if (specHasExplicitBindings(pref)) return hKeys.some((k) => Boolean(pref.bindings[k]));
+              return Boolean(pref?.modelHint || pref?.model || pref?.providerInstanceId);
+            });
+          }
+        }
+        if (!activeHarnessConfigured && rolesValid && cfg.roles) {
+          activeHarnessConfigured = true;
+        }
+        if (!activeHarnessConfigured) {
+          warnings.push(
+            `当前宿主 (${activeHarness}) 尚未配置专属模型槽位（已有宿主：${configuredHarnesses.join(", ") || "无"}），可直接单兵开箱运行或按需跑 /zee-setup。`,
+          );
+        }
       }
     } catch (e) {
-      errors.push(`配置文件解析失败: ${e.message}`);
+      errors.push(`配置文件字段类型错误: ${e.message}`);
     }
   }
 
@@ -4276,6 +4298,8 @@ function cmdDoctor(args) {
         }
       }
       const projectJson = fs.existsSync(path.join(targetRepo, ".agents", "zee.project.json"));
+      const projectConfigWarn = getInvalidProjectConfigWarning(targetRepo);
+      if (projectConfigWarn) warnings.push(projectConfigWarn);
       projectProfile = detectProjectProfile(targetRepo, verifyCtlPath, verifySkill);
       if (!projectProfile.isGitRepo) {
         warnings.push("目标目录尚非 Git 仓库，0→1 自动驾驶请使用 init-run --ensure-git 自动初始化基线。");

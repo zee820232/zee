@@ -359,9 +359,11 @@ function collectBashWriteTargets(command: string, cwd: string): { raw: string; a
 export function detectProtectedPathBashWrite(
 	command: string,
 	cwd: string,
-): { protected: true; ruleId: string; relPath: string } | null {
+	opts?: { failClosedOnInvalidConfig?: boolean },
+): { protected: true; ruleId: string; relPath: string; configError?: string } | null {
+	const checkOpts = { failClosedOnInvalidConfig: opts?.failClosedOnInvalidConfig ?? true };
 	for (const target of collectBashWriteTargets(command, cwd)) {
-		const hit = isProtectedGateOrRiskPath(target.abs, cwd);
+		const hit = isProtectedGateOrRiskPath(target.abs, cwd, checkOpts);
 		if (hit?.protected) return hit;
 	}
 	return null;
@@ -381,7 +383,7 @@ export default function zeeWorkerGuard(pi: ExtensionAPI) {
 
 		if (isToolCallEventType("bash", event) || isToolCallEventType("powershell", event)) {
 			const command = String((event.input as { command?: unknown } | undefined)?.command ?? "");
-			const denyReason = checkProjectDenyCommands(command, ctx.cwd);
+			const denyReason = checkProjectDenyCommands(command, ctx.cwd, { failClosedOnInvalidConfig: true });
 			if (denyReason) {
 				return { block: true, reason: `[zee-worker:${role || "worker"}] ${denyReason}` };
 			}
@@ -393,11 +395,12 @@ export default function zeeWorkerGuard(pi: ExtensionAPI) {
 				};
 			}
 			if (process.env.ZEE_WORKER === "1" && process.env.ZEE_ALLOW_GATE_BOOTSTRAP !== "1") {
-				const protectedBashHit = detectProtectedPathBashWrite(command, ctx.cwd);
+				const protectedBashHit = detectProtectedPathBashWrite(command, ctx.cwd, { failClosedOnInvalidConfig: true });
 				if (protectedBashHit?.protected) {
+					const extra = protectedBashHit.configError ? `（${protectedBashHit.configError}）` : "";
 					return {
 						block: true,
-						reason: `[zee-worker:${role || "worker"} 门禁保护] 禁止子代理通过终端命令修改受保护门禁或高危路径 "${protectedBashHit.relPath}" (${protectedBashHit.ruleId})。`,
+						reason: `[zee-worker:${role || "worker"} 门禁保护] 禁止子代理通过终端命令修改受保护门禁或高危路径 "${protectedBashHit.relPath}" (${protectedBashHit.ruleId})${extra}。`,
 					};
 				}
 			}
@@ -419,11 +422,12 @@ export default function zeeWorkerGuard(pi: ExtensionAPI) {
 		if (isToolCallEventType("write", event) || isToolCallEventType("edit", event)) {
 			const rawPath = String((event.input as { path?: unknown } | undefined)?.path ?? "");
 			if (process.env.ZEE_WORKER === "1" && process.env.ZEE_ALLOW_GATE_BOOTSTRAP !== "1") {
-				const protectedHit = isProtectedGateOrRiskPath(rawPath, ctx.cwd);
+				const protectedHit = isProtectedGateOrRiskPath(rawPath, ctx.cwd, { failClosedOnInvalidConfig: true });
 				if (protectedHit?.protected) {
+					const extra = protectedHit.configError ? `（${protectedHit.configError}）` : "";
 					return {
 						block: true,
-						reason: `[zee-worker:${role || "worker"} 门禁保护] 禁止子代理修改受保护门禁或高危路径 "${protectedHit.relPath || rawPath}" (${protectedHit.ruleId})。`,
+						reason: `[zee-worker:${role || "worker"} 门禁保护] 禁止子代理修改受保护门禁或高危路径 "${protectedHit.relPath || rawPath}" (${protectedHit.ruleId})${extra}。`,
 					};
 				}
 			}

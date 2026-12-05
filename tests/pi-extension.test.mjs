@@ -2813,3 +2813,79 @@ test("HUD 渲染特征夹具：renderZeeHud、textWidth、clipText、deriveDeleg
   }
   for (const b of fixture.budgets) assert.deepEqual(hudLib.deriveDelegateBudget(b.input), b.output, JSON.stringify(b.input));
 });
+
+test("配置损坏行为与 cutoffRatio 一致性：子代理硬拦截、主会话单次告警不阻断、负 cutoffRatio 回退 0.7", async () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "zee-pi-cfg-guard-"));
+  const busDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-pi-cutoff-"));
+  const saved = Object.fromEntries(
+    ["ZEE_WORKER", "ZEE_ROLE", "ZEE_ALLOW_GATE_BOOTSTRAP"].map((k) => [k, process.env[k]]),
+  );
+  try {
+    fs.mkdirSync(path.join(repo, ".agents"), { recursive: true });
+    fs.mkdirSync(path.join(repo, "src"), { recursive: true });
+    const appPath = path.join(repo, "src", "app.ts");
+    const cfgPath = path.join(repo, ".agents", "zee.project.json");
+    fs.writeFileSync(appPath, "export const x = 1;\n", "utf8");
+    fs.writeFileSync(cfgPath, "{broken", "utf8");
+
+    // 1. 子代理（worker-guard）：损坏配置下 write/edit/bash 一律硬拦截
+    process.env.ZEE_WORKER = "1";
+    process.env.ZEE_ROLE = "coder";
+    delete process.env.ZEE_ALLOW_GATE_BOOTSTRAP;
+    const workerMock = createMockPi({ cwd: repo });
+    zeeWorkerGuard(workerMock.pi);
+    const wWrite = await workerMock.emit("tool_call", { toolName: "write", input: { path: "src/app.ts", content: "x" } });
+    assert.equal(wWrite?.block, true, "子代理 write 遇到损坏配置应拦截");
+    assert.match(wWrite?.reason || "", /gate:project-policy-invalid/);
+    const wEdit = await workerMock.emit("tool_call", { toolName: "edit", input: { path: "src/app.ts" } });
+    assert.equal(wEdit?.block, true, "子代理 edit 遇到损坏配置应拦截");
+    const wBash = await workerMock.emit("tool_call", { toolName: "bash", input: { command: "echo hi" } });
+    assert.equal(wBash?.block, true, "子代理 bash 遇到损坏配置应拦截");
+    assert.match(wBash?.reason || "", /zee\.project\.json/);
+
+    // 2. 主会话（index.ts）：损坏配置下告警但不阻断，连续调用不重复刷屏，修复后再坏重新告警
+    delete process.env.ZEE_WORKER;
+    delete process.env.ZEE_ROLE;
+    const mainMock = createMockPi({ cwd: repo });
+    zeeExtension(mainMock.pi);
+    const mBash1 = await mainMock.emit("tool_call", { toolName: "bash", input: { command: "echo hi" } });
+    assert.equal(mBash1?.block, undefined, "主会话 bash 不应因配置损坏被阻断");
+    const mWrite1 = await mainMock.emit("tool_call", { toolName: "write", input: { path: "src/app.ts", content: "x" } });
+    assert.equal(mWrite1?.block, undefined, "主会话 write 不应因配置损坏被阻断");
+    const cfgWarns1 = mainMock.notifications.filter((n) => n.msg.includes("[zee 配置告警]"));
+    assert.equal(cfgWarns1.length, 1, "同一损坏状态只告警一次");
+
+    // 修复配置并更新 mtime/size 后告警清零，再写坏会再次告警
+    fs.writeFileSync(cfgPath, JSON.stringify({ riskPaths: ["secret/**"] }), "utf8");
+    const mBashOk = await mainMock.emit("tool_call", { toolName: "bash", input: { command: "echo ok" } });
+    assert.equal(mBashOk?.block, undefined);
+    fs.writeFileSync(cfgPath, JSON.stringify({ riskPaths: "secret/**" }), "utf8");
+    await mainMock.emit("tool_call", { toolName: "write", input: { path: "src/app.ts", content: "y" } });
+    const cfgWarns2 = mainMock.notifications.filter((n) => n.msg.includes("[zee 配置告警]"));
+    assert.equal(cfgWarns2.length, 2, "配置修复后再损坏应再次告警");
+
+    // 3. Pi recordSubagentBudgetAndCutoff 与 deriveDelegateBudget 统一 cutoffRatio（负数回退 0.7，0.3 钳到 0.5）
+    fs.writeFileSync(
+      path.join(busDir, "state.json"),
+      JSON.stringify({ mode: "standard", delegatesDispatched: 0, budget: { maxDelegates: 10, cutoffRatio: -0.2 } }),
+      "utf8",
+    );
+    const negTick = recordSubagentBudgetAndCutoff(busDir, false, "d-neg");
+    assert.equal(negTick?.cutoffAt, 7, "负 cutoffRatio 应回退 0.7");
+    assert.equal(hudLib.deriveDelegateBudget({ budget: { maxDelegates: 10, cutoffRatio: -0.2 } }).cutoffAt, 7);
+
+    fs.writeFileSync(
+      path.join(busDir, "state.json"),
+      JSON.stringify({ mode: "standard", delegatesDispatched: 0, budget: { maxDelegates: 10, cutoffRatio: 0.3 } }),
+      "utf8",
+    );
+    const lowTick = recordSubagentBudgetAndCutoff(busDir, false, "d-low");
+    assert.equal(lowTick?.cutoffAt, 5, "低 cutoffRatio 0.3 应钳制到 0.5");
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(busDir, { recursive: true, force: true });
+  }
+});

@@ -6,7 +6,7 @@
  * 宽度计算、单元状态分类、进度格数与预算截断线也供 Pi HUD（pi-extension/hud.ts 经 lib-bridge）复用。
  */
 
-import { resolveDefaultMaxDelegates } from "./guard-core.mjs";
+import { normalizeCutoffRatio, resolveDefaultMaxDelegates } from "./guard-core.mjs";
 
 const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 
@@ -82,11 +82,11 @@ function progressBar(done, total, cells = 10) {
   return "▰".repeat(filled) + "▱".repeat(Math.max(0, cells - filled));
 }
 
-/** 派发上限与截断线：maxDelegates 缺省按 mode 取默认值，cutoffRatio 限制在 0.5..0.95，缺省 0.7 */
+/** 派发上限与截断线：maxDelegates 缺省按 mode 取默认值，cutoffRatio 统一由 normalizeCutoffRatio 限制在 0.5..0.95，缺省 0.7 */
 export function deriveDelegateBudget(st) {
   const budget = st && typeof st.budget === "object" && st.budget ? st.budget : {};
   const maxDelegates = Math.max(1, Number(budget.maxDelegates ?? budget.maxSubagents) || resolveDefaultMaxDelegates(String(st?.mode || "")));
-  const cutoffRatio = Math.min(0.95, Math.max(0.5, Number(budget.cutoffRatio) || 0.7));
+  const cutoffRatio = normalizeCutoffRatio(budget.cutoffRatio);
   return { maxDelegates, cutoffAt: Math.max(1, Math.ceil(maxDelegates * cutoffRatio)) };
 }
 

@@ -91,10 +91,12 @@ export const {
 	evaluateDestructiveCommand,
 	evaluateNightContinuation,
 	extractModelFamily,
+	getInvalidProjectConfigWarning,
 	isProtectedGateOrRiskPath,
 	isReadOnlyRoleWriteAllowed,
 	isWithinDir,
 	isWriteAllowedUnderGate,
+	normalizeCutoffRatio,
 	verifyWorkerReceipt,
 } = guardCoreMod;
 

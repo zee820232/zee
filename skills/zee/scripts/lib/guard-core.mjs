@@ -31,7 +31,7 @@ import {
   stripLeadingEnvAssignments,
   tokenizeShell,
 } from "./shell-parse.mjs";
-import { clearProjectConfigCache, readProjectConfigCached } from "./zee-config.mjs";
+import { clearProjectConfigCache, readProjectConfigCached, readProjectConfigStateCached } from "./zee-config.mjs";
 import {
   appendBusEvent,
   redactSensitiveText,
@@ -67,7 +67,77 @@ export function resolveDefaultMaxDelegates(mode) {
 }
 
 // 项目配置的读取与缓存在 zee-config.mjs；这里继续导出，已有调用方（测试）不用改
-export { readProjectConfigCached };
+export { readProjectConfigCached, readProjectConfigStateCached };
+
+function formatInvalidProjectConfigReason(configPath, code, error) {
+  const detail =
+    code === "CONFIG_NOT_FILE"
+      ? "目标不是普通文件"
+      : code === "CONFIG_NOT_OBJECT"
+        ? "顶层必须是 JSON 对象"
+        : code === "CONFIG_INVALID_SCHEMA"
+          ? error || "字段类型错误"
+          : error || code || "解析失败";
+  return `.agents/zee.project.json 配置无效 (${configPath}: ${detail})`;
+}
+
+function inspectProjectConfigsForCwd(cwd) {
+  const effectiveCwd = cwd || process.cwd();
+  const repoRoot = resolveGitRoot(effectiveCwd) || resolveRealPath(effectiveCwd);
+  const candidates = [
+    path.join(path.resolve(effectiveCwd), ".agents", "zee.project.json"),
+    path.join(repoRoot, ".agents", "zee.project.json"),
+  ];
+  const seen = new Set();
+  const validConfigs = [];
+  for (const projFile of candidates) {
+    const resolvedProj = path.resolve(projFile);
+    if (seen.has(resolvedProj)) continue;
+    seen.add(resolvedProj);
+    const state = readProjectConfigStateCached(resolvedProj);
+    if (state.status === "missing") continue;
+    if (state.status === "invalid") {
+      return {
+        invalid: true,
+        configPath: state.configPath,
+        code: state.code,
+        error: state.error,
+        reason: formatInvalidProjectConfigReason(state.configPath, state.code, state.error),
+        configs: [],
+      };
+    }
+    const cfg = state.config;
+    if (cfg.denyCommands !== undefined && !Array.isArray(cfg.denyCommands)) {
+      return {
+        invalid: true,
+        configPath: state.configPath,
+        code: "CONFIG_INVALID_SCHEMA",
+        error: "denyCommands 必须为字符串数组",
+        reason: formatInvalidProjectConfigReason(state.configPath, "CONFIG_INVALID_SCHEMA", "denyCommands 必须为字符串数组"),
+        configs: [],
+      };
+    }
+    if (cfg.riskPaths !== undefined && !Array.isArray(cfg.riskPaths)) {
+      return {
+        invalid: true,
+        configPath: state.configPath,
+        code: "CONFIG_INVALID_SCHEMA",
+        error: "riskPaths 必须为字符串数组",
+        reason: formatInvalidProjectConfigReason(state.configPath, "CONFIG_INVALID_SCHEMA", "riskPaths 必须为字符串数组"),
+        configs: [],
+      };
+    }
+    validConfigs.push(cfg);
+  }
+  return { invalid: false, configPath: "", code: "", error: "", reason: "", configs: validConfigs };
+}
+
+export function getInvalidProjectConfigWarning(cwd) {
+  if (!cwd) return null;
+  const inspected = inspectProjectConfigsForCwd(cwd);
+  if (!inspected.invalid) return null;
+  return `[zee 配置告警] ${inspected.reason}；受保护路径与 denyCommands 规则无法校验，请尽快修复（子代理已默认拦截）。`;
+}
 
 export function clearGuardCaches() {
   clearProjectConfigCache();
@@ -246,7 +316,7 @@ function globRiskPatternToRegex(pattern) {
   return new RegExp(reStr, process.platform === "win32" ? "i" : "");
 }
 
-export function isProtectedGateOrRiskPath(rawPath, cwd) {
+export function isProtectedGateOrRiskPath(rawPath, cwd, opts = {}) {
   if (!rawPath || typeof rawPath !== "string" || !rawPath.trim()) return null;
   const effectiveCwd = cwd || process.cwd();
   const repoRoot = resolveGitRoot(effectiveCwd) || resolveRealPath(effectiveCwd);
@@ -298,17 +368,19 @@ export function isProtectedGateOrRiskPath(rawPath, cwd) {
   }
 
   // 2. 动态项目级 .agents/zee.project.json#riskPaths[]
-  const projCandidates = [
-    path.join(repoRoot, ".agents", "zee.project.json"),
-    path.join(path.resolve(effectiveCwd), ".agents", "zee.project.json"),
-  ];
-  const seenProjFiles = new Set();
-  for (const projFile of projCandidates) {
-    const resolvedProj = path.resolve(projFile);
-    if (seenProjFiles.has(resolvedProj)) continue;
-    seenProjFiles.add(resolvedProj);
-    const cfg = readProjectConfigCached(resolvedProj);
-    if (!cfg) continue;
+  const inspected = inspectProjectConfigsForCwd(effectiveCwd);
+  if (inspected.invalid) {
+    if (opts?.failClosedOnInvalidConfig) {
+      return {
+        protected: true,
+        ruleId: "gate:project-policy-invalid",
+        relPath,
+        configError: inspected.reason,
+      };
+    }
+    return null;
+  }
+  for (const cfg of inspected.configs) {
     const riskPaths = Array.isArray(cfg.riskPaths) ? cfg.riskPaths : [];
     for (const rawEntry of riskPaths) {
       if (typeof rawEntry !== "string") continue;
@@ -333,7 +405,6 @@ export function isProtectedGateOrRiskPath(rawPath, cwd) {
         return { protected: true, ruleId: `riskPath:${cleanRaw}`, relPath };
       }
     }
-    break;
   }
 
   return null;
@@ -788,16 +859,19 @@ function matchesDenyEntry(segment, rawEntry) {
   return false;
 }
 
-export function checkProjectDenyCommands(command, cwd) {
+export function checkProjectDenyCommands(command, cwd, opts = {}) {
   if (!command || !cwd) return null;
-  const repoRoot = resolveGitRoot(cwd) || path.resolve(cwd);
-  const cwdProjFile = path.join(path.resolve(cwd), ".agents", "zee.project.json");
-  const rootProjFile = path.join(repoRoot, ".agents", "zee.project.json");
-  const cfg =
-    readProjectConfigCached(cwdProjFile) ||
-    (rootProjFile !== cwdProjFile ? readProjectConfigCached(rootProjFile) : null);
-  if (!cfg) return null;
-  const denies = Array.isArray(cfg.denyCommands) ? cfg.denyCommands : [];
+  const inspected = inspectProjectConfigsForCwd(cwd);
+  if (inspected.invalid) {
+    if (opts?.failClosedOnInvalidConfig) {
+      return `${inspected.reason}，无法校验 denyCommands，已硬拦截子代理终端命令。`;
+    }
+    return null;
+  }
+  const denies = [];
+  for (const cfg of inspected.configs) {
+    if (Array.isArray(cfg.denyCommands)) denies.push(...cfg.denyCommands);
+  }
   if (denies.length === 0) return null;
 
   const allCmds = getAllNestedCommands(String(command || ""), 5);
@@ -893,6 +967,13 @@ export function enforcePiRoleTools(role, requestedTools) {
   return base;
 }
 
+/** 统一预算截断比例：非正数或非法值回退 0.7，其余钳制在 0.5..0.95 */
+export function normalizeCutoffRatio(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return 0.7;
+  return Math.min(0.95, Math.max(0.5, n));
+}
+
 export function checkBudgetGate(busDir, opts = {}) {
   const now = Number(opts?.now) || Date.now();
   let st = opts?.state && typeof opts.state === "object" ? opts.state : null;
@@ -909,8 +990,7 @@ export function checkBudgetGate(busDir, opts = {}) {
   const maxCostUsd = Number.isFinite(Number(rawMaxCost)) && Number(rawMaxCost) > 0 ? Number(rawMaxCost) : null;
   const rawMaxDur = opts?.maxDurationMinutes ?? stBudget.maxDurationMinutes;
   const maxDurationMinutes = Number.isFinite(Number(rawMaxDur)) && Number(rawMaxDur) > 0 ? Number(rawMaxDur) : null;
-  const rawCutoff = Number(opts?.cutoffRatio ?? stBudget.cutoffRatio);
-  const cutoffRatio = Number.isFinite(rawCutoff) && rawCutoff > 0 && rawCutoff <= 1 ? rawCutoff : 0.7;
+  const cutoffRatio = normalizeCutoffRatio(opts?.cutoffRatio ?? stBudget.cutoffRatio);
   const cutoffAt = Math.max(1, Math.ceil(maxDelegates * cutoffRatio));
 
   const delegatesDispatched = Math.max(0, Number(st?.delegatesDispatched) || 0);

@@ -1928,15 +1928,88 @@ test("配置读取：zee-config.json 缺失、损坏、类型异常与 zee.proje
     assert.equal(r.drBroken.json.configExists, false);
     assert.deepEqual(r.drBroken.json.errors, [`配置文件解析失败: ${parseMsg("{")}`]);
     assert.equal(r.drNull.code, 1);
-    assert.ok(r.drNull.json.errors.length > 0);
+    assert.ok(r.drNull.json.errors.some((e) => e.includes("配置文件字段类型错误")), r.drNull.json.errors.join("\n"));
+    assert.ok(!r.drNull.json.errors.some((e) => e.includes("配置文件解析失败")), r.drNull.json.errors.join("\n"));
     assert.equal(r.drArray.code, 1);
     assert.equal(r.drArray.json.configExists, true);
-    assert.ok(r.drArray.json.errors.includes("zee-config.json 缺少 harnesses / slots (v3) 或 roles (v2)"), r.drArray.json.errors.join("\n"));
+    assert.ok(r.drArray.json.errors.some((e) => e.includes("配置文件字段类型错误")), r.drArray.json.errors.join("\n"));
+    assert.ok(!r.drArray.json.errors.some((e) => e.includes("配置文件解析失败")), r.drArray.json.errors.join("\n"));
 
     for (const name of ["none", "dir", "broken", "array"]) {
       assert.equal(r[`proj_${name}`].json.projectProfile.configuredTrust, null, name);
     }
+    for (const name of ["dir", "broken", "array"]) {
+      assert.ok(
+        r[`proj_${name}`].json.warnings.some((w) => w.includes("[zee 配置告警]")),
+        `${name}: 损坏的 zee.project.json 应在 doctor warnings 中告警`,
+      );
+    }
     assert.equal(r.proj_valid.json.projectProfile.configuredTrust, "T3");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("配置边界回归：UTF-8 BOM 读取、doctor 区分字段类型错误与 trustLevel 非字符串拒绝", async () => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "zee-cfg-p2-")));
+  try {
+    const slot = (family, model, effort = "medium") => ({ prefer: { family, providerInstanceId: "magpie", model, effort } });
+    const validCfg = {
+      version: 3,
+      harnesses: {
+        pi: {
+          slots: {
+            fast: slot("gemini", "auto/gemini-4-hydrogen"),
+            workhorse: slot("openai", "auto/gpt-6.2-astra"),
+            adversary: slot("claude", "magpie-2/vm/claude-sonnet-5-5", "high"),
+          },
+        },
+      },
+    };
+    const bomCfgPath = path.join(tmp, "bom-config.json");
+    fs.writeFileSync(bomCfgPath, `\uFEFF${JSON.stringify(validCfg)}`, "utf8");
+
+    const badHarnessesPath = path.join(tmp, "bad-harnesses.json");
+    fs.writeFileSync(badHarnessesPath, JSON.stringify({ version: 3, harnesses: "pi" }), "utf8");
+
+    const badSlotsPath = path.join(tmp, "bad-slots.json");
+    fs.writeFileSync(badSlotsPath, JSON.stringify({ version: 3, harnesses: { pi: { slots: "bad" } } }), "utf8");
+
+    const bomRepo = path.join(tmp, "bom-repo");
+    fs.mkdirSync(path.join(bomRepo, ".agents"), { recursive: true });
+    fs.writeFileSync(
+      path.join(bomRepo, ".agents", "zee.project.json"),
+      `\uFEFF${JSON.stringify({ trustLevel: "T3", denyCommands: ["npm publish"] })}`,
+      "utf8",
+    );
+
+    const arrTrustRepo = path.join(tmp, "arr-trust-repo");
+    fs.mkdirSync(path.join(arrTrustRepo, ".agents"), { recursive: true });
+    fs.writeFileSync(
+      path.join(arrTrustRepo, ".agents", "zee.project.json"),
+      JSON.stringify({ trustLevel: ["t3"], denyCommands: ["npm publish"] }),
+      "utf8",
+    );
+
+    const rmBom = await runTool(["resolve-model", "--harness", "pi", "--role", "coder", "--config", bomCfgPath]);
+    assert.equal(rmBom.status, 0);
+    assert.equal(JSON.parse(rmBom.stdout).resolved.subagentArgs.model, "auto/gpt-6.2-astra");
+
+    const drBom = await runTool(["doctor", "--harness", "pi", "--config", bomCfgPath, "--repo", bomRepo]);
+    assert.equal(drBom.status, 0);
+    assert.equal(JSON.parse(drBom.stdout).projectProfile.configuredTrust, "T3");
+
+    for (const [label, cfgPath] of [["harnesses", badHarnessesPath], ["slots", badSlotsPath]]) {
+      const dr = await runTool(["doctor", "--harness", "pi", "--config", cfgPath], { allowFail: true });
+      const body = JSON.parse(dr.stdout);
+      assert.equal(dr.status, 1, label);
+      assert.ok(body.errors.some((e) => e.includes("配置文件字段类型错误")), `${label}: ${body.errors.join("; ")}`);
+      assert.ok(!body.errors.some((e) => e.includes("配置文件解析失败")), `${label}: 不应误报解析失败`);
+    }
+
+    const drArrTrust = await runTool(["doctor", "--harness", "pi", "--config", bomCfgPath, "--repo", arrTrustRepo]);
+    assert.equal(drArrTrust.status, 0);
+    assert.equal(JSON.parse(drArrTrust.stdout).projectProfile.configuredTrust, null, 'trustLevel: ["t3"] 不应被当成 T3');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -1239,16 +1239,18 @@ test("项目配置：zee.project.json 缺失、损坏、类型异常时 denyComm
     clearGuardCaches();
     const lruDir = path.join(parent, "lru");
     fs.mkdirSync(lruDir);
-    const lruFiles = Array.from({ length: 130 }, (_, i) => {
+    const lruFiles = Array.from({ length: 129 }, (_, i) => {
       const f = path.join(lruDir, `${i}.json`);
       fs.writeFileSync(f, JSON.stringify({ i }), "utf8");
       return f;
     });
-    const first = lruFiles.map((f) => readProjectConfigCached(f));
+    const first = lruFiles.slice(0, 128).map((f) => readProjectConfigCached(f));
+    assert.equal(readProjectConfigCached(lruFiles[0]), first[0], "恰好 128 条时最早的一条仍在缓存中");
+    assert.deepEqual(readProjectConfigCached(lruFiles[128]), { i: 128 });
+    assert.equal(readProjectConfigCached(lruFiles[1]), first[1], "第 129 条只淘汰一条");
     const reread = readProjectConfigCached(lruFiles[0]);
     assert.deepEqual(reread, { i: 0 });
-    assert.notEqual(reread, first[0], "超过 128 条后最早的一条被淘汰，重新读盘");
-    assert.equal(readProjectConfigCached(lruFiles[129]), first[129], "最近的条目仍在缓存中");
+    assert.notEqual(reread, first[0], "第 129 条淘汰最早插入的一条（命中缓存不调整顺序），重新读盘");
   } finally {
     clearGuardCaches();
     fs.rmSync(parent, { recursive: true, force: true });

@@ -2671,3 +2671,43 @@ test("运行查找：夜间提醒、HUD、单元进度与压缩胶囊按各自�
     }
   }
 });
+
+test("shell 守卫语料：worker-guard 对固化语料的写入检测与角色拦截保持不变", async () => {
+  const fixture = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, "tests", "fixtures", "shell-guard-corpus.json"), "utf8"),
+  );
+  const { riskPaths, bash, powershell } = fixture.workerGuard;
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "zee-wg-corpus-"));
+  const saved = Object.fromEntries(
+    ["ZEE_WORKER", "ZEE_ROLE", "ZEE_ALLOW_GATE_BOOTSTRAP", "ZEE_BUS_DIR", "TMPDIR"].map((k) => [k, process.env[k]]),
+  );
+  try {
+    fs.mkdirSync(path.join(repo, ".agents"), { recursive: true });
+    fs.mkdirSync(path.join(repo, "src"), { recursive: true });
+    fs.writeFileSync(path.join(repo, ".agents", "zee.project.json"), JSON.stringify({ riskPaths }), "utf8");
+    process.env.ZEE_WORKER = "1";
+    process.env.TMPDIR = os.tmpdir();
+    delete process.env.ZEE_ALLOW_GATE_BOOTSTRAP;
+    delete process.env.ZEE_BUS_DIR;
+    for (const row of bash) {
+      assert.equal(Boolean(detectProtectedPathBashWrite(row.cmd, repo)), row.detect, `detect: ${row.cmd}`);
+    }
+    for (const role of ["coder", "reviewer"]) {
+      process.env.ZEE_ROLE = role;
+      const m = createMockPi({ cwd: repo });
+      zeeWorkerGuard(m.pi);
+      for (const [toolName, rows] of [["bash", bash], ["powershell", powershell]]) {
+        for (const row of rows) {
+          const res = await m.emit("tool_call", { toolName, input: { command: row.cmd } });
+          assert.equal(Boolean(res?.block), row[role], `${role} ${toolName}: ${row.cmd}`);
+        }
+      }
+    }
+    assert.equal(bash.length + powershell.length, 52);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

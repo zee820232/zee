@@ -58,6 +58,11 @@
   - 新旧对照：查找 122 项中 113 项一致，预算与状态写入 92 项全部一致；
   - 行为变化：`mode`/`status` 不再区分大小写；`conversationId` 不是字符串时按未绑定会话处理；`recall` 从仓库子目录调用也能找到运行，仓库键是文件时不再报 `ENOTDIR`；内容是 JSON 数组的损坏 state.json 不再被 `list-runs`/`recall` 列出。
 
+- **shell 解析只实现一次（新增 `skills/zee/scripts/lib/shell-parse.mjs`）**：
+  - 切词、分段、命令前缀剥离、切目录、命令替换与 heredoc 展开、重定向目标原先分散在 `guard-core.mjs` 与 `worker-guard.ts`（`exeBasename` 等有两份），现在原样搬到 `shell-parse.mjs`，删除检测与写入检测都只调它；`guard-core.mjs` 继续导出原有名字，调用方不用改；
+  - 语料固化为 `tests/fixtures/shell-guard-corpus.json`：删除检测 139 条、写入检测 52 条命令 × 检测/coder/reviewer 三种判定；
+  - 新旧对照：语料 0 处变化；删除检测 20000 条随机用例 0 放宽、0 抛错；写入检测 20000 轮随机用例（10 万次判定）全部一致。行为不变。
+
 ### Added — 专项技能与 HUD 扩展能力
 - 从 `cursor/plugins/pstack`（commit `4d5593e`）移植 3 个专项技能，全部只能显式调用：
   - `/zee-interrogate`：至少派出 2 个不同模型家族的 adversary，各自在 `sandbox-export --prefix probe` 只读副本里设法打破改动或设计；主会话复跑后只保留实证发现，凑不齐家族时标 `[单家族降级]`；只报告，不修复；Pi 扩展里走 review 只读锁。

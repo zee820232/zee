@@ -13,10 +13,13 @@ import { type ExtensionAPI, isToolCallEventType } from "@earendil-works/pi-codin
 import {
 	checkProjectDenyCommands,
 	evaluateDestructiveCommand,
+	exeBasename,
+	extractShellRedirectTargets,
 	getAllNestedCommands,
 	isProtectedGateOrRiskPath,
 	isReadOnlyRoleWriteAllowed,
 	isWithinDir,
+	normalizeCandidateTokenPath,
 	normalizeShellPath,
 	parseCdCommand,
 	splitShellSegments,
@@ -50,72 +53,8 @@ const PS_VALUE_PARAMS = new Set([
 	"-delimiter", "-stream", "-credential", "-variable", "-erroraction", "-ea", "-warningaction", "-wa",
 	"-outvariable", "-ov", "-errorvariable", "-ev",
 ]);
-const NULL_SINK_RE = /^(?:\/dev\/(?:null|stdin|stdout|stderr|tty|fd\/\d+)|nul|con|\$null)$/i;
 const INLINE_WRITE_RE =
 	/\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|rmSync|unlinkSync|unlink|renameSync|rename|truncateSync|truncate|write_text|write_bytes|os\.remove|os\.unlink|shutil\.(?:copy|move|rmtree)|Path\([^)]+\)\.unlink)\b|\bopen\s*\([^)]*['"][^'"]*[wax+][^'"]*['"]/i;
-
-function exeBasename(token: string): string {
-	return path.posix.basename(String(token || "").replace(/\\/g, "/")).toLowerCase().replace(/\.(?:exe|cmd|bat|ps1)$/i, "");
-}
-
-function normalizeCandidateTokenPath(raw: string): string {
-	const cleaned = String(raw || "").trim().replace(/^["']|["']$/g, "");
-	if (!cleaned || cleaned === "-" || NULL_SINK_RE.test(cleaned) || cleaned.startsWith("&")) return "";
-	return cleaned;
-}
-
-function extractShellRedirectTargets(segment: string): string[] {
-	const targets: string[] = [];
-	let quote: string | null = null;
-	let escaping = false;
-	for (let i = 0; i < segment.length; i++) {
-		const ch = segment[i];
-		if (escaping) { escaping = false; continue; }
-		if (quote === "'") { if (ch === "'") quote = null; continue; }
-		if (quote === '"') {
-			if (ch === "\\") escaping = true;
-			else if (ch === '"') quote = null;
-			continue;
-		}
-		if (ch === "\\") { escaping = true; continue; }
-		if (ch === "'" || ch === '"') { quote = ch; continue; }
-		if (ch === ">") {
-			// Skip 2>&1 / >&2 fd duplications
-			let k = i + 1;
-			if (segment[k] === ">" || segment[k] === "|") k += 1;
-			if (segment[k] === "&") {
-				const afterAmp = segment[k + 1];
-				if (afterAmp !== undefined && /[0-9-]/.test(afterAmp)) {
-					i = k + 1;
-					continue;
-				}
-				k += 1;
-			}
-			while (k < segment.length && (segment[k] === " " || segment[k] === "\t")) k += 1;
-			let tok = "";
-			let tq: string | null = null;
-			while (k < segment.length) {
-				const c = segment[k];
-				if (tq) {
-					if (c === "\\" && tq === '"' && k + 1 < segment.length) { tok += segment[k + 1]; k += 2; continue; }
-					if (c === tq) { tq = null; k += 1; continue; }
-					tok += c;
-					k += 1;
-					continue;
-				}
-				if (c === "'" || c === '"') { tq = c; k += 1; continue; }
-				if (/[\s;|&<>()]/.test(c)) break;
-				if (c === "\\" && k + 1 < segment.length) { tok += segment[k + 1]; k += 2; continue; }
-				tok += c;
-				k += 1;
-			}
-			const clean = normalizeCandidateTokenPath(tok);
-			if (clean) targets.push(clean);
-			i = Math.max(i, k - 1);
-		}
-	}
-	return targets;
-}
 
 function collectCandidateWriteTargetsFromSegment(segment: string, cwd?: string): string[] {
 	const targets: string[] = [...extractShellRedirectTargets(segment)];

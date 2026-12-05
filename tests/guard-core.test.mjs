@@ -1145,3 +1145,30 @@ test("run-store：strict 模式把运行目录读失败报出来，默认模式�
     for (const dir of [runsRoot, repo, other]) fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("shell 守卫语料：evaluateDestructiveCommand 对固化语料的判定保持不变", () => {
+  const fixture = JSON.parse(
+    fs.readFileSync(new URL("./fixtures/shell-guard-corpus.json", import.meta.url), "utf8"),
+  );
+  const { allow, block, win32Block } = fixture.destructive;
+  // 语料里的 `cd .. && rm -rf zee` 依赖仓库目录名为 zee
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "zee-shell-corpus-"));
+  const repo = path.join(parent, "zee");
+  try {
+    fs.mkdirSync(repo);
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    for (const cmd of allow) {
+      assert.equal(evaluateDestructiveCommand(cmd, repo), null, `不得误拦: ${cmd}`);
+    }
+    for (const cmd of block) {
+      assert.ok(evaluateDestructiveCommand(cmd, repo), `必须拦截: ${cmd}`);
+    }
+    for (const cmd of win32Block) {
+      const hit = Boolean(evaluateDestructiveCommand(cmd, repo));
+      if (process.platform === "win32") assert.ok(hit, `Windows 上必须拦截: ${cmd}`);
+    }
+    assert.equal(allow.length + block.length + win32Block.length, 139);
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});

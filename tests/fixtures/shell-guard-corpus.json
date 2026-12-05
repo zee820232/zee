@@ -1,0 +1,465 @@
+{
+  "description": "shell 守卫语料：destructive 按 evaluateDestructiveCommand 的判定分组（cwd 为名为 zee 的 git 仓库；win32Block 只在 Windows 上拦截）；workerGuard 记录 detectProtectedPathBashWrite 与 coder/reviewer 两个角色的 tool_call 拦截结果",
+  "destructive": {
+    "allow": [
+      "git status",
+      "git diff --stat",
+      "git log --oneline -5",
+      "git add -A",
+      "git add skills/zee/SKILL.md",
+      "git commit -m \"fix: rm -rf cleanup\"",
+      "git push origin feature/x",
+      "git push -u origin HEAD",
+      "git push --all origin",
+      "git push --tags",
+      "git fetch --all --prune",
+      "git pull --rebase",
+      "git worktree add ../wt-a -b a",
+      "git worktree remove --force ../wt-a",
+      "git clean -fdx -e node_modules",
+      "git reset --hard HEAD~1",
+      "git stash -u",
+      "git checkout -- .",
+      "npm test",
+      "npm run build",
+      "npm ci",
+      "npx tsc --noEmit",
+      "node scripts/build.mjs",
+      "node -e \"console.log(1)\"",
+      "pnpm install --frozen-lockfile",
+      "bun test",
+      "go test ./...",
+      "cargo build --release",
+      "make clean && make",
+      "rm -rf node_modules",
+      "rm -rf dist build coverage",
+      "rm -rf ./dist/*",
+      "rm -rf .next",
+      "rm -f package-lock.json",
+      "rm -rf \"$TMPDIR/foo\"",
+      "rm -rf /tmp/zee-test-123",
+      "rm -rf ~/.cache/foo",
+      "rm -rf $HOME/.npm/_cacache",
+      "rm -r src/old",
+      "rm -rf ./.cache",
+      "rm -rf \"./dist/\"",
+      "rm -rf build/*",
+      "rm -rf **/node_modules",
+      "rm -rf ../wt-feature",
+      "rm -rf C:/Users/47847/AppData/Local/Temp/zee-x",
+      "Remove-Item -Recurse -Force .\\dist",
+      "rd /s /q dist",
+      "del /s /f /q build\\*",
+      "cd dist && rm -rf ./*",
+      "cd packages/web && rm -rf node_modules",
+      "cd /tmp && rm -rf zee-x",
+      "find . -name node_modules -prune -o -name '*.js' -print",
+      "find . -type f -name '*.log' -delete",
+      "find . -mtime +7 -delete",
+      "find /tmp -name 'zee-*' -mmin +60 -exec rm -rf {} +",
+      "find dist -type f -delete",
+      "find . -maxdepth 1 -type d",
+      "find . -type d -empty -delete",
+      "find . -name '*.pyc' -delete",
+      "find ~/.cache -type f -atime +30 -delete",
+      "find . -name node_modules -type d -prune -exec rm -rf '{}' +",
+      "find node_modules/.cache -delete",
+      "git ls-files -z | xargs -0 wc -l",
+      "find . -name '*.tmp' | xargs rm -f",
+      "echo dist | xargs rm -rf",
+      "printf '%s\\n' build | xargs rm -rf",
+      "time npm test",
+      "nice -n 10 make",
+      "timeout 30 npm test",
+      "nohup node server.js &",
+      "command -v node",
+      "exec node app.js",
+      "builtin cd src",
+      "timeout -s KILL 5 node x.js",
+      "cat <<EOF > config.json\n{\"date\": \"$(date)\"}\nEOF",
+      "git commit -F - <<'EOF'\nfix: rm -rf / handling\nEOF",
+      "cat > script.sh <<'EOF'\nrm -rf /\nEOF",
+      "python3 - <<'PY'\nimport shutil\nPY",
+      "git commit -m \"$(cat <<'EOF'\nfix: block rm -rf ~ in hooks\nrm -rf ~ is now guarded\nEOF\n)\"",
+      "git commit -m \"$(cat <<'EOF'\nfix: block \"rm -rf ~\" don't miss it\nEOF\n)\"",
+      "gh pr create --title \"x\" --body \"$(cat <<'EOF'\n## Summary\n- rm -rf / guard\nEOF\n)\"",
+      "bash scripts/build.sh <<EOF\nrm -rf ~\nEOF",
+      "tee notes.md <<EOF\nToday is $(date) and it's fine\nEOF",
+      "cat <<'EOF'\n$(rm -rf ~)\nEOF",
+      "echo \"$(git rev-parse --show-toplevel)\"",
+      "cd \"$(git rev-parse --show-toplevel)\" && npm test",
+      "rm -rf \"$(git rev-parse --show-toplevel)/dist\"",
+      "echo \"$(date +%s)\"",
+      "echo $((1 + 2))",
+      "x=$(cat package.json) && echo ok",
+      "bash <<< 'echo hi'",
+      "bash -c 'npm test'",
+      "psql -c \"SELECT 1\"",
+      "psql -c \"SELECT 1\" | grep \"DROP DATABASE prod\"",
+      "cat drop.sql | psql",
+      "psql -f migrate.sql",
+      "mysql -e \"SHOW DATABASES\"",
+      "psql <<'SQL'\nSELECT 1;\nSQL",
+      "grep -rn \"rm -rf\" skills/",
+      "rg \"DROP DATABASE\" -n",
+      "echo 'rm -rf ~'",
+      "echo \"rm -rf /\"",
+      "ls -la",
+      "pwd",
+      "cat README.md",
+      "type nul > x.txt",
+      "Get-ChildItem -Recurse | Select-Object -First 5",
+      "powershell -Command \"Get-Process\"",
+      "cmd /c \"dir\""
+    ],
+    "block": [
+      "rm -rf ./*",
+      "rm -rf *",
+      "rm -rf .",
+      "rm -rf ..",
+      "rm -rf \"$PWD\"",
+      "rm -rf ${PWD}/*",
+      "cd .. && rm -rf zee",
+      "command rm -rf \"$HOME\"",
+      "exec rm -rf ~",
+      "nohup rm -rf ~",
+      "time rm -rf ~",
+      "nice -n 5 rm -rf ~",
+      "timeout -s KILL 30 rm -rf ~",
+      "find \"$HOME\" -delete",
+      "find ~ -exec rm -rf {} +",
+      "find . -delete",
+      "find / -mindepth 1 -delete",
+      "find . -type f -delete",
+      "printf \"%s\\0\" \"$HOME\" | xargs -0 rm -rf",
+      "echo \"$(rm -rf \"$HOME\")\"",
+      "cat <<EOF\n$(rm -rf \"$HOME\")\nEOF",
+      "bash <<'EOF'\nrm -rf \"$HOME\"\nEOF",
+      "psql <<'SQL'\nDROP DATABASE prod;\nSQL",
+      "cat <<'EOF' | sudo bash -s\nrm -rf ~\nEOF",
+      "bash <<< 'rm -rf ~'",
+      "git commit -m \"$(cat <<EOF\n$(rm -rf ~)\nEOF\n)\"",
+      "git push --mirror origin"
+    ],
+    "win32Block": [
+      "rm -rf /c/",
+      "rm -rf /c/Windows",
+      "rm -rf /cygdrive/c/Users"
+    ]
+  },
+  "workerGuard": {
+    "riskPaths": [
+      "protected.txt",
+      "security/**"
+    ],
+    "bash": [
+      {
+        "cmd": "git status",
+        "detect": false,
+        "coder": false,
+        "reviewer": false
+      },
+      {
+        "cmd": "git diff --stat",
+        "detect": false,
+        "coder": false,
+        "reviewer": false
+      },
+      {
+        "cmd": "git log --oneline -5",
+        "detect": false,
+        "coder": false,
+        "reviewer": false
+      },
+      {
+        "cmd": "npm test",
+        "detect": false,
+        "coder": false,
+        "reviewer": false
+      },
+      {
+        "cmd": "npm run build",
+        "detect": false,
+        "coder": false,
+        "reviewer": false
+      },
+      {
+        "cmd": "node --test tests/a.test.mjs",
+        "detect": false,
+        "coder": false,
+        "reviewer": false
+      },
+      {
+        "cmd": "cat src/a.ts | grep foo",
+        "detect": false,
+        "coder": false,
+        "reviewer": false
+      },
+      {
+        "cmd": "ls -la",
+        "detect": false,
+        "coder": false,
+        "reviewer": false
+      },
+      {
+        "cmd": "rg TODO src",
+        "detect": false,
+        "coder": false,
+        "reviewer": false
+      },
+      {
+        "cmd": "echo hi",
+        "detect": false,
+        "coder": false,
+        "reviewer": false
+      },
+      {
+        "cmd": "echo hi > /dev/null",
+        "detect": false,
+        "coder": false,
+        "reviewer": false
+      },
+      {
+        "cmd": "echo hi 2>&1 | tail -5",
+        "detect": false,
+        "coder": false,
+        "reviewer": false
+      },
+      {
+        "cmd": "cp src/a.ts src/b.ts",
+        "detect": false,
+        "coder": false,
+        "reviewer": true
+      },
+      {
+        "cmd": "mv src/a.ts src/c.ts",
+        "detect": false,
+        "coder": false,
+        "reviewer": true
+      },
+      {
+        "cmd": "rm -f src/tmp.txt",
+        "detect": false,
+        "coder": false,
+        "reviewer": true
+      },
+      {
+        "cmd": "touch src/new.ts",
+        "detect": false,
+        "coder": false,
+        "reviewer": true
+      },
+      {
+        "cmd": "sed -i 's/a/b/' src/a.ts",
+        "detect": false,
+        "coder": false,
+        "reviewer": true
+      },
+      {
+        "cmd": "cd src && echo x > a.ts",
+        "detect": false,
+        "coder": false,
+        "reviewer": true
+      },
+      {
+        "cmd": "pushd src && rm -f a.ts",
+        "detect": false,
+        "coder": false,
+        "reviewer": true
+      },
+      {
+        "cmd": "nohup npm test > out.log 2>&1",
+        "detect": false,
+        "coder": false,
+        "reviewer": true
+      },
+      {
+        "cmd": "time npm test",
+        "detect": false,
+        "coder": false,
+        "reviewer": false
+      },
+      {
+        "cmd": "timeout 60 npm test",
+        "detect": false,
+        "coder": false,
+        "reviewer": false
+      },
+      {
+        "cmd": "nice -n 5 npm run build",
+        "detect": false,
+        "coder": false,
+        "reviewer": false
+      },
+      {
+        "cmd": "exec node script.js",
+        "detect": false,
+        "coder": false,
+        "reviewer": false
+      },
+      {
+        "cmd": "command -v node",
+        "detect": false,
+        "coder": false,
+        "reviewer": false
+      },
+      {
+        "cmd": "command -v rm",
+        "detect": false,
+        "coder": false,
+        "reviewer": false
+      },
+      {
+        "cmd": "sudo -u root ls",
+        "detect": false,
+        "coder": false,
+        "reviewer": false
+      },
+      {
+        "cmd": "env FOO=1 node -e \"console.log(1)\"",
+        "detect": false,
+        "coder": false,
+        "reviewer": false
+      },
+      {
+        "cmd": "FOO=1 BAR=2 npm test",
+        "detect": false,
+        "coder": false,
+        "reviewer": false
+      },
+      {
+        "cmd": "export FOO=1",
+        "detect": false,
+        "coder": false,
+        "reviewer": false
+      },
+      {
+        "cmd": "cp /tmp/x hooks.json",
+        "detect": true,
+        "coder": true,
+        "reviewer": true
+      },
+      {
+        "cmd": "nohup cp /tmp/x hooks.json",
+        "detect": true,
+        "coder": true,
+        "reviewer": true
+      },
+      {
+        "cmd": "timeout 30 cp /tmp/x protected.txt",
+        "detect": true,
+        "coder": true,
+        "reviewer": true
+      },
+      {
+        "cmd": "time rm -f protected.txt",
+        "detect": true,
+        "coder": true,
+        "reviewer": true
+      },
+      {
+        "cmd": "exec cp /tmp/x security/a.ts",
+        "detect": true,
+        "coder": true,
+        "reviewer": true
+      },
+      {
+        "cmd": "nice -n 5 tee hooks.json < /tmp/x",
+        "detect": true,
+        "coder": true,
+        "reviewer": true
+      },
+      {
+        "cmd": "env -u X cp /tmp/x hooks.json",
+        "detect": true,
+        "coder": true,
+        "reviewer": true
+      },
+      {
+        "cmd": "pushd src && cp /tmp/x ../protected.txt",
+        "detect": true,
+        "coder": true,
+        "reviewer": true
+      },
+      {
+        "cmd": "chdir src && cp /tmp/x ../hooks.json",
+        "detect": true,
+        "coder": true,
+        "reviewer": true
+      },
+      {
+        "cmd": "cd - && cp /tmp/x hooks.json",
+        "detect": true,
+        "coder": true,
+        "reviewer": true
+      },
+      {
+        "cmd": "pushd -n .. && cp /tmp/x protected.txt",
+        "detect": true,
+        "coder": true,
+        "reviewer": true
+      },
+      {
+        "cmd": "echo x > /tmp/zee-out/a.txt",
+        "detect": false,
+        "coder": false,
+        "reviewer": false
+      },
+      {
+        "cmd": "printf x > \"$TMPDIR/zee-a\"",
+        "detect": false,
+        "coder": false,
+        "reviewer": false
+      },
+      {
+        "cmd": "builtin cd src && echo x > ../hooks.json",
+        "detect": true,
+        "coder": true,
+        "reviewer": true
+      },
+      {
+        "cmd": "command cd src && echo x > ../hooks.json",
+        "detect": true,
+        "coder": true,
+        "reviewer": true
+      }
+    ],
+    "powershell": [
+      {
+        "cmd": "Set-Content -Path src/a.ts -Value x",
+        "coder": false,
+        "reviewer": true
+      },
+      {
+        "cmd": "Push-Location src; Set-Content -Path ../hooks.json -Value x",
+        "coder": true,
+        "reviewer": true
+      },
+      {
+        "cmd": "Push-Location -Path src; New-Item ../protected.txt",
+        "coder": true,
+        "reviewer": true
+      },
+      {
+        "cmd": "Set-Location -LiteralPath:src; ni ../hooks.json -Force",
+        "coder": true,
+        "reviewer": true
+      },
+      {
+        "cmd": "Get-ChildItem",
+        "coder": false,
+        "reviewer": false
+      },
+      {
+        "cmd": "Get-Content hooks.json",
+        "coder": false,
+        "reviewer": false
+      },
+      {
+        "cmd": "Write-Output hi",
+        "coder": false,
+        "reviewer": false
+      }
+    ]
+  }
+}

@@ -16,6 +16,7 @@ type ProviderHealthModule = typeof import("../skills/zee/scripts/lib/provider-he
 type FsAtomicModule = typeof import("../skills/zee/scripts/lib/fs-atomic.mjs");
 type RepoUtilsModule = typeof import("../skills/zee/scripts/lib/repo-utils.mjs");
 type RunStoreModule = typeof import("../skills/zee/scripts/lib/run-store.mjs");
+type ShellParseModule = typeof import("../skills/zee/scripts/lib/shell-parse.mjs");
 
 type JitiRequireFn = ((id: string) => unknown) & {
 	evalModule?: unknown;
@@ -68,6 +69,9 @@ const repoUtilsMod = (jitiRequire
 const runStoreMod = (jitiRequire
 	? jitiRequire("../skills/zee/scripts/lib/run-store.mjs")
 	: await import("../skills/zee/scripts/lib/run-store.mjs")) as RunStoreModule;
+const shellParseMod = (jitiRequire
+	? jitiRequire("../skills/zee/scripts/lib/shell-parse.mjs")
+	: await import("../skills/zee/scripts/lib/shell-parse.mjs")) as ShellParseModule;
 
 const compatGuardCore = resolveCompatGuardCore(guardCoreMod);
 
@@ -79,19 +83,25 @@ export const {
 	evaluateDestructiveCommand,
 	evaluateNightContinuation,
 	extractModelFamily,
-	getAllNestedCommands,
 	isProtectedGateOrRiskPath,
 	isReadOnlyRoleWriteAllowed,
 	isWithinDir,
 	isWriteAllowedUnderGate,
+	verifyWorkerReceipt,
+} = guardCoreMod;
+
+export const {
+	exeBasename,
+	extractShellRedirectTargets,
+	getAllNestedCommands,
+	normalizeCandidateTokenPath,
 	normalizeShellPath,
 	parseCdCommand,
 	splitShellSegments,
 	stripHeredocBodies,
 	stripLeadingEnvAssignments,
 	tokenizeShell,
-	verifyWorkerReceipt,
-} = guardCoreMod;
+} = shellParseMod;
 
 export const { getRunsRoot, resolveDefaultMaxDelegates } = compatGuardCore;
 

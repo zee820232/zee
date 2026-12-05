@@ -2061,3 +2061,110 @@ test("provider-health 默认路径与默认冷却时长在调用时读环境变�
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("cleanup-worktrees 分类矩阵：各类 worktree 的 bucket、合并方式、合并目标与 --prune-safe 回收结果保持不变", async () => {
+  const repo = initGitRepo("zee-wt-matrix-");
+  const git = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  const wtRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "zee-wt-matrix-wts-")));
+  const wt = (name) => path.join(wtRoot, name);
+  const commitIn = (dir, file) => {
+    fs.writeFileSync(path.join(dir, file), `${file}\n`, "utf8");
+    execFileSync("git", ["-C", dir, "add", file]);
+    execFileSync("git", ["-C", dir, "commit", "-qm", file]);
+  };
+  try {
+    git("branch", "-M", "main");
+    fs.writeFileSync(path.join(repo, ".gitignore"), "*.secret\n", "utf8");
+    git("add", ".gitignore");
+    git("commit", "-qm", "ignore");
+    for (const b of ["merged", "squashed", "unmerged", "dirty", "ignored", "locked", "head-only"]) git("branch", b);
+    git("worktree", "add", "-q", wt("merged"), "merged");
+    git("worktree", "add", "-q", wt("squashed"), "squashed");
+    commitIn(wt("squashed"), "sq.txt");
+    git("merge", "-q", "--squash", "squashed");
+    git("commit", "-qm", "squash squashed");
+    git("worktree", "add", "-q", wt("unmerged"), "unmerged");
+    commitIn(wt("unmerged"), "un.txt");
+    git("worktree", "add", "-q", "--detach", wt("det-merged"), "main");
+    git("worktree", "add", "-q", "--detach", wt("det-unmerged"), "main");
+    commitIn(wt("det-unmerged"), "det.txt");
+    git("worktree", "add", "-q", wt("dirty"), "dirty");
+    fs.writeFileSync(path.join(wt("dirty"), "new.txt"), "x\n", "utf8");
+    git("worktree", "add", "-q", wt("ignored"), "ignored");
+    fs.writeFileSync(path.join(wt("ignored"), "local.secret"), "keep\n", "utf8");
+    git("worktree", "add", "-q", wt("locked"), "locked");
+    fs.writeFileSync(`${wt("locked")}.zee-lock.json`, JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }), "utf8");
+    // 主仓切到领先 main 的分支：checkedBaseRefs 变成 [HEAD, main]，只并入 HEAD 的 worktree 记为 mergedInto=HEAD
+    git("checkout", "-q", "-b", "trunk-ahead");
+    commitIn(repo, "ahead.txt");
+    git("worktree", "add", "-q", wt("head-only"), "head-only");
+    execFileSync("git", ["-C", wt("head-only"), "reset", "-q", "--hard", "trunk-ahead"]);
+
+    const pick = (out) => Object.fromEntries(out.worktrees.map((w) => [
+      w.path === repo ? "(primary)" : path.basename(w.path),
+      [w.bucket, w.mergedIntoBase, w.mergedInto, w.mergeMethod, w.dirtyFiles, w.ignoredFiles, w.activeLocked, Boolean(w.statusUnknown), w.pruned],
+    ]));
+    const expected = {
+      "(primary)": ["primary", false, null, null, 0, 0, false, false, false],
+      merged: ["safe_to_prune", true, "HEAD", "ancestor", 0, 0, false, false, false],
+      squashed: ["safe_to_prune", true, "HEAD", "squash-patch-id", 0, 0, false, false, false],
+      unmerged: ["review_unmerged", false, null, null, 0, 0, false, false, false],
+      "det-merged": ["safe_to_prune", true, "HEAD", "ancestor", 0, 0, false, false, false],
+      "det-unmerged": ["review_unmerged_detached", false, null, null, 0, 0, false, false, false],
+      dirty: ["keep_dirty", true, "HEAD", "ancestor", 1, 0, false, false, false],
+      ignored: ["keep_dirty", true, "HEAD", "ancestor", 0, 1, false, false, false],
+      locked: ["active_hold", true, "HEAD", "ancestor", 0, 0, true, false, false],
+      "head-only": ["safe_to_prune", true, "HEAD", "ancestor", 0, 0, false, false, false],
+    };
+
+    const readOnly = JSON.parse((await runTool(["cleanup-worktrees", repo])).stdout);
+    assert.equal(readOnly.readOnly, true);
+    assert.equal(readOnly.baseRef, "main");
+    assert.deepEqual(readOnly.checkedBaseRefs, ["HEAD", "main"]);
+    assert.equal(readOnly.worktrees[0].path, repo, "主仓排第一");
+    assert.deepEqual(pick(readOnly), expected);
+
+    // 显式 --base main：只并入 HEAD 的 worktree 不算已合并；squash 只认 main
+    const explicit = JSON.parse((await runTool(["cleanup-worktrees", repo, "--base", "main"])).stdout);
+    assert.deepEqual(explicit.checkedBaseRefs, ["main"]);
+    assert.equal(explicit.baseRef, "main");
+    const ex = pick(explicit);
+    assert.deepEqual(ex["head-only"], ["review_unmerged", false, null, null, 0, 0, false, false, false]);
+    assert.deepEqual(ex.merged, ["safe_to_prune", true, "main", "ancestor", 0, 0, false, false, false]);
+    assert.deepEqual(ex.squashed, ["safe_to_prune", true, "main", "squash-patch-id", 0, 0, false, false, false]);
+
+    const pruned = JSON.parse((await runTool(["cleanup-worktrees", repo, "--prune-safe"])).stdout);
+    assert.equal(pruned.readOnly, false);
+    const prunedNames = ["merged", "squashed", "det-merged", "head-only"];
+    assert.deepEqual(pruned.pruned, ["det-merged", "head-only", "merged", "squashed"].map(wt), "按 git worktree list 顺序回收");
+    assert.equal(pruned.prunedCount, 4);
+    const pp = pick(pruned);
+    for (const name of prunedNames) assert.equal(pp[name][8], true, `${name} 应被回收`);
+    for (const name of prunedNames) assert.equal(fs.existsSync(wt(name)), false);
+    for (const name of ["unmerged", "det-unmerged", "dirty", "ignored", "locked"]) {
+      assert.equal(fs.existsSync(wt(name)), true, `${name} 不得被回收`);
+      assert.equal(pp[name][8], false);
+    }
+    assert.equal(fs.existsSync(path.join(wt("ignored"), "local.secret")), true);
+    const after = JSON.parse((await runTool(["cleanup-worktrees", repo])).stdout);
+    assert.deepEqual(Object.keys(pick(after)).sort(), ["(primary)", "det-unmerged", "dirty", "ignored", "locked", "unmerged"]);
+
+    // 非 git 目录：报错文案与退出码不变
+    const notRepo = fs.mkdtempSync(path.join(os.tmpdir(), "zee-wt-notrepo-"));
+    try {
+      const bad = await runTool(["cleanup-worktrees", notRepo], { allowFail: true });
+      assert.equal(bad.status, 1);
+      assert.equal(bad.stdout, "");
+      assert.match(bad.stderr, /^检查失败：.+ 不是合法的 Git 仓库（/);
+    } finally {
+      fs.rmSync(notRepo, { recursive: true, force: true });
+    }
+  } finally {
+    try { fs.rmSync(`${wt("locked")}.zee-lock.json`, { force: true }); } catch {}
+    for (const name of fs.readdirSync(wtRoot)) {
+      try { execFileSync("git", ["-C", repo, "worktree", "remove", "--force", wt(name)], { stdio: "ignore" }); } catch {}
+    }
+    fs.rmSync(wtRoot, { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

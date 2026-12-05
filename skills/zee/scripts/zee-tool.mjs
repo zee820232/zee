@@ -68,6 +68,7 @@ import {
   ensureNodeModulesMount,
   isWorktreeActiveLocked,
   listUnsavedWorktreeEntries,
+  listUnsavedWorktreeEntriesAsync,
   redactSensitiveText,
   redactSensitiveValue,
   resolveRealPath,
@@ -1887,111 +1888,148 @@ function cmdWorktreeCreate(args) {
   }, null, 2));
 }
 
-function isSquashMergedByPatchId(absRepo, baseRef, branchRef) {
-  try {
-    const mergeBase = execFileSync("git", ["-C", absRepo, "merge-base", baseRef, branchRef], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-    if (!mergeBase) return false;
-    const branchDiff = execFileSync("git", ["-C", absRepo, "diff", "--no-color", `${mergeBase}..${branchRef}`], { encoding: "utf8", maxBuffer: 10 * 1024 * 1024 });
-    if (!branchDiff.trim()) return true;
-    const targetPatchId = (spawnSync("git", ["patch-id", "--stable"], { input: branchDiff, encoding: "utf8" }).stdout || "").trim().split(/\s+/)[0];
-    if (!targetPatchId) return false;
+// 异步执行一次 git；不抛错，ok=false 表示退出码非 0 或输出超过 maxBuffer。stderr 丢弃。
+function gitAsync(args, { input, maxBuffer = 1024 * 1024 } = {}) {
+  return new Promise((resolve) => {
+    const child = execFile("git", args, { encoding: "utf8", maxBuffer }, (error, stdout) => resolve({ ok: !error, stdout: stdout || "" }));
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(input);
+  });
+}
 
-    const logRes = spawnSync(
-      "git",
-      ["-C", absRepo, "log", "-p", "--no-color", "--format=commit %H", "-n", "50", `${mergeBase}..${baseRef}`],
-      { encoding: "utf8", maxBuffer: 50 * 1024 * 1024 },
-    );
-    if (logRes.status !== 0 || !logRes.stdout) return false;
-
-    const patchRes = spawnSync("git", ["patch-id", "--stable"], {
-      input: logRes.stdout,
-      encoding: "utf8",
-      maxBuffer: 10 * 1024 * 1024,
-    });
-    if (patchRes.status !== 0 || !patchRes.stdout) return false;
-
-    for (const line of patchRes.stdout.split(/\r?\n/)) {
-      const pid = line.trim().split(/\s+/)[0];
-      if (pid && pid === targetPatchId) return true;
+// 同时最多 limit 个任务在跑，结果按输入顺序返回
+async function mapWithLimit(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await fn(items[i], i);
     }
-    return false;
-  } catch {
-    return false;
-  }
+  });
+  await Promise.all(workers);
+  return results;
 }
 
-function detectDefaultBaseRef(absRepo) {
-  for (const ref of ["origin/HEAD", "origin/main", "origin/master", "main", "master", "HEAD"]) {
-    try {
-      if (execFileSync("git", ["-C", absRepo, "rev-parse", "--verify", "--quiet", ref], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim()) return ref;
-    } catch {}
+const CLEANUP_PARALLEL_WORKTREES = 8;
+
+async function isSquashMergedByPatchId(absRepo, baseRef, branchRef) {
+  const mb = await gitAsync(["-C", absRepo, "merge-base", baseRef, branchRef]);
+  const mergeBase = mb.ok ? mb.stdout.trim() : "";
+  if (!mergeBase) return false;
+  const diff = await gitAsync(["-C", absRepo, "diff", "--no-color", `${mergeBase}..${branchRef}`], { maxBuffer: 10 * 1024 * 1024 });
+  if (!diff.ok) return false;
+  if (!diff.stdout.trim()) return true;
+  const target = await gitAsync(["patch-id", "--stable"], { input: diff.stdout });
+  const targetPatchId = target.stdout.trim().split(/\s+/)[0];
+  if (!targetPatchId) return false;
+
+  const log = await gitAsync(
+    ["-C", absRepo, "log", "-p", "--no-color", "--format=commit %H", "-n", "50", `${mergeBase}..${baseRef}`],
+    { maxBuffer: 50 * 1024 * 1024 },
+  );
+  if (!log.ok || !log.stdout) return false;
+  const patches = await gitAsync(["patch-id", "--stable"], { input: log.stdout, maxBuffer: 10 * 1024 * 1024 });
+  if (!patches.ok || !patches.stdout) return false;
+
+  for (const line of patches.stdout.split(/\r?\n/)) {
+    const pid = line.trim().split(/\s+/)[0];
+    if (pid && pid === targetPatchId) return true;
   }
-  return "HEAD";
+  return false;
 }
 
-function cmdCleanupWorktrees(args) {
+const DEFAULT_BASE_REF_CANDIDATES = ["origin/HEAD", "origin/main", "origin/master", "main", "master", "HEAD"];
+
+// 候选引用并行解析，取第一个能解析的；同时给出 HEAD 与默认基线的 sha
+async function detectDefaultBase(absRepo) {
+  const shas = await Promise.all(DEFAULT_BASE_REF_CANDIDATES.map(async (ref) => {
+    const r = await gitAsync(["-C", absRepo, "rev-parse", "--verify", "--quiet", ref]);
+    return r.ok ? r.stdout.trim() : "";
+  }));
+  const idx = shas.findIndex(Boolean);
+  return {
+    defaultBase: idx >= 0 ? DEFAULT_BASE_REF_CANDIDATES[idx] : "HEAD",
+    defaultSha: idx >= 0 ? shas[idx] : "",
+    headSha: shas[DEFAULT_BASE_REF_CANDIDATES.length - 1],
+  };
+}
+
+async function findMergeTarget(absRepo, baseRefs, head, branchRefForSquash) {
+  for (const ref of baseRefs) {
+    if ((await gitAsync(["-C", absRepo, "merge-base", "--is-ancestor", head, ref])).ok) return { mergeMethod: "ancestor", mergedInto: ref };
+    if (await isSquashMergedByPatchId(absRepo, ref, branchRefForSquash)) return { mergeMethod: "squash-patch-id", mergedInto: ref };
+  }
+  return null;
+}
+
+async function cmdCleanupWorktrees(args) {
   const { flags, positional } = parseCommandFlags("cleanup-worktrees", args);
   if (flags.help) { usage(); return; }
   const absRepo = path.resolve(flags.repo || positional[0] || process.cwd());
   const pruneSafe = Boolean(flags["prune-safe"]);
   const explicitBase = typeof flags.base === "string" && flags.base.trim() ? flags.base.trim() : null;
-  const defaultBase = detectDefaultBaseRef(absRepo);
+  const basePromise = detectDefaultBase(absRepo);
+
+  let porcelain;
+  let listError = null;
+  try {
+    porcelain = execFileSync("git", ["-C", absRepo, "worktree", "list", "--porcelain"], { encoding: "utf8" });
+  } catch (e) {
+    listError = e;
+  }
+  const { defaultBase, defaultSha, headSha } = await basePromise;
+  if (listError) {
+    printErr(`检查失败：${absRepo} 不是合法的 Git 仓库（${listError.message}）`);
+    exitCli(1);
+  }
   const baseRefs = [];
   if (explicitBase) {
     baseRefs.push(explicitBase);
   } else {
-    let headSha = "";
-    let defaultSha = "";
-    try { headSha = execFileSync("git", ["-C", absRepo, "rev-parse", "--verify", "--quiet", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch {}
-    try { defaultSha = execFileSync("git", ["-C", absRepo, "rev-parse", "--verify", "--quiet", defaultBase], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch {}
     if (headSha && (!defaultSha || headSha !== defaultSha)) baseRefs.push("HEAD");
     if (!baseRefs.includes(defaultBase)) baseRefs.push(defaultBase);
   }
 
-  let porcelain;
-  try {
-    porcelain = execFileSync("git", ["-C", absRepo, "worktree", "list", "--porcelain"], { encoding: "utf8" });
-  } catch (e) {
-    printErr(`检查失败：${absRepo} 不是合法的 Git 仓库（${e.message}）`);
-    exitCli(1);
-  }
-
-  const worktrees = [];
-  const pruned = [];
-  porcelain.trim().split(/(?:\r?\n){2,}/).forEach((blk, idx) => {
+  const entries = porcelain.trim().split(/(?:\r?\n){2,}/).map((blk, idx) => {
     const lines = blk.split(/\r?\n/);
     const rawWtPath = lines.find((l) => l.startsWith("worktree "))?.slice(9).trim();
     const head = lines.find((l) => l.startsWith("HEAD "))?.slice(5).trim();
     const branchRef = lines.find((l) => l.startsWith("branch "))?.slice(7).trim();
-    const isDetached = !branchRef;
-    const branch = branchRef ? branchRef.replace(/^refs\/heads\//, "") : "(detached)";
-    if (!rawWtPath) return;
+    return { idx, rawWtPath, head, branchRef };
+  }).filter((e) => e.rawWtPath);
+
+  // 只读查询并行；判定与回收按 git worktree list 的顺序逐个进行，输出顺序不变
+  const probes = await mapWithLimit(entries, CLEANUP_PARALLEL_WORKTREES, async ({ idx, rawWtPath, head, branchRef }) => {
     const wtPath = path.resolve(rawWtPath);
+    const branch = branchRef ? branchRef.replace(/^refs\/heads\//, "") : "(detached)";
+    const [unsaved, merge] = await Promise.all([
+      // 未跟踪文件不受 status.showUntrackedFiles 影响；被忽略但不可重新生成的本地数据同样要保留
+      listUnsavedWorktreeEntriesAsync(wtPath),
+      idx > 0 && head ? findMergeTarget(absRepo, baseRefs, head, branchRef ? branch : head) : null,
+    ]);
+    return { wtPath, branch, unsaved, merge };
+  });
 
-    // 未跟踪文件不受 status.showUntrackedFiles 影响；被忽略但不可重新生成的本地数据同样要保留
-    const unsaved = listUnsavedWorktreeEntries(wtPath);
-    const statusUnknown = unsaved === null;
-    const dirtyFiles = unsaved ? unsaved.changed.length : 0;
-    const ignoredFiles = unsaved ? unsaved.ignored.length : 0;
-
-    let isMerged = false;
-    let mergeMethod = null;
-    let mergedInto = null;
-    if (idx > 0 && head) {
-      for (const ref of baseRefs) {
-        try {
-          execFileSync("git", ["-C", absRepo, "merge-base", "--is-ancestor", head, ref], { stdio: "ignore" });
-          isMerged = true; mergeMethod = "ancestor"; mergedInto = ref; break;
-        } catch {
-          if (isSquashMergedByPatchId(absRepo, ref, isDetached ? head : branch)) {
-            isMerged = true; mergeMethod = "squash-patch-id"; mergedInto = ref; break;
-          }
-        }
-      }
-    }
+  const worktrees = [];
+  const pruned = [];
+  entries.forEach(({ idx, head, branchRef }, i) => {
+    const { wtPath, branch, merge } = probes[i];
+    const isDetached = !branchRef;
+    const isMerged = Boolean(merge);
+    const mergeMethod = merge?.mergeMethod ?? null;
+    const mergedInto = merge?.mergedInto ?? null;
 
     const isPrimary = idx === 0;
     const isActiveLocked = !isPrimary && isWorktreeActiveLocked(wtPath);
+    let { unsaved } = probes[i];
+    // 并行探测早于回收；即将删除的 worktree 在删除前重新确认没有未保存数据
+    if (pruneSafe && !isPrimary && !isActiveLocked && isMerged && unsaved && unsaved.changed.length === 0 && unsaved.ignored.length === 0) {
+      unsaved = listUnsavedWorktreeEntries(wtPath);
+    }
+    const statusUnknown = unsaved === null;
+    const dirtyFiles = unsaved ? unsaved.changed.length : 0;
+    const ignoredFiles = unsaved ? unsaved.ignored.length : 0;
     let bucket = "primary";
     if (!isPrimary) {
       if (isActiveLocked) bucket = "active_hold";
@@ -4307,7 +4345,7 @@ async function dispatchCommand(argv) {
       case "recall": cmdRecall(rest); break;
       case "finding": cmdFinding(rest); break;
       case "worktree-create": cmdWorktreeCreate(rest); break;
-      case "cleanup-worktrees": cmdCleanupWorktrees(rest); break;
+      case "cleanup-worktrees": await cmdCleanupWorktrees(rest); break;
       case "sandbox-export": cmdSandboxExport(rest); break;
       case "sandbox-clean": cmdSandboxClean(rest); break;
       case "gate-tamper-diff": await cmdGateTamperDiff(rest); break;

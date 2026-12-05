@@ -5,7 +5,7 @@
  * 的公共逻辑，消除三处重复实现与跨平台漂移。
  */
 
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -268,14 +268,29 @@ function isMountedNodeModules(wtPath, relPath) {
  * 返回 null 表示无法读取 git 状态且目录里有内容，调用方必须按"有未保存数据"处理。
  */
 export function listUnsavedWorktreeEntries(wtPath) {
-  let raw;
+  let raw = null;
   try {
-    raw = execFileSync(
-      "git",
-      ["-C", wtPath, "-c", "core.quotepath=false", "status", "--porcelain", "--untracked-files=normal", "--ignored=matching"],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
-    );
-  } catch {
+    raw = execFileSync("git", ["-C", wtPath, ...UNSAVED_STATUS_ARGS], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  } catch {}
+  return unsavedEntriesFromStatus(wtPath, raw);
+}
+
+/** listUnsavedWorktreeEntries 的异步版：多个 worktree 可以并行查询，判定规则完全相同 */
+export function listUnsavedWorktreeEntriesAsync(wtPath) {
+  return new Promise((resolve) => {
+    const child = execFile("git", ["-C", wtPath, ...UNSAVED_STATUS_ARGS], { encoding: "utf8", maxBuffer: 1024 * 1024 }, (error, stdout) => {
+      resolve(unsavedEntriesFromStatus(wtPath, error ? null : stdout));
+    });
+    child.stdin?.on("error", () => {});
+    child.stdin?.end();
+  });
+}
+
+const UNSAVED_STATUS_ARGS = ["-c", "core.quotepath=false", "status", "--porcelain", "--untracked-files=normal", "--ignored=matching"];
+
+// raw 为 null 表示 git status 失败：目录里除挂载的 node_modules 外还有内容时返回 null
+function unsavedEntriesFromStatus(wtPath, raw) {
+  if (raw === null) {
     let names;
     try {
       names = fs.readdirSync(wtPath);

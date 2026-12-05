@@ -79,6 +79,13 @@
   - 新增特征夹具 `tests/fixtures/hud-render-snapshots.json`（由迁移前代码生成）：11 种运行状态在 24/40/90/160 列宽下的渲染、21 条宽度与截断语料、8 组预算输入，`tests/pi-extension.test.mjs` 逐行比对。
   - 新旧对照：160 组渲染快照与 147 组截断结果逐字节一致；随机 2 万轮 CLI 快照、Pi 渲染与预算计算 0 差异。
   - 行为变化：Pi HUD 的 `deriveDelegateBudget(null)` 原先抛错，现在返回默认预算；`delegatesDispatched` 为负数时 Pi HUD 原先抛 `Invalid count value`，现在按 0 画进度条。
+- **`cleanup-worktrees` 并行查询各 worktree 的 git 状态**：
+  - 原先每个 worktree 依次执行 `git status`、`merge-base --is-ancestor` 和 squash 判定（merge-base、diff、patch-id、log），默认基线的 6 个候选引用也逐个 `rev-parse`。现在候选引用并行解析，各 worktree 的只读查询最多 8 个同时进行；分桶、回收和输出仍按 `git worktree list` 的顺序逐个处理。
+  - `--prune-safe` 删除前对将被回收的 worktree 再执行一次 `git status`，防止并行查询之后才写入的数据被删除。
+  - 新增 `listUnsavedWorktreeEntriesAsync`（`skills/zee/scripts/lib/repo-utils.mjs`），与同步版共用同一套判定。
+  - 新增特征测试：9 类 worktree（ancestor 合并、squash 合并、未合并、detached 已合并与未合并、有改动、有被忽略数据、活跃锁、与基线同一提交）在只读、`--base main`、`--prune-safe` 三种模式下的分桶与回收结果，以及非 Git 目录的报错。
+  - 新旧对照：6 个 worktree 的基准仓库上，只读、`--base main`、`--base HEAD`、不存在的 `--base`、`--prune-safe` 与非 Git 目录的输出和退出码一致；ABAB 交替 7 轮，中位数 2257ms → 1006ms。
+  - `worktree-create` 未改：它只执行 5～7 次 git，而且分支存在性检查不能改成一次读出全部 ref（Windows 上 loose ref 不区分大小写、packed ref 区分大小写，结果会变）。
 
 ### Added — 专项技能与 HUD 扩展能力
 - 从 `cursor/plugins/pstack`（commit `4d5593e`）移植 3 个专项技能，全部只能显式调用：

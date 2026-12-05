@@ -1347,3 +1347,44 @@ test("项目配置损坏时 fail-closed 拦截、主会话告警、UTF-8 BOM 读
     fs.rmSync(parent, { recursive: true, force: true });
   }
 });
+
+test("审查 r6/cfg 回归：绝对路径包装器、PowerShell 反斜杠重定向、配置数组元素类型、.agents 目录保护", async () => {
+  const { extractShellRedirectTargets, stripLeadingEnvAssignments } = await import("../skills/zee/scripts/lib/shell-parse.mjs");
+  // 包装器按命令名识别，带路径与 .exe 后缀也剥离
+  assert.deepEqual(stripLeadingEnvAssignments(tokenizeShell("/usr/bin/timeout 30 cp a b")), ["cp", "a", "b"]);
+  assert.deepEqual(stripLeadingEnvAssignments(tokenizeShell("/usr/bin/env FOO=1 /usr/bin/sudo -u x rm f")), ["rm", "f"]);
+  assert.deepEqual(stripLeadingEnvAssignments(tokenizeShell("C:/tools/nohup.exe touch f")), ["touch", "f"]);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zee-r6-gc-"));
+  try {
+    assert.ok(evaluateDestructiveCommand("/usr/bin/sudo rm -rf /", tmp), "绝对路径 sudo 包装的删根命令必须拦截");
+    assert.ok(evaluateDestructiveCommand("/usr/bin/timeout 5 rm -rf /", tmp), "绝对路径 timeout 包装的删根命令必须拦截");
+    // 反斜杠只在后面跟 shell 特殊字符时才是转义；PowerShell 路径分隔符保留
+    assert.deepEqual(extractShellRedirectTargets(String.raw`'changed' > .agents\zee.project.json`), [String.raw`.agents\zee.project.json`]);
+    assert.deepEqual(extractShellRedirectTargets(String.raw`echo x > a\ b.txt`), ["a b.txt"]);
+    assert.deepEqual(extractShellRedirectTargets(String.raw`echo x > "C:\dir\o.txt"`), [String.raw`C:\dir\o.txt`]);
+
+    // 配置数组元素必须是非空字符串，否则按配置损坏处理
+    fs.mkdirSync(path.join(tmp, ".agents"), { recursive: true });
+    const cfg = path.join(tmp, ".agents", "zee.project.json");
+    for (const body of ['{"riskPaths":[123]}', '{"riskPaths":[{"path":"src"}]}', '{"denyCommands":[null]}', '{"denyCommands":["ok", {"c":1}]}', '{"riskPaths":["  "]}']) {
+      fs.writeFileSync(cfg, body, "utf8");
+      clearGuardCaches();
+      assert.ok(getInvalidProjectConfigWarning(tmp), `${body} 应告警`);
+      const hit = isProtectedGateOrRiskPath("src/a.ts", tmp, { failClosedOnInvalidConfig: true });
+      assert.equal(hit?.ruleId, "gate:project-policy-invalid", `${body} 子代理应硬拦截`);
+      assert.match(checkProjectDenyCommands("echo ok", tmp, { failClosedOnInvalidConfig: true }) || "", /CONFIG_INVALID_SCHEMA|字符串/);
+    }
+    fs.writeFileSync(cfg, '{"riskPaths":["src/core"],"denyCommands":["npm publish"]}', "utf8");
+    clearGuardCaches();
+    assert.equal(getInvalidProjectConfigWarning(tmp), null);
+    // 删除或移走 .agents 目录会让配置变成"缺失"，目录本身按门禁配置保护
+    for (const p of [".agents", ".agents/", "sub/.agents"]) {
+      assert.equal(isProtectedGateOrRiskPath(p, tmp)?.ruleId, "gate:project-policy", `${p} 应受保护`);
+    }
+    assert.equal(isProtectedGateOrRiskPath(".agents-old", tmp), null);
+    assert.equal(isProtectedGateOrRiskPath("src/app.ts", tmp), null);
+  } finally {
+    clearGuardCaches();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -2889,3 +2889,114 @@ test("配置损坏行为与 cutoffRatio 一致性：子代理硬拦截、主会�
     fs.rmSync(busDir, { recursive: true, force: true });
   }
 });
+
+test("审查 r6/cfg 回归：worker-guard 嵌套 shell 沿用外层 cd、git -C、find/sort 写入、绝对路径包装器、删除 .agents 目录", async () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "zee-r6-wg-"));
+  const saved = Object.fromEntries(["ZEE_WORKER", "ZEE_ROLE", "ZEE_ALLOW_GATE_BOOTSTRAP", "ZEE_BUS_DIR"].map((k) => [k, process.env[k]]));
+  try {
+    for (const d of [".agents", "src", "scratch"]) fs.mkdirSync(path.join(repo, d), { recursive: true });
+    fs.writeFileSync(path.join(repo, ".agents", "zee.project.json"), JSON.stringify({ riskPaths: ["protected.txt"] }), "utf8");
+    fs.writeFileSync(path.join(repo, "protected.txt"), "x\n", "utf8");
+    fs.writeFileSync(path.join(repo, "src", "a.ts"), "x\n", "utf8");
+    process.env.ZEE_WORKER = "1";
+    delete process.env.ZEE_ALLOW_GATE_BOOTSTRAP;
+    delete process.env.ZEE_BUS_DIR;
+    const decide = async (role, toolName, command) => {
+      process.env.ZEE_ROLE = role;
+      const m = createMockPi({ cwd: repo });
+      zeeWorkerGuard(m.pi);
+      return (await m.emit("tool_call", { toolName, input: { command } }))?.block === true;
+    };
+    const mustBlock = [
+      ["coder", "bash", "cd .agents && bash -c 'printf changed > zee.project.json'"],
+      ["coder", "bash", "cd .agents; sh -c \"bash -c 'printf c > zee.project.json'\""],
+      ["coder", "bash", "cd .agents && echo $(printf c > zee.project.json)"],
+      ["coder", "powershell", String.raw`'changed' > .agents\zee.project.json`],
+      ["coder", "bash", "/usr/bin/timeout 30 cp src/a.ts protected.txt"],
+      ["coder", "bash", "git -C .agents restore zee.project.json"],
+      ["coder", "bash", "find .agents -name '*.json' -delete"],
+      ["coder", "bash", "find . -name protected.txt -exec rm {} +"],
+      ["coder", "bash", "rm -r .agents"],
+      ["coder", "bash", "mv .agents .agents-old"],
+      ["coder", "powershell", "Remove-Item -Recurse .agents"],
+      ["coder", "bash", "sort -o protected.txt src/a.ts"],
+      ["reviewer", "bash", "find src -name '*.ts' -delete"],
+      ["reviewer", "bash", "sort -o src/a.ts src/a.ts"],
+      ["reviewer", "bash", "sort --output=src/a.ts src/a.ts"],
+      ["reviewer", "bash", "find src -fprint src/list.txt"],
+    ];
+    for (const [role, tool, cmd] of mustBlock) assert.equal(await decide(role, tool, cmd), true, `${role} ${tool}: ${cmd} 必须拦截`);
+    const mustAllow = [
+      ["reviewer", "bash", "find src -name '*.ts'"],
+      ["reviewer", "bash", "find src -name '*.ts' -exec grep -n x {} +"],
+      ["reviewer", "bash", "sort src/a.ts | uniq"],
+      ["coder", "bash", "cd scratch && bash -c 'printf x > out.txt'"],
+      ["coder", "bash", "cp src/a.ts src/b.ts"],
+      ["coder", "bash", "git -C src restore a.ts"],
+      ["coder", "bash", "find scratch -name '*.tmp' -delete"],
+      ["coder", "bash", "sort -o scratch/s.txt src/a.ts"],
+      ["coder", "powershell", String.raw`'x' > scratch\out.txt`],
+    ];
+    for (const [role, tool, cmd] of mustAllow) assert.equal(await decide(role, tool, cmd), false, `${role} ${tool}: ${cmd} 应放行`);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("审查 r6 回归：zee_subagent 自动清理 worktree 时保留被 .gitignore 忽略的本地数据", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-r6-wt-ignored-"));
+  const repo = path.join(tmpDir, "repo");
+  const fakePi = path.join(tmpDir, "fake-pi.mjs");
+  const saved = Object.fromEntries(["ZEE_PI_BIN", "ZEE_WORKER", "ZEE_ROLE", "ZEE_ALLOW_GATE_BOOTSTRAP"].map((k) => [k, process.env[k]]));
+  let wtPath = "";
+  try {
+    fs.mkdirSync(path.join(repo, "src"), { recursive: true });
+    fs.writeFileSync(path.join(repo, ".gitignore"), "local-data/\n", "utf8");
+    fs.writeFileSync(path.join(repo, "src", "app.ts"), "export const x = 1;\n", "utf8");
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "z@e.c"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "z"], { cwd: repo });
+    execFileSync("git", ["add", "."], { cwd: repo });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: repo });
+    fs.writeFileSync(
+      fakePi,
+      `import fs from "node:fs";
+import path from "node:path";
+fs.mkdirSync(path.join(process.cwd(), "local-data"), { recursive: true });
+fs.writeFileSync(path.join(process.cwd(), "local-data", "db.sqlite"), "fixture-data", "utf8");
+console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Done." }] } }));
+`,
+      "utf8",
+    );
+    process.env.ZEE_PI_BIN = fakePi;
+    delete process.env.ZEE_WORKER;
+    delete process.env.ZEE_ROLE;
+    const m = createMockPi({ cwd: repo });
+    zeeExtension(m.pi);
+    const res = await m.tools.get("zee_subagent").execute(
+      "tc-r6-ignored",
+      { task: "生成本地数据", role: "coder", worktree: { repoRoot: repo, slug: "r6-ignored", lane: "l1", baseRef: "HEAD", autoCleanup: true } },
+      undefined,
+      undefined,
+      m.ctx,
+    );
+    wtPath = res.details.worktreePath;
+    assert.ok(wtPath, "应创建 worktree");
+    assert.equal(res.details.worktreeCleaned, false, "含被忽略本地数据的 worktree 不得自动删除");
+    assert.equal(fs.readFileSync(path.join(wtPath, "local-data", "db.sqlite"), "utf8"), "fixture-data");
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    if (wtPath) {
+      try { execFileSync("git", ["-C", repo, "worktree", "remove", "--force", wtPath], { stdio: "ignore" }); } catch {}
+      if (fs.existsSync(path.dirname(path.dirname(wtPath)))) fs.rmSync(path.dirname(path.dirname(wtPath)), { recursive: true, force: true });
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

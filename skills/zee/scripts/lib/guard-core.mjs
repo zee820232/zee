@@ -107,23 +107,18 @@ function inspectProjectConfigsForCwd(cwd) {
       };
     }
     const cfg = state.config;
-    if (cfg.denyCommands !== undefined && !Array.isArray(cfg.denyCommands)) {
+    // 元素不是非空字符串时整份配置按无效处理：静默跳过会让该条保护规则失效
+    for (const key of ["denyCommands", "riskPaths"]) {
+      const value = cfg[key];
+      if (value === undefined) continue;
+      if (Array.isArray(value) && value.every((v) => typeof v === "string" && v.trim())) continue;
+      const error = `${key} 必须为非空字符串数组`;
       return {
         invalid: true,
         configPath: state.configPath,
         code: "CONFIG_INVALID_SCHEMA",
-        error: "denyCommands 必须为字符串数组",
-        reason: formatInvalidProjectConfigReason(state.configPath, "CONFIG_INVALID_SCHEMA", "denyCommands 必须为字符串数组"),
-        configs: [],
-      };
-    }
-    if (cfg.riskPaths !== undefined && !Array.isArray(cfg.riskPaths)) {
-      return {
-        invalid: true,
-        configPath: state.configPath,
-        code: "CONFIG_INVALID_SCHEMA",
-        error: "riskPaths 必须为字符串数组",
-        reason: formatInvalidProjectConfigReason(state.configPath, "CONFIG_INVALID_SCHEMA", "riskPaths 必须为字符串数组"),
+        error,
+        reason: formatInvalidProjectConfigReason(state.configPath, "CONFIG_INVALID_SCHEMA", error),
         configs: [],
       };
     }
@@ -345,7 +340,8 @@ export function isProtectedGateOrRiskPath(rawPath, cwd, opts = {}) {
   if (/(?:^|\/)\.agents\/verify-ctl[^/]*$/i.test(relPath) || /(?:^|\/)verify-[^/]+\//i.test(relPath)) {
     return { protected: true, ruleId: "gate:verify-ctl", relPath };
   }
-  if (relLow === ".agents/zee.project.json" || /(?:^|\/)\.agents\/zee\.project\.json$/i.test(relPath)) {
+  // .agents 目录本身也受保护：删除或移走目录会让配置变成"缺失"，riskPaths 与 denyCommands 随之失效
+  if (relLow === ".agents/zee.project.json" || /(?:^|\/)\.agents(?:\/zee\.project\.json)?$/i.test(relPath)) {
     return { protected: true, ruleId: "gate:project-policy", relPath };
   }
   if (/(?:^|\/)\.husky\//i.test(relPath) || baseLow === "lefthook.yml" || baseLow === "lefthook.yaml" || baseLow === ".pre-commit-config.yaml") {

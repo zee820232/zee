@@ -2228,7 +2228,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 					const shouldCleanup = params.worktree.autoCleanup ?? !params.worktree.branch;
 					// 子代理的未提交改动（含被配置隐藏的未跟踪文件）必须保留；读不到状态时也保留
 					const unsaved = shouldCleanup ? listUnsavedWorktreeEntries(createdWorktreePath) : null;
-					if (unsaved && unsaved.changed.length === 0) {
+					if (unsaved && unsaved.changed.length === 0 && unsaved.ignored.length === 0) {
 						unmountNodeModulesLink(createdWorktreePath);
 						try {
 							execFileSync("git", ["-C", path.resolve(params.worktree.repoRoot), "worktree", "remove", "--force", createdWorktreePath], { stdio: "ignore" });

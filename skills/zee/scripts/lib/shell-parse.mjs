@@ -355,7 +355,9 @@ export function stripLeadingEnvAssignments(tokens) {
       idx += 1;
       continue;
     }
-    if (tokens[idx] === "env") {
+    // 包装命令按命令名识别：/usr/bin/timeout、C:/tools/nohup.exe 与 timeout 同等处理
+    const name = exeBasename(tokens[idx]);
+    if (name === "env") {
       idx += 1;
       while (idx < tokens.length) {
         const t = tokens[idx];
@@ -365,7 +367,7 @@ export function stripLeadingEnvAssignments(tokens) {
       }
       continue;
     }
-    if (tokens[idx] === "sudo") {
+    if (name === "sudo") {
       idx += 1;
       while (idx < tokens.length) {
         const t = tokens[idx];
@@ -376,7 +378,7 @@ export function stripLeadingEnvAssignments(tokens) {
       continue;
     }
     // 只改变执行方式、不改变被执行命令的包装前缀
-    if (tokens[idx] === "command" || tokens[idx] === "builtin") {
+    if (name === "command" || name === "builtin") {
       idx += 1;
       while (idx < tokens.length && tokens[idx].startsWith("-")) {
         const opt = tokens[idx];
@@ -387,9 +389,9 @@ export function stripLeadingEnvAssignments(tokens) {
       }
       continue;
     }
-    const wrapperValueOpts = WRAPPER_VALUE_OPTS.get(tokens[idx]);
+    const wrapperValueOpts = WRAPPER_VALUE_OPTS.get(name);
     if (wrapperValueOpts) {
-      const isTimeout = tokens[idx] === "timeout";
+      const isTimeout = name === "timeout";
       idx += 1;
       while (idx < tokens.length && tokens[idx].startsWith("-")) {
         if (tokens[idx] === "--") { idx += 1; break; }
@@ -701,7 +703,8 @@ export function extractShellRedirectTargets(segment) {
       while (k < segment.length) {
         const c = segment[k];
         if (tq) {
-          if (c === "\\" && tq === '"' && k + 1 < segment.length) { tok += segment[k + 1]; k += 2; continue; }
+          // 与 tokenizeShell 一致：反斜杠只转义 shell 特殊字符，C:\dir、.agents\x 这类路径分隔符原样保留
+          if (c === "\\" && tq === '"' && isShellEscapeTarget(segment[k + 1])) { tok += segment[k + 1]; k += 2; continue; }
           if (c === tq) { tq = null; k += 1; continue; }
           tok += c;
           k += 1;
@@ -709,7 +712,7 @@ export function extractShellRedirectTargets(segment) {
         }
         if (c === "'" || c === '"') { tq = c; k += 1; continue; }
         if (/[\s;|&<>()]/.test(c)) break;
-        if (c === "\\" && k + 1 < segment.length) { tok += segment[k + 1]; k += 2; continue; }
+        if (c === "\\" && isShellEscapeTarget(segment[k + 1])) { tok += segment[k + 1]; k += 2; continue; }
         tok += c;
         k += 1;
       }

@@ -87,6 +87,16 @@
   - 新增特征测试：9 类 worktree（ancestor 合并、squash 合并、未合并、detached 已合并与未合并、有改动、有被忽略数据、活跃锁、与基线同一提交）在只读、`--base main`、`--prune-safe` 三种模式下的分桶与回收结果，以及非 Git 目录的报错。
   - 新旧对照：6 个 worktree 的基准仓库上，只读、`--base main`、`--base HEAD`、不存在的 `--base`、`--prune-safe` 与非 Git 目录的输出和退出码一致；ABAB 交替 5 轮，中位数 2003ms → 832ms。
   - `worktree-create` 未改：它只执行 5～7 次 git，而且分支存在性检查不能改成一次读出全部 ref（Windows 上 loose ref 不区分大小写、packed ref 区分大小写，结果会变）。
+- **修复两轮审查发现的守卫漏洞（审查范围 `fedba9a..37172a4` 与 `8a7a4dc`）**：
+  - 嵌套 shell 沿用外层 `cd` 之后的目录：`cd .agents && bash -c 'printf x > zee.project.json'`、`$(...)`、`sh -c` 套 `bash -c` 现在按外层到过的每个目录解析相对路径（`pi-extension/worker-guard.ts`）。
+  - 包装命令按命令名识别：`/usr/bin/timeout`、`/usr/bin/sudo`、`/usr/bin/env`、`C:/tools/nohup.exe` 与 `timeout`、`sudo` 等同等剥离，删除检测与写入检测都生效（`shell-parse.mjs` 的 `stripLeadingEnvAssignments`）。
+  - 重定向目标里的反斜杠只转义 shell 特殊字符：PowerShell `'x' > .agents\zee.project.json` 不再被解析成 `.agentszee.project.json`（`extractShellRedirectTargets`）。
+  - `find` 与 `sort` 不再整体当作只读命令：`find -delete`、`find -exec <写命令>`、`-fprint`、`-fls`、`sort -o`、`--output` 按写入处理；`find -exec grep` 和普通 `sort` 照常放行。
+  - `git -C <dir> rm|mv|restore|checkout` 的路径相对 `<dir>` 解析。
+  - `.agents` 目录本身受保护：`rm -r .agents`、`mv .agents x` 会让项目配置变成"缺失"，现按 `gate:project-policy` 拦截。
+  - `riskPaths`、`denyCommands` 的元素必须是非空字符串，否则整份配置按 `CONFIG_INVALID_SCHEMA` 处理（子代理拦截、主会话告警），不再静默跳过。
+  - `zee_subagent` 自动清理 worktree 时，有被 `.gitignore` 忽略的本地数据也保留，与 `worktree-create` 和 `cleanup-worktrees` 一致（`pi-extension/index.ts`）。
+  - 新旧对照：worker-guard 随机写入命令 20000 轮共 10 万次判定 0 差异；删除检测随机 20000 条 0 放宽、0 抛错。
 
 ### Added — 专项技能与 HUD 扩展能力
 - 从 `cursor/plugins/pstack`（commit `4d5593e`）移植 3 个专项技能，全部只能显式调用：

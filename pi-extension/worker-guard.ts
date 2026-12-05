@@ -30,14 +30,87 @@ import {
 const WRITE_LOCKED_ROLES = new Set(["scout", "architect", "judge", "verifier", "reviewer"]);
 const READ_ONLY_PROGS = new Set([
 	"cat", "bat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg", "ag", "ack",
-	"find", "fd", "ls", "dir", "tree", "stat", "file", "wc", "diff", "cmp", "sha256sum", "shasum",
-	"md5", "md5sum", "jq", "yq", "cut", "sort", "uniq", "tr", "awk", "echo", "printf", "readlink",
+	"fd", "ls", "dir", "tree", "stat", "file", "wc", "diff", "cmp", "sha256sum", "shasum",
+	"md5", "md5sum", "jq", "yq", "cut", "uniq", "tr", "awk", "echo", "printf", "readlink",
 	"realpath", "pwd", "which", "type", "test", "[", "true", "false",
 ]);
 const DIRECT_MUTATE_PROGS = new Set([
 	"tee", "rm", "unlink", "truncate", "touch", "chmod", "chown", "chgrp", "shred",
 ]);
 const TWO_ARG_DEST_PROGS = new Set(["cp", "mv", "ln", "install"]);
+// find 表达式里带一个参数的谓词（参数不是起始路径）
+const FIND_VALUE_PREDICATES = new Set([
+	"-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex", "-lname", "-ilname",
+	"-type", "-xtype", "-maxdepth", "-mindepth", "-newer", "-anewer", "-cnewer", "-perm", "-size", "-user", "-group",
+	"-uid", "-gid", "-mtime", "-mmin", "-atime", "-amin", "-ctime", "-cmin", "-links", "-inum", "-samefile",
+	"-printf", "-fstype", "-regextype", "-used",
+]);
+const FIND_LITERAL_NAME_PREDICATES = new Set(["-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename"]);
+const FIND_EXEC_ACTIONS = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
+const FIND_FILE_OUTPUT_ACTIONS = new Set(["-fprint", "-fprint0", "-fls", "-fprintf"]);
+
+/** find 会写入或删除的路径：-delete / -exec 写命令删改的起始目录与字面量 -name 命中项，-fprint 等的输出文件 */
+function collectFindWriteTargets(args: string[]): string[] {
+	const targets: string[] = [];
+	const starts: string[] = [];
+	let i = 0;
+	while (i < args.length && !args[i].startsWith("-") && args[i] !== "(" && args[i] !== "!") {
+		const p = normalizeCandidateTokenPath(args[i]);
+		if (p) starts.push(p);
+		i += 1;
+	}
+	if (starts.length === 0) starts.push(".");
+	const literalNames: string[] = [];
+	let mutates = false;
+	for (; i < args.length; i++) {
+		const a = args[i];
+		if (a === "-delete") { mutates = true; continue; }
+		if (FIND_FILE_OUTPUT_ACTIONS.has(a)) {
+			const out = normalizeCandidateTokenPath(args[i + 1] || "");
+			if (out) targets.push(out);
+			i += a === "-fprintf" ? 2 : 1;
+			continue;
+		}
+		if (FIND_EXEC_ACTIONS.has(a)) {
+			let j = i + 1;
+			const execTokens: string[] = [];
+			while (j < args.length && args[j] !== ";" && args[j] !== "+") execTokens.push(args[j++]);
+			const execVerb = exeBasename(stripLeadingEnvAssignments(execTokens)[0] || "");
+			// 只读命令（grep、cat 等）不算写入；其余命令（rm、mv、sh -c 等）一律按会删改命中项处理
+			if (execVerb && !READ_ONLY_PROGS.has(execVerb)) mutates = true;
+			i = j;
+			continue;
+		}
+		if (FIND_VALUE_PREDICATES.has(a)) {
+			const value = args[i + 1] || "";
+			if (FIND_LITERAL_NAME_PREDICATES.has(a) && value && !/[*?[\]\\]/.test(value)) literalNames.push(value);
+			i += 1;
+		}
+	}
+	if (mutates) {
+		for (const start of starts) {
+			targets.push(start);
+			for (const name of literalNames) targets.push(name.includes("/") ? name : path.join(start, name));
+		}
+	}
+	return targets;
+}
+
+/** sort -o FILE / -oFILE / --output=FILE / --output FILE 的输出文件 */
+function collectSortWriteTargets(args: string[]): string[] {
+	const targets: string[] = [];
+	for (let i = 0; i < args.length; i++) {
+		const a = args[i];
+		if (a === "--") break;
+		let out = "";
+		if ((a === "-o" || a === "--output") && i + 1 < args.length) out = args[++i];
+		else if (a.startsWith("--output=")) out = a.slice("--output=".length);
+		else if (/^-[A-Za-z]*o.+/.test(a) && !a.startsWith("--")) out = a.slice(a.indexOf("o") + 1);
+		const p = normalizeCandidateTokenPath(out);
+		if (p) targets.push(p);
+	}
+	return targets;
+}
 const PS_MUTATE_PROGS = new Set([
 	"set-content", "add-content", "out-file", "sc", "ac", "remove-item", "ri", "move-item", "mi", "copy-item", "cpi", "clear-content", "clc",
 	"new-item", "ni", "rename-item", "rni", "tee-object", "export-csv", "epcsv", "export-clixml",
@@ -125,6 +198,16 @@ function collectCandidateWriteTargetsFromSegment(segment: string, cwd?: string):
 		return targets;
 	}
 
+	if (verb === "find") {
+		targets.push(...collectFindWriteTargets(cleanArgs));
+		return targets;
+	}
+
+	if (verb === "sort") {
+		targets.push(...collectSortWriteTargets(cleanArgs));
+		return targets;
+	}
+
 	if (verb === "dd") {
 		for (const a of cleanArgs) {
 			if (/^of=/i.test(a)) {
@@ -191,9 +274,15 @@ function collectCandidateWriteTargetsFromSegment(segment: string, cwd?: string):
 
 	if (verb === "git") {
 		let subIdx = 0;
+		let gitDir = "";
 		while (subIdx < cleanArgs.length && cleanArgs[subIdx].startsWith("-")) {
 			const opt = cleanArgs[subIdx];
-			if (["-C", "-c", "--git-dir", "--work-tree", "--namespace"].includes(opt) && subIdx + 1 < cleanArgs.length) subIdx += 2;
+			if (opt === "-C" && subIdx + 1 < cleanArgs.length) {
+				// 多个 -C 依次叠加；路径参数相对最终目录解析
+				const dir = normalizeCandidateTokenPath(cleanArgs[subIdx + 1]);
+				if (dir) gitDir = gitDir && !path.isAbsolute(dir) ? path.join(gitDir, dir) : dir;
+				subIdx += 2;
+			} else if (["-c", "--git-dir", "--work-tree", "--namespace"].includes(opt) && subIdx + 1 < cleanArgs.length) subIdx += 2;
 			else subIdx += 1;
 		}
 		const sub = (cleanArgs[subIdx] || "").toLowerCase();
@@ -248,7 +337,7 @@ function collectCandidateWriteTargetsFromSegment(segment: string, cwd?: string):
 			}
 			for (const a of pathArgs) {
 				const p = normalizeCandidateTokenPath(a);
-				if (p) targets.push(p);
+				if (p) targets.push(gitDir && !path.isAbsolute(p) ? path.join(gitDir, p) : p);
 			}
 		}
 		return targets;
@@ -339,20 +428,32 @@ function collectBashWriteTargets(command: string, cwd: string): { raw: string; a
 	const trimmed = String(command || "").trim();
 	if (!trimmed) return [];
 	const results: { raw: string; abs: string }[] = [];
-	// getAllNestedCommands 会展开喂给 shell 的 heredoc 正文，其余 heredoc 正文按数据丢弃
-	for (const cmd of getAllNestedCommands(trimmed, 5)) {
-		let virtualCwd = cwd || process.cwd();
-		for (const seg of splitShellSegments(cmd)) {
-			const cd = parseCdCommand(stripLeadingEnvAssignments(tokenizeShell(seg)));
-			if (cd) {
-				if (cd.dir) virtualCwd = resolveCandidatePath(cd.dir, virtualCwd);
-				continue;
-			}
-			for (const raw of collectCandidateWriteTargetsFromSegment(seg, virtualCwd)) {
-				results.push({ raw, abs: resolveCandidatePath(raw, virtualCwd) });
+	const seen = new Set<string>();
+	const baseCwd = cwd || process.cwd();
+	// 外层命令里 cd 到过的全部目录。嵌套命令（bash -c、$(...)、eval、heredoc）可能在其中任一目录执行，
+	// 所以嵌套命令的相对路径按每个候选目录各解析一遍（宁可多拦，不可漏拦）
+	const visitedDirs = new Set<string>([baseCwd]);
+	// getAllNestedCommands 会展开喂给 shell 的 heredoc 正文，其余 heredoc 正文按数据丢弃；第一项是最外层命令
+	getAllNestedCommands(trimmed, 5).forEach((cmd, idx) => {
+		const startDirs = idx === 0 ? [baseCwd] : [...visitedDirs];
+		for (const startDir of startDirs) {
+			let virtualCwd = startDir;
+			for (const seg of splitShellSegments(cmd)) {
+				const cd = parseCdCommand(stripLeadingEnvAssignments(tokenizeShell(seg)));
+				if (cd) {
+					if (cd.dir) virtualCwd = resolveCandidatePath(cd.dir, virtualCwd);
+					visitedDirs.add(virtualCwd);
+					continue;
+				}
+				for (const raw of collectCandidateWriteTargetsFromSegment(seg, virtualCwd)) {
+					const abs = resolveCandidatePath(raw, virtualCwd);
+					if (seen.has(abs)) continue;
+					seen.add(abs);
+					results.push({ raw, abs });
+				}
 			}
 		}
-	}
+	});
 	return results;
 }
 

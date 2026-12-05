@@ -82,9 +82,10 @@
 - **`cleanup-worktrees` 并行查询各 worktree 的 git 状态**：
   - 原先每个 worktree 依次执行 `git status`、`merge-base --is-ancestor` 和 squash 判定（merge-base、diff、patch-id、log），默认基线的 6 个候选引用也逐个 `rev-parse`。现在候选引用并行解析，各 worktree 的只读查询最多 8 个同时进行；分桶、回收和输出仍按 `git worktree list` 的顺序逐个处理。
   - `--prune-safe` 删除前对将被回收的 worktree 再执行一次 `git status`，防止并行查询之后才写入的数据被删除。
+  - 异步执行的 git 保持原来的失败判定：squash 判定里的 `diff`、`patch-id`、`log` 按 stdout 与 stderr 合计计算缓冲上限（超过即按未合并处理），`git diff` 的 stderr 照常转发到 `zee-tool` 的 stderr，并按 worktree 顺序输出。新增测试：stdout 与 stderr 各不到 10MiB、合计超过时，worktree 保留为 `review_unmerged`。
   - 新增 `listUnsavedWorktreeEntriesAsync`（`skills/zee/scripts/lib/repo-utils.mjs`），与同步版共用同一套判定。
   - 新增特征测试：9 类 worktree（ancestor 合并、squash 合并、未合并、detached 已合并与未合并、有改动、有被忽略数据、活跃锁、与基线同一提交）在只读、`--base main`、`--prune-safe` 三种模式下的分桶与回收结果，以及非 Git 目录的报错。
-  - 新旧对照：6 个 worktree 的基准仓库上，只读、`--base main`、`--base HEAD`、不存在的 `--base`、`--prune-safe` 与非 Git 目录的输出和退出码一致；ABAB 交替 7 轮，中位数 2257ms → 1006ms。
+  - 新旧对照：6 个 worktree 的基准仓库上，只读、`--base main`、`--base HEAD`、不存在的 `--base`、`--prune-safe` 与非 Git 目录的输出和退出码一致；ABAB 交替 5 轮，中位数 2003ms → 832ms。
   - `worktree-create` 未改：它只执行 5～7 次 git，而且分支存在性检查不能改成一次读出全部 ref（Windows 上 loose ref 不区分大小写、packed ref 区分大小写，结果会变）。
 
 ### Added — 专项技能与 HUD 扩展能力

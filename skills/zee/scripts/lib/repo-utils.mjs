@@ -5,7 +5,7 @@
  * 的公共逻辑，消除三处重复实现与跨平台漂移。
  */
 
-import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -275,14 +275,33 @@ export function listUnsavedWorktreeEntries(wtPath) {
   return unsavedEntriesFromStatus(wtPath, raw);
 }
 
-/** listUnsavedWorktreeEntries 的异步版：多个 worktree 可以并行查询，判定规则完全相同 */
+/**
+ * listUnsavedWorktreeEntries 的异步版：多个 worktree 可以并行查询，判定规则完全相同。
+ * 与同步版一样丢弃 stderr、stdout 超过 1MiB 或退出码非 0 时按 git status 失败处理。
+ */
 export function listUnsavedWorktreeEntriesAsync(wtPath) {
   return new Promise((resolve) => {
-    const child = execFile("git", ["-C", wtPath, ...UNSAVED_STATUS_ARGS], { encoding: "utf8", maxBuffer: 1024 * 1024 }, (error, stdout) => {
-      resolve(unsavedEntriesFromStatus(wtPath, error ? null : stdout));
+    const chunks = [];
+    let size = 0;
+    let failed = false;
+    let settled = false;
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      resolve(unsavedEntriesFromStatus(wtPath, !failed && code === 0 ? Buffer.concat(chunks).toString("utf8") : null));
+    };
+    const child = spawn("git", ["-C", wtPath, ...UNSAVED_STATUS_ARGS], { stdio: ["ignore", "pipe", "ignore"] });
+    child.stdout.on("data", (chunk) => {
+      if (failed) return;
+      chunks.push(chunk);
+      size += chunk.length;
+      if (size > 1024 * 1024) {
+        failed = true;
+        child.kill();
+      }
     });
-    child.stdin?.on("error", () => {});
-    child.stdin?.end();
+    child.on("error", () => { failed = true; finish(null); });
+    child.on("close", (code) => finish(code));
   });
 }
 

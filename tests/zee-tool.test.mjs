@@ -2168,3 +2168,46 @@ test("cleanup-worktrees 分类矩阵：各类 worktree 的 bucket、合并方式
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test("cleanup-worktrees squash 判定：diff 的 stdout 与 stderr 合计超过 10MiB 时按未合并处理，diff 的 stderr 照常输出", () => {
+  const repo = initGitRepo("zee-wt-buffer-");
+  const wtPath = `${repo}-wt`;
+  const helperDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-wt-textconv-"));
+  const git = (dir, ...args) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 80 * 1024 * 1024 });
+  try {
+    git(repo, "config", "core.autocrlf", "false");
+    fs.writeFileSync(path.join(repo, ".gitattributes"), "a.txt diff=zeebuf\n");
+    fs.writeFileSync(path.join(repo, "a.txt"), "base\n");
+    git(repo, "add", ".");
+    git(repo, "commit", "-qm", "base");
+    git(repo, "worktree", "add", "-qb", "feature", wtPath);
+    fs.appendFileSync(path.join(wtPath, "a.txt"), `${"x".repeat(6 * 1024 * 1024)}\n`);
+    git(wtPath, "add", ".");
+    git(wtPath, "commit", "-qm", "big change");
+    git(repo, "merge", "--squash", "feature");
+    git(repo, "commit", "-qm", "squashed");
+    // textconv 每次向 stderr 写 3MiB：diff 两次调用共 6MiB stderr，加 6MiB stdout，单流都不到 10MiB，合计超过
+    const helper = path.join(helperDir, "textconv.cjs").replace(/\\/g, "/");
+    fs.writeFileSync(helper, "const fs=require('node:fs');fs.writeFileSync(2,Buffer.alloc(3*1024*1024,'w'));process.stdout.write(fs.readFileSync(process.argv[2]));\n");
+    git(repo, "config", "diff.zeebuf.textconv", `"${process.execPath.replace(/\\/g, "/")}" "${helper}"`);
+
+    // 用子进程跑真实 CLI：旧实现的 diff stderr 直接写到进程 stderr，进程内 run() 收不到
+    const res = spawnSync(process.execPath, [ZEE_TOOL, "cleanup-worktrees", repo, "--prune-safe"], {
+      encoding: "utf8",
+      maxBuffer: 80 * 1024 * 1024,
+      env: { ...TOOL_BASE_ENV, ZEE_RUNS_ROOT: TEST_RUNS_ROOT },
+    });
+    assert.equal(res.status, 0, res.stderr.slice(0, 500));
+    const feature = JSON.parse(res.stdout).worktrees.find((w) => w.branch === "feature");
+    assert.equal(feature.mergedIntoBase, false);
+    assert.equal(feature.bucket, "review_unmerged");
+    assert.equal(feature.pruned, false);
+    assert.equal(fs.existsSync(wtPath), true);
+    assert.ok(res.stderr.includes("w".repeat(4096)), "diff 的 stderr 应转发到 zee-tool 的 stderr");
+  } finally {
+    try { execFileSync("git", ["-C", repo, "worktree", "remove", "--force", wtPath], { stdio: "ignore" }); } catch {}
+    fs.rmSync(wtPath, { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(helperDir, { recursive: true, force: true });
+  }
+});

@@ -2010,3 +2010,54 @@ test("进程内 run() 与 CLI 子进程输出、退出码一致，调用后恢�
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("provider-health 默认路径与默认冷却时长在调用时读环境变量：进程内 run() 换 env 后与 CLI 一致", async () => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "zee-health-env-")));
+  const homeA = path.join(tmp, "home-a");
+  const homeB = path.join(tmp, "home-b");
+  fs.mkdirSync(homeA, { recursive: true });
+  fs.mkdirSync(homeB, { recursive: true });
+  const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, ZEE_COOLDOWN_429_MS: process.env.ZEE_COOLDOWN_429_MS };
+  const restore = () => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  };
+  try {
+    // 1. 模块在环境 A 下加载（新实例），之后在环境 B 下调用，默认值必须跟随环境 B
+    process.env.HOME = homeA;
+    process.env.USERPROFILE = homeA;
+    process.env.ZEE_COOLDOWN_429_MS = "12000";
+    const fresh = await import(`../skills/zee/scripts/lib/provider-health.mjs?env-probe=${Date.now()}`);
+    process.env.HOME = homeB;
+    process.env.USERPROFILE = homeB;
+    delete process.env.ZEE_COOLDOWN_429_MS;
+    const prevHealthPath = process.env.ZEE_PROVIDER_HEALTH_PATH;
+    delete process.env.ZEE_PROVIDER_HEALTH_PATH;
+    try {
+      assert.equal(fresh.resolveProviderHealthPath(), path.join(homeB, ".local", "state", "zee", "provider-health.json"));
+      assert.equal(fresh.classifyTransientProviderFailure({ errorMessage: "HTTP 429 Too Many Requests" }).ttlMs, 30 * 60 * 1000);
+    } finally {
+      if (prevHealthPath !== undefined) process.env.ZEE_PROVIDER_HEALTH_PATH = prevHealthPath;
+    }
+    restore();
+
+    // 2. 进程内 run() 与 CLI 子进程在同一份 env 下写同一个默认文件、得到同一个 TTL
+    const envB = { HOME: homeB, USERPROFILE: homeB, ZEE_PROVIDER_HEALTH_PATH: undefined, ZEE_COOLDOWN_429_MS: undefined };
+    const args = ["provider-health", "--record", "review/probe", "--kind", "rate_limit"];
+    const inProc = JSON.parse((await runTool(args, { env: envB })).stdout).recorded;
+    const cliEnv = { ...envB };
+    delete cliEnv.ZEE_PROVIDER_HEALTH_PATH;
+    delete cliEnv.ZEE_COOLDOWN_429_MS;
+    const cli = JSON.parse(runToolCli(args, { env: cliEnv }).stdout).recorded;
+    const expectedPath = path.join(homeB, ".local", "state", "zee", "provider-health.json");
+    assert.equal(inProc.healthPath, expectedPath);
+    assert.equal(cli.healthPath, expectedPath);
+    assert.equal(inProc.ttlMs, cli.ttlMs);
+    assert.equal(fs.existsSync(path.join(homeA, ".local")), false);
+  } finally {
+    restore();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

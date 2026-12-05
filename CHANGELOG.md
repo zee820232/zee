@@ -72,6 +72,7 @@
   - `tests/zee-tool.test.mjs` 改为进程内调用，另加一条冒烟测试核对 9 组参数下 `run()` 与 CLI 子进程的 stdout、stderr、退出码逐字一致；
   - 新旧对照：原 19 个用例的 151 次调用，新 CLI 与旧 CLI 归一化后全部一致（只有 `doctor` 统计的本仓库未提交改动数随工作区变化）；进程内 `run()` 与旧 CLI 的差别只有 git 子进程自己写的 `Preparing worktree ...` 提示，它直接写到宿主 stderr，不进 `run()` 的返回值；
   - `zee-tool.test.mjs` 耗时 39.1s → 24.8s（不含新增冒烟测试）；`npm test` 同机前后各跑一次 47.3s → 29.9s。剩余时间主要花在用例自己起的 git 进程上。
+  - `provider-health.mjs` 的默认记录路径（`~/.local/state/zee/provider-health.json`）与 `ZEE_COOLDOWN_429_MS` / `ZEE_COOLDOWN_5XX_MS` 原先在模块加载时读取，进程内换 `env` 调 `run()` 会写到加载时的 HOME、沿用加载时的冷却时长；现改为调用时读取（导出 `defaultProviderHealthPath()`，`DEFAULT_PROVIDER_HEALTH_PATH` 常量移除）。附带变化：`ZEE_COOLDOWN_*` 为负数或 `Infinity` 时原先原样生效，现在回落到默认值（30 分钟 / 5 分钟），与 0、非数字的处理一致。
 
 ### Added — 专项技能与 HUD 扩展能力
 - 从 `cursor/plugins/pstack`（commit `4d5593e`）移植 3 个专项技能，全部只能显式调用：

@@ -12,9 +12,13 @@ import { atomicWriteJson, withFileLock } from "./fs-atomic.mjs";
 import { redactSensitiveText, stripAnsiAndControl } from "./repo-utils.mjs";
 import { readZeeConfig, resolveZeeConfigPath } from "./zee-config.mjs";
 
-export const DEFAULT_PROVIDER_HEALTH_PATH = path.join(os.homedir(), ".local", "state", "zee", "provider-health.json");
-export const DEFAULT_429_COOLDOWN_MS = Number(process.env.ZEE_COOLDOWN_429_MS) || 30 * 60 * 1000;
-export const DEFAULT_5XX_COOLDOWN_MS = Number(process.env.ZEE_COOLDOWN_5XX_MS) || 5 * 60 * 1000;
+// 默认路径与冷却时长都在调用时读 HOME 和 ZEE_COOLDOWN_*：同一进程内换 env 调用（zee-tool run()）须与新起 CLI 一致
+export const DEFAULT_429_COOLDOWN_MS = 30 * 60 * 1000;
+export const DEFAULT_5XX_COOLDOWN_MS = 5 * 60 * 1000;
+
+export function defaultProviderHealthPath() {
+  return path.join(os.homedir(), ".local", "state", "zee", "provider-health.json");
+}
 
 const RATE_LIMIT_RE =
   /\b429\b|rate[\s_-]*limit|too many requests|quota[\s_-]*exhausted|insufficient_quota|resource_exhausted|quota exceeded/i;
@@ -37,7 +41,7 @@ export function resolveProviderHealthPath(explicitPath) {
   }
   const envPath = process.env.ZEE_PROVIDER_HEALTH_PATH?.trim();
   if (envPath) return path.resolve(envPath);
-  return DEFAULT_PROVIDER_HEALTH_PATH;
+  return defaultProviderHealthPath();
 }
 
 export function makeModelHealthKey(provider, model) {

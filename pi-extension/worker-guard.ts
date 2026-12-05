@@ -200,7 +200,10 @@ function collectFindWriteTargets(args: string[], cwd?: string): string[] {
 			const execCommand = execTokens
 				.map((t) => (t === "{}" ? FIND_MATCH_PLACEHOLDER : `'${t.replace(/'/g, "'\\''")}'`))
 				.join(" ");
-			if (a === "-execdir" || a === "-okdir") execDirCommands.push(execCommand);
+			// 只读命令（grep 等）在命中目录里执行也不会写文件，不需要按目录展开
+			if (a === "-execdir" || a === "-okdir") {
+				if (execVerb && !READ_ONLY_PROGS.has(execVerb)) execDirCommands.push(execCommand);
+			}
 			else {
 				for (const t of collectBashWriteTargets(execCommand, baseCwd)) {
 					if (!t.abs.includes(FIND_MATCH_PLACEHOLDER)) targets.push(t.abs);

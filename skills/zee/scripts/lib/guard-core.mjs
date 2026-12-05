@@ -309,8 +309,11 @@ export function riskPathsMayReachInside(rawDir, cwd) {
       const cleanRaw = String(rawEntry).trim().replace(/\\/g, "/").replace(/^\.\//, "");
       const wild = cleanRaw.search(/[*?[]/);
       const literal = norm(wild < 0 ? cleanRaw : cleanRaw.slice(0, wild));
-      // 通配符之前的字面前缀与目录互为前缀，就可能命中目录里的条目
-      if (literal.startsWith(dirKey) || (wild >= 0 && dirKey.startsWith(literal))) return true;
+      // 三种情况要进入目录：riskPath 在目录里面；riskPath 就是这个目录或它的上级（整个目录受保护）；
+      // 通配符之前的字面前缀与目录互为前缀
+      const literalDir = literal.replace(/\/+$/, "");
+      if (literal.startsWith(dirKey) || (literalDir && dirKey.startsWith(`${literalDir}/`))) return true;
+      if (wild >= 0 && dirKey.startsWith(literal)) return true;
     }
   }
   return false;

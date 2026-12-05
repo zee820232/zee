@@ -3089,3 +3089,38 @@ test("审查 r6 第三轮回归：find -execdir 相对路径、POSIX 字符类�
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test("审查 r6 第四轮回归：riskPaths 写整个 node_modules 目录时 find 照常进入，只读 -execdir 在大量目录下不误拦", async () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "zee-r6d-"));
+  const saved = Object.fromEntries(["ZEE_WORKER", "ZEE_ROLE", "ZEE_ALLOW_GATE_BOOTSTRAP", "ZEE_BUS_DIR"].map((k) => [k, process.env[k]]));
+  try {
+    for (const d of [".agents", "src", "node_modules/pkg"]) fs.mkdirSync(path.join(repo, d), { recursive: true });
+    fs.writeFileSync(path.join(repo, ".agents", "zee.project.json"), JSON.stringify({ riskPaths: ["node_modules"] }), "utf8");
+    for (const f of ["src/a.ts", "node_modules/vendor-private.txt", "node_modules/pkg/index.js"]) fs.writeFileSync(path.join(repo, f), "x", "utf8");
+    for (let i = 0; i < 2100; i++) {
+      const d = path.join(repo, "src", `d${i}`);
+      fs.mkdirSync(d);
+      fs.writeFileSync(path.join(d, "a.ts"), "x", "utf8");
+    }
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    process.env.ZEE_WORKER = "1";
+    process.env.ZEE_ROLE = "coder";
+    delete process.env.ZEE_ALLOW_GATE_BOOTSTRAP;
+    delete process.env.ZEE_BUS_DIR;
+    const blocked = async (command) => {
+      const m = createMockPi({ cwd: repo });
+      zeeWorkerGuard(m.pi);
+      return (await m.emit("tool_call", { toolName: "bash", input: { command } }))?.block === true;
+    };
+    for (const cmd of ["find . -name vendor-private.txt -delete", "find . -name index.js -delete"]) assert.equal(await blocked(cmd), true, `${cmd} 必须拦截`);
+    for (const cmd of ["find src -name '*.ts' -execdir grep x {} \\;", "find src -name '*.ts' -okdir cat {} \\;"]) {
+      assert.equal(await blocked(cmd), false, `${cmd} 应放行`);
+    }
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

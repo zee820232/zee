@@ -49,8 +49,61 @@ const FIND_LITERAL_NAME_PREDICATES = new Set(["-name", "-iname", "-path", "-ipat
 const FIND_EXEC_ACTIONS = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
 const FIND_FILE_OUTPUT_ACTIONS = new Set(["-fprint", "-fprint0", "-fls", "-fprintf"]);
 
-/** find 会写入或删除的路径：-delete / -exec 写命令删改的起始目录与字面量 -name 命中项，-fprint 等的输出文件 */
-function collectFindWriteTargets(args: string[]): string[] {
+const FIND_WALK_LIMIT = 20000;
+// 不进入这些目录：.git 不是工作区文件，node_modules 体量大且不放门禁文件
+const FIND_SKIP_DIRS = new Set([".git", "node_modules"]);
+const FIND_MATCH_PLACEHOLDER = "__zee_find_match__";
+
+function findGlobToRegExp(glob: string, matchSlash: boolean, ignoreCase: boolean): RegExp {
+	let re = "";
+	for (let i = 0; i < glob.length; i++) {
+		const c = glob[i];
+		if (c === "*") re += matchSlash ? ".*" : "[^/]*";
+		else if (c === "?") re += matchSlash ? "." : "[^/]";
+		else if (c === "[") {
+			const end = glob.indexOf("]", i + 2);
+			if (end < 0) re += "\\[";
+			else {
+				re += `[${glob.slice(i + 1, end).replace(/^!/, "^").replace(/\\/g, "\\\\")}]`;
+				i = end;
+			}
+		} else if (c === "\\" && i + 1 < glob.length) re += glob[++i].replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+		else re += c.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+	}
+	return new RegExp(`^${re}$`, ignoreCase ? "i" : "");
+}
+
+/**
+ * find 会删改的磁盘条目：按起始目录遍历，按 -name/-iname/-path/-ipath 过滤（多个条件按"任一命中"放宽，
+ * 遇到 -regex、!、-not、-o 时不过滤），条目过多时退化为整个起始目录下的 .agents 目录（按门禁保护拦截）
+ */
+function listFindMatches(startAbs: string, displayStart: string, filters: { re: RegExp; onPath: boolean }[], maxDepth: number): string[] {
+	const out: string[] = [];
+	let seenCount = 0;
+	const queue: { abs: string; rel: string; depth: number }[] = [{ abs: startAbs, rel: displayStart, depth: 0 }];
+	while (queue.length > 0) {
+		const cur = queue.shift() as { abs: string; rel: string; depth: number };
+		let entries: fs.Dirent[] = [];
+		try {
+			entries = fs.readdirSync(cur.abs, { withFileTypes: true });
+		} catch {
+			continue;
+		}
+		for (const ent of entries) {
+			seenCount += 1;
+			if (seenCount > FIND_WALK_LIMIT) return [...out, path.join(startAbs, ".agents")];
+			const abs = path.join(cur.abs, ent.name);
+			const rel = `${cur.rel.replace(/\/+$/, "")}/${ent.name}`;
+			const hit = filters.length === 0 || filters.some((f) => f.re.test(f.onPath ? rel : ent.name));
+			if (hit) out.push(abs);
+			if (ent.isDirectory() && !FIND_SKIP_DIRS.has(ent.name) && cur.depth + 1 < maxDepth) queue.push({ abs, rel, depth: cur.depth + 1 });
+		}
+	}
+	return out;
+}
+
+/** find 会写入或删除的路径：-delete / -exec 写命令删改的命中条目、-exec 命令自身的写入目标、-fprint 等的输出文件 */
+function collectFindWriteTargets(args: string[], cwd?: string): string[] {
 	const targets: string[] = [];
 	const starts: string[] = [];
 	let i = 0;
@@ -60,11 +113,15 @@ function collectFindWriteTargets(args: string[]): string[] {
 		i += 1;
 	}
 	if (starts.length === 0) starts.push(".");
-	const literalNames: string[] = [];
+	const baseCwd = cwd || process.cwd();
+	const filters: { re: RegExp; onPath: boolean }[] = [];
+	let filterUnreliable = false;
+	let maxDepth = Number.POSITIVE_INFINITY;
 	let mutates = false;
 	for (; i < args.length; i++) {
 		const a = args[i];
 		if (a === "-delete") { mutates = true; continue; }
+		if (a === "!" || a === "-not" || a === "-o" || a === "-or" || a === "-regex" || a === "-iregex") filterUnreliable = true;
 		if (FIND_FILE_OUTPUT_ACTIONS.has(a)) {
 			const out = normalizeCandidateTokenPath(args[i + 1] || "");
 			if (out) targets.push(out);
@@ -76,21 +133,39 @@ function collectFindWriteTargets(args: string[]): string[] {
 			const execTokens: string[] = [];
 			while (j < args.length && args[j] !== ";" && args[j] !== "+") execTokens.push(args[j++]);
 			const execVerb = exeBasename(stripLeadingEnvAssignments(execTokens)[0] || "");
-			// 只读命令（grep、cat 等）不算写入；其余命令（rm、mv、sh -c 等）一律按会删改命中项处理
+			// 只读命令（grep、cat 等）不算删改命中项；其余命令（rm、mv、sh -c 等）一律按会删改处理
 			if (execVerb && !READ_ONLY_PROGS.has(execVerb)) mutates = true;
+			// -exec 命令自身的写入目标（如 -exec cp src/a.ts .agents/zee.project.json）：{} 换成占位路径后按普通命令解析
+			const execCommand = execTokens
+				.map((t) => (t === "{}" ? FIND_MATCH_PLACEHOLDER : `'${t.replace(/'/g, "'\\''")}'`))
+				.join(" ");
+			for (const t of collectBashWriteTargets(execCommand, baseCwd)) {
+				if (!t.abs.includes(FIND_MATCH_PLACEHOLDER)) targets.push(t.abs);
+			}
 			i = j;
+			continue;
+		}
+		if (a === "-maxdepth") {
+			const n = Number(args[i + 1]);
+			if (Number.isInteger(n) && n >= 0) maxDepth = n;
+			i += 1;
 			continue;
 		}
 		if (FIND_VALUE_PREDICATES.has(a)) {
 			const value = args[i + 1] || "";
-			if (FIND_LITERAL_NAME_PREDICATES.has(a) && value && !/[*?[\]\\]/.test(value)) literalNames.push(value);
+			if (FIND_LITERAL_NAME_PREDICATES.has(a) && value) {
+				const onPath = !(a === "-name" || a === "-iname");
+				filters.push({ re: findGlobToRegExp(value, onPath, a.startsWith("-i")), onPath });
+			}
 			i += 1;
 		}
 	}
 	if (mutates) {
 		for (const start of starts) {
 			targets.push(start);
-			for (const name of literalNames) targets.push(name.includes("/") ? name : path.join(start, name));
+			if (maxDepth === 0) continue;
+			const startAbs = resolveCandidatePath(start, baseCwd);
+			targets.push(...listFindMatches(startAbs, start, filterUnreliable ? [] : filters, maxDepth));
 		}
 	}
 	return targets;
@@ -199,7 +274,7 @@ function collectCandidateWriteTargetsFromSegment(segment: string, cwd?: string):
 	}
 
 	if (verb === "find") {
-		targets.push(...collectFindWriteTargets(cleanArgs));
+		targets.push(...collectFindWriteTargets(cleanArgs, cwd));
 		return targets;
 	}
 

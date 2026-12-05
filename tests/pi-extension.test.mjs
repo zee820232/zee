@@ -3000,3 +3000,45 @@ console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("审查 r6 复审回归：find -exec 命令自身的写入目标与 -delete 按通配符命中的受保护文件", async () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "zee-r6b-find-"));
+  const saved = Object.fromEntries(["ZEE_WORKER", "ZEE_ROLE", "ZEE_ALLOW_GATE_BOOTSTRAP", "ZEE_BUS_DIR"].map((k) => [k, process.env[k]]));
+  try {
+    for (const d of [".agents", "src", "scratch"]) fs.mkdirSync(path.join(repo, d), { recursive: true });
+    fs.writeFileSync(path.join(repo, ".agents", "zee.project.json"), JSON.stringify({ riskPaths: ["src/private.txt"] }), "utf8");
+    for (const f of ["src/a.ts", "src/private.txt", "scratch/x.tmp", "scratch/y.json"]) fs.writeFileSync(path.join(repo, f), "x", "utf8");
+    process.env.ZEE_WORKER = "1";
+    process.env.ZEE_ROLE = "coder";
+    delete process.env.ZEE_ALLOW_GATE_BOOTSTRAP;
+    delete process.env.ZEE_BUS_DIR;
+    const blocked = async (command) => {
+      const m = createMockPi({ cwd: repo });
+      zeeWorkerGuard(m.pi);
+      return (await m.emit("tool_call", { toolName: "bash", input: { command } }))?.block === true;
+    };
+    for (const cmd of [
+      "find . -exec touch .agents/zee.project.json \\;",
+      "find . -exec cp src/a.ts .agents/zee.project.json \\;",
+      "find . -name '*.ts' -exec touch .agents/zee.project.json \\;",
+      "find . -name '*.json' -delete",
+      "find src -name 'priv*' -delete",
+      "find . -path './src/*' -exec rm {} +",
+      "find . -iname 'PRIVATE.TXT' -delete",
+      "find . -name '*.txt' -exec sh -c 'rm \"$1\"' _ {} \\;",
+    ]) assert.equal(await blocked(cmd), true, `${cmd} 必须拦截`);
+    for (const cmd of [
+      "find scratch -name '*.json' -delete",
+      "find . -name '*.tmp' -delete",
+      "find src -name '*.ts' -delete",
+      "find . -maxdepth 1 -name '*.tmp' -delete",
+      "find . -name '*.ts' -exec grep -n x {} +",
+    ]) assert.equal(await blocked(cmd), false, `${cmd} 应放行`);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

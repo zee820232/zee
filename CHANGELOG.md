@@ -62,6 +62,10 @@
   - 切词、分段、命令前缀剥离、切目录、命令替换与 heredoc 展开、重定向目标原先分散在 `guard-core.mjs` 与 `worker-guard.ts`（`exeBasename` 等有两份），现在原样搬到 `shell-parse.mjs`，删除检测与写入检测都只调它；`guard-core.mjs` 继续导出原有名字，调用方不用改；
   - 语料固化为 `tests/fixtures/shell-guard-corpus.json`：删除检测 139 条、写入检测 52 条命令 × 检测/coder/reviewer 三种判定；
   - 新旧对照：语料 0 处变化；删除检测 20000 条随机用例 0 放宽、0 抛错；写入检测 20000 轮随机用例（10 万次判定）全部一致。行为不变。
+- **配置文件只有一个读取入口（新增 `skills/zee/scripts/lib/zee-config.mjs`）**：
+  - 原先 `zee-config.json` 的路径解析有 5 份、读取有 4 份（`zee-tool` 的 resolve-model 与 doctor、`provider-health.mjs`、Pi 扩展），`zee.project.json` 的读取有 2 份（`guard-core.mjs` 的缓存读取、`zee-tool` 的 `detectProjectProfile`），各自 `JSON.parse` 加 `try/catch`；现在都调 `zee-config.mjs`，读取结果带错误码（`CONFIG_NOT_FOUND`、`CONFIG_NOT_FILE`、`CONFIG_UNREADABLE`、`CONFIG_INVALID_JSON`、`CONFIG_NOT_OBJECT`），由调用方决定报错、告警还是按没有配置处理；
+  - 新增特征测试：配置缺失、JSON 损坏、内容为 null/数组/数字、配置路径是目录、相对路径与环境变量带空格、缓存改写与失效、项目配置损坏与字段类型错误；
+  - 新旧对照：CLI 102 项、库函数 58 项全部一致。行为不变：各命令的输出文案和退出码与原先相同。
 
 ### Added — 专项技能与 HUD 扩展能力
 - 从 `cursor/plugins/pstack`（commit `4d5593e`）移植 3 个专项技能，全部只能显式调用：

@@ -17,6 +17,7 @@ type FsAtomicModule = typeof import("../skills/zee/scripts/lib/fs-atomic.mjs");
 type RepoUtilsModule = typeof import("../skills/zee/scripts/lib/repo-utils.mjs");
 type RunStoreModule = typeof import("../skills/zee/scripts/lib/run-store.mjs");
 type ShellParseModule = typeof import("../skills/zee/scripts/lib/shell-parse.mjs");
+type ZeeConfigModule = typeof import("../skills/zee/scripts/lib/zee-config.mjs");
 
 type JitiRequireFn = ((id: string) => unknown) & {
 	evalModule?: unknown;
@@ -72,6 +73,9 @@ const runStoreMod = (jitiRequire
 const shellParseMod = (jitiRequire
 	? jitiRequire("../skills/zee/scripts/lib/shell-parse.mjs")
 	: await import("../skills/zee/scripts/lib/shell-parse.mjs")) as ShellParseModule;
+const zeeConfigMod = (jitiRequire
+	? jitiRequire("../skills/zee/scripts/lib/zee-config.mjs")
+	: await import("../skills/zee/scripts/lib/zee-config.mjs")) as ZeeConfigModule;
 
 const compatGuardCore = resolveCompatGuardCore(guardCoreMod);
 
@@ -149,3 +153,5 @@ export const {
 	runStatus,
 	withRunStateLock,
 } = runStoreMod;
+
+export const { readZeeConfigCached } = zeeConfigMod;

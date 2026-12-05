@@ -2711,3 +2711,88 @@ test("shell 守卫语料：worker-guard 对固化语料的写入检测与角色�
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test("配置读取：zee-config.json 损坏、改写与路径解析时 Pi 侧归一与切备保持不变", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zee-pi-cfg-read-"));
+  const prevCfg = process.env.ZEE_CONFIG_PATH;
+  try {
+    const healthPath = path.join(tmp, "health.json");
+    const slot = (family, model) => ({ family, providerInstanceId: "magpie", model, effort: "medium" });
+    const validCfg = {
+      version: 3,
+      harnesses: {
+        pi: {
+          slots: {
+            fast: { prefer: slot("gemini", "auto/gemini-4-hydrogen") },
+            workhorse: { prefer: slot("openai", "auto/gpt-6.2-astra"), backup: slot("claude", "magpie-2/vm/claude-opus-5-5") },
+            adversary: { prefer: slot("openai", "auto/gpt-6-astra"), backup: slot("claude", "magpie-2/vm/claude-sonnet-5-5") },
+          },
+        },
+      },
+    };
+    const write = (name, body) => {
+      const p = path.join(tmp, name);
+      fs.writeFileSync(p, body, "utf8");
+      return p;
+    };
+    const valid = write("valid.json", JSON.stringify(validCfg));
+    const unusable = {
+      broken: write("broken.json", "{"),
+      empty: write("empty.json", ""),
+      null: write("null.json", "null"),
+      array: write("array.json", "[]"),
+      number: write("number.json", "42"),
+      missing: path.join(tmp, "nope.json"),
+      dir: tmp,
+    };
+    const coderFallback = (configPath) =>
+      findHealthyPiFallback({ role: "coder", failedProvider: "magpie", failedModel: "auto/gpt-6.2-astra", configPath, healthPath });
+    delete process.env.ZEE_CONFIG_PATH;
+
+    assert.deepEqual(coderFallback(valid), {
+      provider: "magpie",
+      model: "magpie-2/vm/claude-opus-5-5",
+      family: "claude",
+      slotLabel: "harnesses.pi.slots.workhorse.backup",
+    });
+    const vm = resolvePiProviderModel("vm", "claude-sonnet-5-5", valid);
+    assert.equal(vm.provider, "magpie");
+    assert.equal(vm.model, "magpie-2/vm/claude-sonnet-5-5");
+    assert.equal(vm.normalized, true);
+
+    for (const [name, p] of Object.entries(unusable)) {
+      assert.equal(coderFallback(p), null, `${name}: 配置不可用时没有切备候选`);
+      assert.equal(findHealthyPiFallback({ role: "adversary", authorFamily: "openai", configPath: p, healthPath }), null, `${name}: adversary`);
+      assert.throws(() => resolvePiProviderModel("vm", "claude-sonnet-5-5", p), /不是有效的 Pi provider ID/, name);
+      const only = resolvePiProviderModel(undefined, "gpt-6.2-astra", p);
+      assert.equal(only.provider, undefined, name);
+      assert.equal(only.model, "gpt-6.2-astra", name);
+      assert.equal(only.normalized, false, name);
+    }
+
+    // 路径解析：provider-health 的显式路径去首尾空格；ZEE_CONFIG_PATH 去首尾空格
+    assert.equal(coderFallback(`  ${valid}  `)?.model, "magpie-2/vm/claude-opus-5-5");
+    process.env.ZEE_CONFIG_PATH = `  ${valid}  `;
+    assert.equal(coderFallback(undefined)?.model, "magpie-2/vm/claude-opus-5-5");
+    assert.equal(resolvePiProviderModel("vm", "claude-sonnet-5-5").model, "magpie-2/vm/claude-sonnet-5-5");
+    delete process.env.ZEE_CONFIG_PATH;
+
+    // Pi 侧缓存：改写后重读；损坏时按无配置处理，失败结果不缓存；删除后不再归一
+    const pc = path.join(tmp, "picache.json");
+    const mk = (m) => JSON.stringify({ version: 3, harnesses: { pi: { slots: { fast: { prefer: { providerInstanceId: "magpie", model: m } } } } } });
+    fs.writeFileSync(pc, mk("auto/m-a"), "utf8");
+    assert.equal(resolvePiProviderModel(undefined, "m-a", pc).model, "auto/m-a");
+    fs.writeFileSync(pc, mk("auto/m-bbb"), "utf8");
+    assert.equal(resolvePiProviderModel(undefined, "m-bbb", pc).model, "auto/m-bbb");
+    fs.writeFileSync(pc, "{", "utf8");
+    assert.equal(resolvePiProviderModel(undefined, "m-bbb", pc).normalized, false);
+    fs.writeFileSync(pc, mk("auto/m-cccc"), "utf8");
+    assert.equal(resolvePiProviderModel(undefined, "m-cccc", pc).model, "auto/m-cccc");
+    fs.rmSync(pc);
+    assert.equal(resolvePiProviderModel(undefined, "m-cccc", pc).normalized, false);
+  } finally {
+    if (prevCfg === undefined) delete process.env.ZEE_CONFIG_PATH;
+    else process.env.ZEE_CONFIG_PATH = prevCfg;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

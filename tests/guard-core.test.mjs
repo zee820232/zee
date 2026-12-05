@@ -1172,3 +1172,85 @@ test("shell 守卫语料：evaluateDestructiveCommand 对固化语料的判定�
     fs.rmSync(parent, { recursive: true, force: true });
   }
 });
+
+test("项目配置：zee.project.json 缺失、损坏、类型异常时 denyCommands、riskPaths、简报与缓存保持不变", () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "zee-proj-cfg-"));
+  try {
+    const bodies = {
+      broken: "{",
+      empty: "",
+      null: "null",
+      array: "[]",
+      number: "42",
+      emptyObj: "{}",
+      valid: JSON.stringify({ denyCommands: ["npm publish"], riskPaths: ["secret/**"], trustLevel: "T3" }),
+      typeWrong: JSON.stringify({ denyCommands: "npm publish", riskPaths: "secret/**" }),
+    };
+    const projDir = (name) => path.join(parent, name);
+    const projFile = (name) => path.join(projDir(name), ".agents", "zee.project.json");
+    for (const name of [...Object.keys(bodies), "none", "dir"]) {
+      for (const sub of ["secret", "docs", ".agents"]) fs.mkdirSync(path.join(projDir(name), sub), { recursive: true });
+      fs.writeFileSync(path.join(projDir(name), "secret", "a.txt"), "x", "utf8");
+    }
+    for (const [name, body] of Object.entries(bodies)) fs.writeFileSync(projFile(name), body, "utf8");
+    fs.mkdirSync(projFile("dir"));
+    clearGuardCaches();
+    const briefSection = (d) => {
+      const text = assembleRoleBrief({ role: "coder", repoRoot: d }).text;
+      const idx = text.indexOf("## 项目安全与门禁红线");
+      return idx < 0 ? null : text.slice(idx).split("\n\n")[0];
+    };
+
+    for (const name of ["none", "dir", "broken", "empty", "null", "array", "number", "emptyObj", "typeWrong"]) {
+      const d = projDir(name);
+      assert.equal(checkProjectDenyCommands("npm publish --dry-run", d), null, `${name}: denyCommands`);
+      assert.equal(isProtectedGateOrRiskPath(path.join(d, "secret", "a.txt"), d), null, `${name}: riskPaths`);
+      assert.equal(briefSection(d), null, `${name}: 简报`);
+    }
+    for (const name of ["none", "dir", "broken", "empty", "null", "array", "number"]) {
+      assert.equal(readProjectConfigCached(projFile(name)), null, `${name}: 读取`);
+    }
+    assert.deepEqual(readProjectConfigCached(projFile("emptyObj")), {});
+    assert.deepEqual(readProjectConfigCached(projFile("typeWrong")), JSON.parse(bodies.typeWrong));
+
+    const v = projDir("valid");
+    assert.equal(
+      checkProjectDenyCommands("npm publish --dry-run", v),
+      '命中项目安全红线（.agents/zee.project.json denyCommands: "npm publish"），已硬拦截该命令。',
+    );
+    assert.equal(checkProjectDenyCommands("npm test", v), null);
+    assert.deepEqual(isProtectedGateOrRiskPath(path.join(v, "secret", "a.txt"), v), {
+      protected: true,
+      ruleId: "riskPath:secret/**",
+      relPath: "secret/a.txt",
+    });
+    assert.equal(isProtectedGateOrRiskPath(path.join(v, "docs", "x.md"), v), null);
+    assert.equal(
+      briefSection(v),
+      "## 项目安全与门禁红线 (.agents/zee.project.json)\n- 严禁执行命令 (denyCommands): npm publish\n- 受保护高敏路径 (riskPaths): secret/**",
+    );
+
+    // 缓存：删除后返回 null，重建后读到新内容；按插入顺序最多保留 128 条
+    const vf = projFile("valid");
+    fs.rmSync(vf);
+    assert.equal(readProjectConfigCached(vf), null);
+    fs.writeFileSync(vf, JSON.stringify({ trustLevel: "T2" }), "utf8");
+    assert.deepEqual(readProjectConfigCached(vf), { trustLevel: "T2" });
+    clearGuardCaches();
+    const lruDir = path.join(parent, "lru");
+    fs.mkdirSync(lruDir);
+    const lruFiles = Array.from({ length: 130 }, (_, i) => {
+      const f = path.join(lruDir, `${i}.json`);
+      fs.writeFileSync(f, JSON.stringify({ i }), "utf8");
+      return f;
+    });
+    const first = lruFiles.map((f) => readProjectConfigCached(f));
+    const reread = readProjectConfigCached(lruFiles[0]);
+    assert.deepEqual(reread, { i: 0 });
+    assert.notEqual(reread, first[0], "超过 128 条后最早的一条被淘汰，重新读盘");
+    assert.equal(readProjectConfigCached(lruFiles[129]), first[129], "最近的条目仍在缓存中");
+  } finally {
+    clearGuardCaches();
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});

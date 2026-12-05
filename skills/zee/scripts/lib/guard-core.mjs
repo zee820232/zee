@@ -31,6 +31,7 @@ import {
   stripLeadingEnvAssignments,
   tokenizeShell,
 } from "./shell-parse.mjs";
+import { clearProjectConfigCache, readProjectConfigCached } from "./zee-config.mjs";
 import {
   appendBusEvent,
   redactSensitiveText,
@@ -65,48 +66,11 @@ export function resolveDefaultMaxDelegates(mode) {
   return String(mode || "").toLowerCase() === "night" ? 12 : 40;
 }
 
-const PROJECT_CONFIG_CACHE_MAX = 128;
-const projectConfigCache = new Map();
+// 项目配置的读取与缓存在 zee-config.mjs；这里继续导出，已有调用方（测试）不用改
+export { readProjectConfigCached };
 
 export function clearGuardCaches() {
-  projectConfigCache.clear();
-}
-
-export function readProjectConfigCached(projFile) {
-  if (!projFile || typeof projFile !== "string") return null;
-  const resolved = path.resolve(projFile);
-  let stat;
-  try {
-    stat = fs.statSync(resolved);
-  } catch {
-    projectConfigCache.delete(resolved);
-    return null;
-  }
-  if (!stat.isFile()) {
-    projectConfigCache.delete(resolved);
-    return null;
-  }
-  const cached = projectConfigCache.get(resolved);
-  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-    return cached.config;
-  }
-  let parsed = null;
-  try {
-    const raw = JSON.parse(fs.readFileSync(resolved, "utf8"));
-    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-      parsed = raw;
-    }
-  } catch {
-    parsed = null;
-  }
-  if (projectConfigCache.has(resolved)) {
-    projectConfigCache.delete(resolved);
-  } else if (projectConfigCache.size >= PROJECT_CONFIG_CACHE_MAX) {
-    const oldestKey = projectConfigCache.keys().next().value;
-    if (oldestKey !== undefined) projectConfigCache.delete(oldestKey);
-  }
-  projectConfigCache.set(resolved, { mtimeMs: stat.mtimeMs, size: stat.size, config: parsed });
-  return parsed;
+  clearProjectConfigCache();
 }
 
 export const PROTECTED_PATHS = new Set([

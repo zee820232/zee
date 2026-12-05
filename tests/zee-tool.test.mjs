@@ -1799,3 +1799,134 @@ test("recall 从仓库子目录调用也能找到运行（候选键包含 git �
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test("配置读取：zee-config.json 缺失、损坏、类型异常与 zee.project.json 损坏时 resolve-model 与 doctor 的输出保持不变", async () => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "zee-cfg-read-")));
+  try {
+    const cfgDir = path.join(tmp, "cfg");
+    fs.mkdirSync(path.join(cfgDir, "dirconf"), { recursive: true });
+    const slot = (family, model, effort = "medium") => ({ prefer: { family, providerInstanceId: "magpie", model, effort } });
+    const validCfg = {
+      version: 3,
+      harnesses: {
+        pi: {
+          slots: {
+            fast: slot("gemini", "auto/gemini-4-hydrogen"),
+            workhorse: slot("openai", "auto/gpt-6.2-astra"),
+            adversary: slot("claude", "magpie-2/vm/claude-sonnet-5-5", "high"),
+          },
+        },
+      },
+    };
+    const cfgBodies = { valid: JSON.stringify(validCfg), broken: "{", empty: "", null: "null", array: "[]" };
+    for (const [name, body] of Object.entries(cfgBodies)) fs.writeFileSync(path.join(cfgDir, `${name}.json`), body, "utf8");
+    const cfg = (name) => path.join(cfgDir, `${name}.json`);
+    const missing = path.join(cfgDir, "nope.json");
+    const dirConf = path.join(cfgDir, "dirconf");
+
+    const projDir = (name) => path.join(tmp, "proj", name);
+    const projBodies = { broken: "{", array: "[]", valid: JSON.stringify({ trustLevel: "T3", denyCommands: ["npm publish"] }) };
+    for (const [name, body] of Object.entries(projBodies)) {
+      fs.mkdirSync(path.join(projDir(name), ".agents"), { recursive: true });
+      fs.writeFileSync(path.join(projDir(name), ".agents", "zee.project.json"), body, "utf8");
+    }
+    fs.mkdirSync(path.join(projDir("dir"), ".agents", "zee.project.json"), { recursive: true });
+    fs.mkdirSync(projDir("none"), { recursive: true });
+
+    const baseEnv = { ...TOOL_BASE_ENV, ZEE_RUNS_ROOT: TEST_RUNS_ROOT, ZEE_PROVIDER_HEALTH_PATH: path.join(tmp, "health.json") };
+    delete baseEnv.ZEE_CONFIG_PATH;
+    const run = (args, extraEnv = {}) =>
+      new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [ZEE_TOOL, ...args], { cwd: tmp, env: { ...baseEnv, ...extraEnv }, stdio: ["ignore", "pipe", "pipe"] });
+        let out = "";
+        let err = "";
+        child.stdout.on("data", (d) => { out += d; });
+        child.stderr.on("data", (d) => { err += d; });
+        child.on("error", reject);
+        child.on("close", (code) => {
+          try {
+            resolve({ code, json: JSON.parse(out) });
+          } catch {
+            reject(new Error(`${args.join(" ")} 输出不是 JSON（exit ${code}）：${out}\n${err}`));
+          }
+        });
+      });
+    const rm = (...extra) => ["resolve-model", "--harness", "pi", "--role", "coder", ...extra];
+    const doctor = (...extra) => ["doctor", "--harness", "pi", ...extra];
+    const jobs = {
+      rmValid: run(rm("--config", cfg("valid"))),
+      rmEnv: run(rm(), { ZEE_CONFIG_PATH: `  ${cfg("valid")}  ` }),
+      rmRelative: run(rm("--config", "cfg/valid.json")),
+      rmMissing: run(rm("--config", missing)),
+      rmMissingSA: run(rm("--config", missing, "--allow-standalone")),
+      rmEmptyFlag: run(rm("--config=")),
+      rmBroken: run(rm("--config", cfg("broken"))),
+      rmBrokenSA: run(rm("--config", cfg("broken"), "--allow-standalone")),
+      rmEmpty: run(rm("--config", cfg("empty"))),
+      rmDir: run(rm("--config", dirConf)),
+      rmNull: run(rm("--config", cfg("null"), "--allow-standalone")),
+      drValid: run(doctor("--config", cfg("valid"))),
+      drMissing: run(doctor("--config", missing)),
+      drBroken: run(doctor("--config", cfg("broken"))),
+      drNull: run(doctor("--config", cfg("null"))),
+      drArray: run(doctor("--config", cfg("array"))),
+    };
+    for (const name of ["none", "dir", "broken", "array", "valid"]) {
+      jobs[`proj_${name}`] = run(doctor("--repo", projDir(name), "--config", cfg("valid")));
+    }
+    const r = Object.fromEntries(await Promise.all(Object.entries(jobs).map(async ([k, p]) => [k, await p])));
+    const parseMsg = (text) => {
+      try {
+        JSON.parse(text);
+      } catch (e) {
+        return e.message;
+      }
+      throw new Error("应当解析失败");
+    };
+    const validArgs = { provider: "magpie", model: "auto/gpt-6.2-astra", thinkingLevel: "medium" };
+
+    for (const k of ["rmValid", "rmEnv", "rmRelative"]) {
+      assert.equal(r[k].code, 0, k);
+      assert.deepEqual(r[k].json.resolved.subagentArgs, validArgs, k);
+    }
+    assert.equal(r.rmMissing.code, 1);
+    assert.deepEqual(r.rmMissing.json, { ok: false, error: `未找到配置文件：${missing}`, configPath: missing });
+    assert.equal(r.rmMissingSA.code, 0);
+    assert.equal(r.rmMissingSA.json.standalone, true);
+    assert.equal(r.rmMissingSA.json.configPath, missing);
+    assert.equal(r.rmEmptyFlag.code, 1);
+    assert.deepEqual(r.rmEmptyFlag.json, { ok: false, error: "未找到配置文件：", configPath: "" });
+    for (const k of ["rmBroken", "rmBrokenSA"]) {
+      assert.equal(r[k].code, 1, k);
+      assert.deepEqual(r[k].json, { ok: false, error: `配置文件解析失败：${parseMsg("{")}`, configPath: cfg("broken") }, k);
+    }
+    assert.deepEqual(r.rmEmpty.json, { ok: false, error: `配置文件解析失败：${parseMsg("")}`, configPath: cfg("empty") });
+    assert.equal(r.rmDir.code, 1);
+    assert.equal(r.rmDir.json.configPath, dirConf);
+    assert.match(r.rmDir.json.error, /^配置文件解析失败：/);
+    assert.equal(r.rmNull.code, 1);
+    assert.equal(r.rmNull.json.ok, false);
+
+    assert.equal(r.drValid.json.configExists, true);
+    assert.deepEqual(r.drValid.json.errors, []);
+    assert.equal(r.drMissing.code, 0);
+    assert.equal(r.drMissing.json.configExists, false);
+    assert.equal(r.drMissing.json.configPath, missing);
+    assert.ok(r.drMissing.json.warnings[0].startsWith(`未配置 ${missing}（`), r.drMissing.json.warnings[0]);
+    assert.equal(r.drBroken.code, 1);
+    assert.equal(r.drBroken.json.configExists, false);
+    assert.deepEqual(r.drBroken.json.errors, [`配置文件解析失败: ${parseMsg("{")}`]);
+    assert.equal(r.drNull.code, 1);
+    assert.ok(r.drNull.json.errors.length > 0);
+    assert.equal(r.drArray.code, 1);
+    assert.equal(r.drArray.json.configExists, true);
+    assert.ok(r.drArray.json.errors.includes("zee-config.json 缺少 harnesses / slots (v3) 或 roles (v2)"), r.drArray.json.errors.join("\n"));
+
+    for (const name of ["none", "dir", "broken", "array"]) {
+      assert.equal(r[`proj_${name}`].json.projectProfile.configuredTrust, null, name);
+    }
+    assert.equal(r.proj_valid.json.projectProfile.configuredTrust, "T3");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

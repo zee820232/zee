@@ -10,6 +10,7 @@ import path from "node:path";
 import { extractModelFamily } from "./guard-core.mjs";
 import { atomicWriteJson, withFileLock } from "./fs-atomic.mjs";
 import { redactSensitiveText, stripAnsiAndControl } from "./repo-utils.mjs";
+import { readZeeConfig, resolveZeeConfigPath } from "./zee-config.mjs";
 
 export const DEFAULT_PROVIDER_HEALTH_PATH = path.join(os.homedir(), ".local", "state", "zee", "provider-health.json");
 export const DEFAULT_429_COOLDOWN_MS = Number(process.env.ZEE_COOLDOWN_429_MS) || 30 * 60 * 1000;
@@ -290,20 +291,10 @@ export function findHealthyPiFallback({
   healthPath,
   now = Date.now(),
 } = {}) {
-  const cfgPath =
-    typeof configPath === "string" && configPath.trim()
-      ? path.resolve(configPath.trim())
-      : process.env.ZEE_CONFIG_PATH?.trim()
-        ? path.resolve(process.env.ZEE_CONFIG_PATH.trim())
-        : path.join(os.homedir(), ".agents", "zee-config.json");
-
-  if (!fs.existsSync(cfgPath)) return null;
-  let cfg;
-  try {
-    cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
-  } catch {
-    return null;
-  }
+  const explicitPath = typeof configPath === "string" && configPath.trim() ? configPath.trim() : undefined;
+  const loadedConfig = readZeeConfig(path.resolve(resolveZeeConfigPath(explicitPath)));
+  if (!loadedConfig.ok) return null;
+  const cfg = loadedConfig.value;
 
   const r = String(role || "").trim().toLowerCase();
   const targetSlot = mapRoleToSlotName(r);

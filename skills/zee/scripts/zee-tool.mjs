@@ -58,6 +58,7 @@ import {
   recordModelCooldown,
   resolveProviderHealthPath,
 } from "./lib/provider-health.mjs";
+import { readProjectConfig, readZeeConfig, resolveZeeConfigPath } from "./lib/zee-config.mjs";
 import {
   appendBusEvent,
   detectHostConversationId,
@@ -75,8 +76,6 @@ import {
 } from "./lib/repo-utils.mjs";
 
 const ZEE_VERSION = "5.4.0";
-const HOME = os.homedir();
-const DEFAULT_CONFIG = path.join(HOME, ".agents", "zee-config.json");
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SOURCE_SKILLS_DIR = path.resolve(SCRIPT_DIR, "..", "..");
 const SANDBOX_MARKER_FILE = ".zee-sandbox-marker";
@@ -2926,7 +2925,7 @@ function cmdResolveModel(args) {
           : "native";
   const surface = String(flags.surface || defaultSurface).toLowerCase();
   const role = String(flags.role || "workhorse").toLowerCase();
-  const configPath = typeof flags.config === "string" ? flags.config : process.env.ZEE_CONFIG_PATH?.trim() || DEFAULT_CONFIG;
+  const configPath = resolveZeeConfigPath(flags.config);
   const allowStandalone = Boolean(flags["allow-standalone"]);
   const ignoreCooldown = Boolean(flags["ignore-cooldown"]);
   const isDryRun = Boolean(flags.dry);
@@ -3008,7 +3007,8 @@ function cmdResolveModel(args) {
   const authorFamilyRaw = typeof flags["author-family"] === "string" ? flags["author-family"].trim() : "";
   const targetSlotName = mapRoleToSlotName(role);
 
-  if (!fs.existsSync(configPath)) {
+  const loadedConfig = readZeeConfig(configPath);
+  if (!loadedConfig.ok && loadedConfig.code === "CONFIG_NOT_FOUND") {
     if (allowStandalone) {
       finalizeAndPrint(
         { ok: true, standalone: true, configPath, resolved: buildStandaloneResolved(harness, surface, role) },
@@ -3020,9 +3020,11 @@ function cmdResolveModel(args) {
     process.exit(1);
   }
 
-  let cfg;
-  try { cfg = JSON.parse(fs.readFileSync(configPath, "utf8")); }
-  catch (e) { console.log(JSON.stringify({ ok: false, error: `配置文件解析失败：${e.message}`, configPath }, null, 2)); process.exit(1); }
+  if (!loadedConfig.ok) {
+    console.log(JSON.stringify({ ok: false, error: `配置文件解析失败：${loadedConfig.error}`, configPath }, null, 2));
+    process.exit(1);
+  }
+  const cfg = loadedConfig.value;
 
   const { slotName, slot, missingForHarness, source } = getSlotFromConfig(cfg, role, harness);
   if (!slot) {
@@ -3794,7 +3796,7 @@ function probeGitWorkTree(targetRepo) {
   return { isGitRepo: probe.isGitRepo, hasHeadCommit: probe.hasHeadCommit, dirtyFilesCount: 0 };
 }
 
-function detectProjectProfile(targetRepo, verifyCtlPath, verifySkillPath, projectJsonExists) {
+function detectProjectProfile(targetRepo, verifyCtlPath, verifySkillPath) {
   const { isGitRepo, hasHeadCommit, dirtyFilesCount } = probeGitWorkTree(targetRepo);
 
   let packageManager = null;
@@ -3860,9 +3862,11 @@ function detectProjectProfile(targetRepo, verifyCtlPath, verifySkillPath, projec
 
   let hasDenyCommands = false;
   let configuredTrust = null;
-  if (projectJsonExists) {
+  const projectConfig = readProjectConfig(path.join(targetRepo, ".agents", "zee.project.json"));
+  if (projectConfig.ok) {
+    // trustLevel 是极深的嵌套数组时 String() 会报 RangeError，按未配置处理
     try {
-      const pcfg = JSON.parse(fs.readFileSync(path.join(targetRepo, ".agents", "zee.project.json"), "utf8"));
+      const pcfg = projectConfig.value;
       hasDenyCommands = Array.isArray(pcfg.denyCommands) && pcfg.denyCommands.length > 0;
       const rawTrust = String(pcfg.trustLevel || "").trim().toUpperCase();
       if (rawTrust === "T1" || rawTrust === "T2" || rawTrust === "T3") {
@@ -4047,7 +4051,7 @@ function cmdDoctor(args) {
   if (flags.help) { usage(); return; }
   const activeHarness = normalizeHarnessName(flags.harness || detectActiveHarness());
   const runtimeProvider = detectRuntimeProvider();
-  const configPath = typeof flags.config === "string" ? flags.config : process.env.ZEE_CONFIG_PATH?.trim() || DEFAULT_CONFIG;
+  const configPath = resolveZeeConfigPath(flags.config);
   const rawRepo = typeof flags.repo === "string" && flags.repo.trim() ? flags.repo.trim() : positional[0];
   const targetRepo = rawRepo ? path.resolve(rawRepo) : null;
   const wantHud = Boolean(flags.hud);
@@ -4059,11 +4063,14 @@ function cmdDoctor(args) {
   let configuredHarnesses = [];
   let activeHarnessConfigured = false;
 
-  if (!fs.existsSync(configPath)) {
+  const loadedConfig = readZeeConfig(configPath);
+  if (!loadedConfig.ok && loadedConfig.code === "CONFIG_NOT_FOUND") {
     warnings.push(`未配置 ${configPath}（零配置单兵开箱可用；多模型异构请按需运行 /zee-setup 为 ${activeHarness} 配置 3 槽位）`);
+  } else if (!loadedConfig.ok) {
+    errors.push(`配置文件解析失败: ${loadedConfig.error}`);
   } else {
     try {
-      cfg = JSON.parse(fs.readFileSync(configPath, "utf8"));
+      cfg = loadedConfig.value;
       configuredHarnesses = listConfiguredHarnesses(cfg);
       const activeKeys = new Set(getHarnessKeys(activeHarness));
       const hasHarnessesSlots = Boolean(
@@ -4159,7 +4166,7 @@ function cmdDoctor(args) {
         }
       }
       const projectJson = fs.existsSync(path.join(targetRepo, ".agents", "zee.project.json"));
-      projectProfile = detectProjectProfile(targetRepo, verifyCtlPath, verifySkill, projectJson);
+      projectProfile = detectProjectProfile(targetRepo, verifyCtlPath, verifySkill);
       if (!projectProfile.isGitRepo) {
         warnings.push("目标目录尚非 Git 仓库，0→1 自动驾驶请使用 init-run --ensure-git 自动初始化基线。");
       } else if (!projectProfile.hasHeadCommit) {

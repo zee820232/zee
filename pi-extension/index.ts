@@ -58,6 +58,7 @@ import {
 	matchesRunConversation,
 	pickLatestRun,
 	readRunState,
+	readZeeConfigCached as sharedReadZeeConfigCached,
 	recordModelCooldown,
 	releaseDelegateDispatch,
 	isWorktreeActiveLocked,
@@ -256,34 +257,19 @@ export function isWriteAllowedUnderGate(rawPath: string, cwd: string, gateMode: 
 	return sharedIsWriteAllowedUnderGate(rawPath, cwd, gateMode);
 }
 
-let cachedZeeConfig: { key: string; cfg: Record<string, unknown> | null } | null = null;
-
-function readZeeConfigCached(
-	configPath = process.env.ZEE_CONFIG_PATH?.trim() || path.join(os.homedir(), ".agents", "zee-config.json"),
-): Record<string, unknown> | null {
-	const resolved = path.resolve(configPath);
-	try {
-		const st = fs.statSync(resolved);
-		const cacheKey = `${resolved}:${st.ino}:${st.mtimeMs}:${st.size}`;
-		if (cachedZeeConfig && cachedZeeConfig.key === cacheKey) return cachedZeeConfig.cfg;
-		const parsed = JSON.parse(fs.readFileSync(resolved, "utf8")) as Record<string, unknown>;
-		cachedZeeConfig = { key: cacheKey, cfg: parsed };
-		return parsed;
-	} catch {
-		return null;
-	}
+function readZeeConfigValue(configPath?: string): Record<string, unknown> | null {
+	const loaded = sharedReadZeeConfigCached(configPath);
+	return loaded.ok ? (loaded.value as Record<string, unknown> | null) : null;
 }
 
 function isSingleFamilyFromConfig(configPath?: string): boolean {
-	const cfg = readZeeConfigCached(configPath);
+	const cfg = readZeeConfigValue(configPath);
 	const harnesses = cfg?.harnesses as Record<string, Record<string, unknown>> | undefined;
 	return Boolean(harnesses?.pi?.singleFamily || cfg?.singleFamily);
 }
 
-function collectPiBindingsFromConfig(
-	configPath = process.env.ZEE_CONFIG_PATH?.trim() || path.join(os.homedir(), ".agents", "zee-config.json"),
-): Array<{ providerInstanceId: string; model: string }> {
-	const cfg = readZeeConfigCached(configPath);
+function collectPiBindingsFromConfig(configPath?: string): Array<{ providerInstanceId: string; model: string }> {
+	const cfg = readZeeConfigValue(configPath);
 	if (!cfg) return [];
 	try {
 		const out: Array<{ providerInstanceId: string; model: string }> = [];

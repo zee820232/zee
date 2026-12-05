@@ -97,6 +97,7 @@ export const {
 	isWithinDir,
 	isWriteAllowedUnderGate,
 	normalizeCutoffRatio,
+	riskPathsMayReachInside,
 	verifyWorkerReceipt,
 } = guardCoreMod;
 

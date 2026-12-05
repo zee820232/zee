@@ -289,6 +289,33 @@ export function isWriteAllowedUnderGate(rawPath, cwd, gateMode, extraAllowedDirs
   return false;
 }
 
+/**
+ * riskPaths 是否可能指向目录内部（只看配置里的字面前缀，不读磁盘）。worker-guard 遍历 find 命中项时，
+ * 默认跳过 node_modules、.git；只有 riskPaths 可能落在其中时才进入。配置无效时按"可能"处理。
+ */
+export function riskPathsMayReachInside(rawDir, cwd) {
+  const effectiveCwd = cwd || process.cwd();
+  const repoRoot = resolveGitRoot(effectiveCwd) || resolveRealPath(effectiveCwd);
+  const absDir = resolveRealPath(normalizeToolPath(rawDir, effectiveCwd));
+  if (!isWithinDir(absDir, repoRoot)) return false;
+  const relDir = path.relative(repoRoot, absDir).replace(/\\/g, "/");
+  if (!relDir || relDir === "." || relDir.startsWith("../") || path.isAbsolute(relDir)) return true;
+  const inspected = inspectProjectConfigsForCwd(effectiveCwd);
+  if (inspected.invalid) return true;
+  const norm = (v) => (process.platform === "win32" ? v.toLowerCase() : v);
+  const dirKey = `${norm(relDir)}/`;
+  for (const cfg of inspected.configs) {
+    for (const rawEntry of Array.isArray(cfg.riskPaths) ? cfg.riskPaths : []) {
+      const cleanRaw = String(rawEntry).trim().replace(/\\/g, "/").replace(/^\.\//, "");
+      const wild = cleanRaw.search(/[*?[]/);
+      const literal = norm(wild < 0 ? cleanRaw : cleanRaw.slice(0, wild));
+      // 通配符之前的字面前缀与目录互为前缀，就可能命中目录里的条目
+      if (literal.startsWith(dirKey) || (wild >= 0 && dirKey.startsWith(literal))) return true;
+    }
+  }
+  return false;
+}
+
 function globRiskPatternToRegex(pattern) {
   let reStr = "^";
   for (let i = 0; i < pattern.length; i++) {

@@ -22,6 +22,7 @@ import {
 	normalizeCandidateTokenPath,
 	normalizeShellPath,
 	parseCdCommand,
+	riskPathsMayReachInside,
 	splitShellSegments,
 	stripLeadingEnvAssignments,
 	tokenizeShell,
@@ -53,31 +54,84 @@ const FIND_WALK_LIMIT = 20000;
 // 不进入这些目录：.git 不是工作区文件，node_modules 体量大且不放门禁文件
 const FIND_SKIP_DIRS = new Set([".git", "node_modules"]);
 const FIND_MATCH_PLACEHOLDER = "__zee_find_match__";
+// -execdir 涉及的目录数超过这个值时不再逐个解析，按含 .agents 处理（门禁拦截）
+const FIND_EXECDIR_LIMIT = 2000;
+const SORT_VALUE_SHORT_OPTS = new Set(["o", "k", "t", "S", "T"]);
 
-function findGlobToRegExp(glob: string, matchSlash: boolean, ignoreCase: boolean): RegExp {
+// POSIX 字符类在 JS 正则方括号里的写法
+const FIND_POSIX_CLASSES: Record<string, string> = {
+	alpha: "a-zA-Z", digit: "0-9", alnum: "a-zA-Z0-9", lower: "a-z", upper: "A-Z", space: "\\s", blank: " \\t",
+	punct: "!-\\/:-@\\[-`{-~", xdigit: "0-9A-Fa-f", print: " -~", graph: "!-~", cntrl: "\\x00-\\x1f\\x7f", word: "\\w",
+};
+
+/** glob 方括号表达式 → JS 正则方括号；遇到无法确定含义的写法（未知字符类、[=x=]、[.x.]）返回 null */
+function findBracketToRegExp(glob: string, start: number): { re: string; end: number } | null | undefined {
+	let i = start + 1;
+	let negate = false;
+	if (glob[i] === "!" || glob[i] === "^") {
+		negate = true;
+		i += 1;
+	}
+	let body = "";
+	let first = true;
+	while (i < glob.length) {
+		const c = glob[i];
+		if (c === "]" && !first) return { re: `[${negate ? "^" : ""}${body}]`, end: i };
+		first = false;
+		if (c === "[" && (glob[i + 1] === ":" || glob[i + 1] === "=" || glob[i + 1] === ".")) {
+			const kind = glob[i + 1];
+			const close = glob.indexOf(`${kind}]`, i + 2);
+			if (close < 0) return null;
+			if (kind !== ":") return null;
+			const cls = FIND_POSIX_CLASSES[glob.slice(i + 2, close)];
+			if (!cls) return null;
+			body += cls;
+			i = close + 2;
+			continue;
+		}
+		body += c === "\\" || c === "]" || c === "[" || c === "^" ? `\\${c}` : c;
+		i += 1;
+	}
+	// 没有闭合的 ]：按字面量 [ 处理
+	return undefined;
+}
+
+/** find 的 -name/-path 通配符 → 正则；返回 null 表示无法可靠翻译（调用方按"不过滤"处理，宁可多拦） */
+function findGlobToRegExp(glob: string, matchSlash: boolean, ignoreCase: boolean): RegExp | null {
 	let re = "";
 	for (let i = 0; i < glob.length; i++) {
 		const c = glob[i];
 		if (c === "*") re += matchSlash ? ".*" : "[^/]*";
 		else if (c === "?") re += matchSlash ? "." : "[^/]";
 		else if (c === "[") {
-			const end = glob.indexOf("]", i + 2);
-			if (end < 0) re += "\\[";
+			const bracket = findBracketToRegExp(glob, i);
+			if (bracket === null) return null;
+			if (bracket === undefined) re += "\\[";
 			else {
-				re += `[${glob.slice(i + 1, end).replace(/^!/, "^").replace(/\\/g, "\\\\")}]`;
-				i = end;
+				re += bracket.re;
+				i = bracket.end;
 			}
 		} else if (c === "\\" && i + 1 < glob.length) re += glob[++i].replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
 		else re += c.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
 	}
-	return new RegExp(`^${re}$`, ignoreCase ? "i" : "");
+	try {
+		return new RegExp(`^${re}$`, ignoreCase ? "i" : "");
+	} catch {
+		return null;
+	}
 }
 
 /**
  * find 会删改的磁盘条目：按起始目录遍历，按 -name/-iname/-path/-ipath 过滤（多个条件按"任一命中"放宽，
  * 遇到 -regex、!、-not、-o 时不过滤），条目过多时退化为整个起始目录下的 .agents 目录（按门禁保护拦截）
  */
-function listFindMatches(startAbs: string, displayStart: string, filters: { re: RegExp; onPath: boolean }[], maxDepth: number): string[] {
+function listFindMatches(
+	startAbs: string,
+	displayStart: string,
+	filters: { re: RegExp; onPath: boolean }[],
+	maxDepth: number,
+	cwd: string,
+): string[] {
 	const out: string[] = [];
 	let seenCount = 0;
 	const queue: { abs: string; rel: string; depth: number }[] = [{ abs: startAbs, rel: displayStart, depth: 0 }];
@@ -96,7 +150,10 @@ function listFindMatches(startAbs: string, displayStart: string, filters: { re: 
 			const rel = `${cur.rel.replace(/\/+$/, "")}/${ent.name}`;
 			const hit = filters.length === 0 || filters.some((f) => f.re.test(f.onPath ? rel : ent.name));
 			if (hit) out.push(abs);
-			if (ent.isDirectory() && !FIND_SKIP_DIRS.has(ent.name) && cur.depth + 1 < maxDepth) queue.push({ abs, rel, depth: cur.depth + 1 });
+			if (!ent.isDirectory() || cur.depth + 1 >= maxDepth) continue;
+			// node_modules、.git 只在 riskPaths 可能指向其内部时才进入，避免每次 find 都遍历依赖目录
+			if (FIND_SKIP_DIRS.has(ent.name) && !riskPathsMayReachInside(abs, cwd)) continue;
+			queue.push({ abs, rel, depth: cur.depth + 1 });
 		}
 	}
 	return out;
@@ -107,6 +164,8 @@ function collectFindWriteTargets(args: string[], cwd?: string): string[] {
 	const targets: string[] = [];
 	const starts: string[] = [];
 	let i = 0;
+	// 起始路径之前的全局选项：-H、-L、-P、-O<级别>、-D <调试项>
+	while (i < args.length && /^-(?:[HLP]+|O\d*|D)$/.test(args[i])) i += args[i] === "-D" ? 2 : 1;
 	while (i < args.length && !args[i].startsWith("-") && args[i] !== "(" && args[i] !== "!") {
 		const p = normalizeCandidateTokenPath(args[i]);
 		if (p) starts.push(p);
@@ -118,6 +177,8 @@ function collectFindWriteTargets(args: string[], cwd?: string): string[] {
 	let filterUnreliable = false;
 	let maxDepth = Number.POSITIVE_INFINITY;
 	let mutates = false;
+	// -execdir/-okdir 的命令在每个命中条目所在目录执行，相对路径要按这些目录解析
+	const execDirCommands: string[] = [];
 	for (; i < args.length; i++) {
 		const a = args[i];
 		if (a === "-delete") { mutates = true; continue; }
@@ -139,8 +200,11 @@ function collectFindWriteTargets(args: string[], cwd?: string): string[] {
 			const execCommand = execTokens
 				.map((t) => (t === "{}" ? FIND_MATCH_PLACEHOLDER : `'${t.replace(/'/g, "'\\''")}'`))
 				.join(" ");
-			for (const t of collectBashWriteTargets(execCommand, baseCwd)) {
-				if (!t.abs.includes(FIND_MATCH_PLACEHOLDER)) targets.push(t.abs);
+			if (a === "-execdir" || a === "-okdir") execDirCommands.push(execCommand);
+			else {
+				for (const t of collectBashWriteTargets(execCommand, baseCwd)) {
+					if (!t.abs.includes(FIND_MATCH_PLACEHOLDER)) targets.push(t.abs);
+				}
 			}
 			i = j;
 			continue;
@@ -155,17 +219,31 @@ function collectFindWriteTargets(args: string[], cwd?: string): string[] {
 			const value = args[i + 1] || "";
 			if (FIND_LITERAL_NAME_PREDICATES.has(a) && value) {
 				const onPath = !(a === "-name" || a === "-iname");
-				filters.push({ re: findGlobToRegExp(value, onPath, a.startsWith("-i")), onPath });
+				const re = findGlobToRegExp(value, onPath, a.startsWith("-i"));
+				if (re) filters.push({ re, onPath });
+				else filterUnreliable = true;
 			}
 			i += 1;
 		}
 	}
-	if (mutates) {
-		for (const start of starts) {
-			targets.push(start);
-			if (maxDepth === 0) continue;
-			const startAbs = resolveCandidatePath(start, baseCwd);
-			targets.push(...listFindMatches(startAbs, start, filterUnreliable ? [] : filters, maxDepth));
+	if (!mutates && execDirCommands.length === 0) return targets;
+	const matches: string[] = [];
+	for (const start of starts) {
+		const startAbs = resolveCandidatePath(start, baseCwd);
+		matches.push(startAbs);
+		if (maxDepth === 0) continue;
+		matches.push(...listFindMatches(startAbs, start, filterUnreliable ? [] : filters, maxDepth, baseCwd));
+	}
+	if (mutates) targets.push(...matches);
+	if (execDirCommands.length > 0) {
+		const dirs = [...new Set(matches.map((m) => path.dirname(m)))];
+		if (dirs.length > FIND_EXECDIR_LIMIT) return [...targets, ...starts.map((s) => path.join(resolveCandidatePath(s, baseCwd), ".agents"))];
+		for (const dir of dirs) {
+			for (const execCommand of execDirCommands) {
+				for (const t of collectBashWriteTargets(execCommand, dir)) {
+					if (!t.abs.includes(FIND_MATCH_PLACEHOLDER)) targets.push(t.abs);
+				}
+			}
 		}
 	}
 	return targets;
@@ -178,9 +256,19 @@ function collectSortWriteTargets(args: string[]): string[] {
 		const a = args[i];
 		if (a === "--") break;
 		let out = "";
-		if ((a === "-o" || a === "--output") && i + 1 < args.length) out = args[++i];
+		if (a === "--output" && i + 1 < args.length) out = args[++i];
 		else if (a.startsWith("--output=")) out = a.slice("--output=".length);
-		else if (/^-[A-Za-z]*o.+/.test(a) && !a.startsWith("--")) out = a.slice(a.indexOf("o") + 1);
+		else if (/^-[^-]/.test(a)) {
+			// 短选项可以合写（-so FILE、-rofile）；-k、-t、-S、-T 带参数，参数之后的字符不再是选项
+			for (let j = 1; j < a.length; j++) {
+				const c = a[j];
+				if (!SORT_VALUE_SHORT_OPTS.has(c)) continue;
+				let value = a.slice(j + 1);
+				if (!value && i + 1 < args.length) value = args[++i];
+				if (c === "o") out = value;
+				break;
+			}
+		}
 		const p = normalizeCandidateTokenPath(out);
 		if (p) targets.push(p);
 	}

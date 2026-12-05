@@ -94,6 +94,7 @@
   - `find` 与 `sort` 不再整体当作只读命令：`find -delete`、`find -exec <写命令>`、`-fprint`、`-fls`、`sort -o`、`--output` 按写入处理；`find -exec grep` 和普通 `sort` 照常放行。
   - `git -C <dir> rm|mv|restore|checkout` 的路径相对 `<dir>` 解析。
   - `find` 的写入目标按实际作用对象判定：`-exec`/`-execdir`/`-ok`/`-okdir` 后面的命令按普通命令解析写入目标（`find . -exec touch .agents/zee.project.json \;` 被拦截）；`-delete` 和带删改命令的 `-exec` 按 `-name`/`-iname`/`-path`/`-ipath` 在磁盘上列出命中的文件逐个检查（`find . -name '*.json' -delete` 命中 `.agents/zee.project.json` 时拦截，`find scratch -name '*.json' -delete` 放行）；遍历上限 20000 条，超出时按含 `.agents` 处理。
+  - 第三轮复审补漏：`-execdir`/`-okdir` 的命令按每个命中条目所在目录解析相对路径；`-name` 支持 `[[:lower:]]` 等 POSIX 字符类，无法可靠翻译的写法（`[[=a=]]`、未知字符类）按不过滤处理；`-H`/`-L`/`-P`/`-O<n>`/`-D` 之后的起始路径照常识别；`node_modules`、`.git` 默认不遍历，但 `riskPaths` 可能落在其中时照常进入（新增 `riskPathsMayReachInside`）；`sort` 合写短选项（`-so FILE`、`-rsoFILE`）里的 `-o` 也能识别。
   - `.agents` 目录本身受保护：`rm -r .agents`、`mv .agents x` 会让项目配置变成"缺失"，现按 `gate:project-policy` 拦截。
   - `riskPaths`、`denyCommands` 的元素必须是非空字符串，否则整份配置按 `CONFIG_INVALID_SCHEMA` 处理（子代理拦截、主会话告警），不再静默跳过。
   - `zee_subagent` 自动清理 worktree 时，有被 `.gitignore` 忽略的本地数据也保留，与 `worktree-create` 和 `cleanup-worktrees` 一致（`pi-extension/index.ts`）。

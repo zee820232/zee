@@ -3042,3 +3042,50 @@ test("审查 r6 复审回归：find -exec 命令自身的写入目标与 -delete
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test("审查 r6 第三轮回归：find -execdir 相对路径、POSIX 字符类、-L 起始路径、node_modules 命中与 sort 组合短选项", async () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "zee-r6c-"));
+  const saved = Object.fromEntries(["ZEE_WORKER", "ZEE_ROLE", "ZEE_ALLOW_GATE_BOOTSTRAP", "ZEE_BUS_DIR"].map((k) => [k, process.env[k]]));
+  try {
+    for (const d of [".agents", "src", "scratch", "node_modules"]) fs.mkdirSync(path.join(repo, d), { recursive: true });
+    fs.writeFileSync(path.join(repo, ".agents", "zee.project.json"), JSON.stringify({ riskPaths: ["src/private.txt", "node_modules/vendor-private.txt"] }), "utf8");
+    for (const f of ["src/a.ts", "src/private.txt", "scratch/x.tmp", "node_modules/vendor-private.txt"]) fs.writeFileSync(path.join(repo, f), "x", "utf8");
+    // 子目录 cwd 的用例要靠 git 根定位仓库，否则 ../src 会被当成仓库外路径
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    process.env.ZEE_WORKER = "1";
+    process.env.ZEE_ROLE = "coder";
+    delete process.env.ZEE_ALLOW_GATE_BOOTSTRAP;
+    delete process.env.ZEE_BUS_DIR;
+    const blocked = async (command, cwd = repo) => {
+      const m = createMockPi({ cwd });
+      zeeWorkerGuard(m.pi);
+      return (await m.emit("tool_call", { toolName: "bash", input: { command } }))?.block === true;
+    };
+    for (const [cmd, cwd] of [
+      ["find . -name a.ts -execdir /usr/bin/cp a.ts private.txt \\;", repo],
+      ["find . -name a.ts -okdir cp a.ts private.txt \\;", repo],
+      ["find . -name '[[:lower:]]*.json' -delete", repo],
+      ["find . -name '[[:alpha:]]rivate.txt' -delete", repo],
+      ["find -L ../src -name private.txt -delete", path.join(repo, "scratch")],
+      ["find -H -O2 ../src -name private.txt -delete", path.join(repo, "scratch")],
+      ["find . -name vendor-private.txt -delete", repo],
+      ["sort -so src/private.txt src/a.ts", repo],
+      ["sort -rso src/private.txt src/a.ts", repo],
+      ["sort -suo src/private.txt src/a.ts", repo],
+    ]) assert.equal(await blocked(cmd, cwd), true, `${cmd} 必须拦截`);
+    for (const [cmd, cwd] of [
+      ["find . -name a.ts -execdir cp a.ts b.ts \\;", repo],
+      ["find -L . -name '*.tmp' -delete", path.join(repo, "scratch")],
+      ["find . -name '[[:digit:]]*.tmp' -print", repo],
+      ["sort -s src/a.ts", repo],
+      ["sort -k1 src/a.ts", repo],
+      ["sort -so scratch/s.txt src/a.ts", repo],
+    ]) assert.equal(await blocked(cmd, cwd), false, `${cmd} 应放行`);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

@@ -1,11 +1,11 @@
 /**
- * zee HUD 纯渲染层：把「路由模式 / 写锁 / 运行总线 state.json / decisions.tsv / 本会话子代理实时事件」
- * 合成为编辑器上方的多行仪表面板。本文件不依赖 Pi 运行时，便于单测与跨宿主复用。
+ * zee HUD 纯渲染层：把运行单元与本会话子代理渲染为编辑器上方的 1A 单行 Todo 圆角卡片，
+ * 只展示「勾选框 + 在干什么 + 子代理名字 · 模型 · 耗时」。本文件不依赖 Pi 运行时，便于单测与跨宿主复用。
  */
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { clipText, deriveDelegateBudget, progressFilledCells, textWidth, unitStatusKind } from "./lib-bridge.ts";
+import { clipText, deriveDelegateBudget, textWidth, unitStatusKind } from "./lib-bridge.ts";
 
 export { clipText, deriveDelegateBudget, textWidth };
 
@@ -92,31 +92,36 @@ export const PLAIN_HUD_THEME: HudTheme = { fg: (_c, t) => t, bold: (t) => t };
 export const HUD_FINISHED_RETENTION_MS = 10 * 60 * 1000;
 export const HUD_MAX_RUNNING_ROWS = 4;
 export const HUD_MAX_FINISHED_ROWS = 3;
+export const HUD_MAX_UNIT_ROWS = 8;
+export const HUD_MAX_PENDING_ROWS = 3;
 
 // ---------- 宽度计算（textWidth / clipText 来自 hud-render.mjs） ----------
-
-function padText(text: string, width: number): string {
-	return text + " ".repeat(Math.max(0, width - textWidth(text)));
-}
 
 type Seg = { text: string; color?: string; bold?: boolean };
 const seg = (text: string, color?: string, bold = false): Seg => ({ text, color, bold });
 
-/** 先按纯文本宽度裁剪片段，再上色，避免截断落在 ANSI 序列中间 */
-function fitSegments(segs: Seg[], width: number, theme: HudTheme): string {
-	let remaining = width;
+/** 先按纯文本宽度裁剪片段再上色，同时返回精确可见列宽，避免 ANSI 截断与右边框错位 */
+function fitSegsWithWidth(segs: Seg[], width: number, theme: HudTheme): { text: string; width: number } {
+	let remaining = Math.max(0, width);
+	let used = 0;
 	let out = "";
 	for (const s of segs) {
 		if (remaining <= 0 || !s.text) continue;
 		const w = textWidth(s.text);
-		const text = w <= remaining ? s.text : clipText(s.text, remaining);
-		remaining -= textWidth(text);
-		let styled = s.bold ? theme.bold(text) : text;
+		const clipped = w <= remaining ? s.text : clipText(s.text, remaining);
+		const cw = textWidth(clipped);
+		remaining -= cw;
+		used += cw;
+		let styled = s.bold ? theme.bold(clipped) : clipped;
 		if (s.color) styled = theme.fg(s.color, styled);
 		out += styled;
-		if (w > textWidth(text)) break;
+		if (w > cw) break;
 	}
-	return out;
+	return { text: out, width: used };
+}
+
+function segsWidth(segs: Seg[]): number {
+	return segs.reduce((a, s) => a + textWidth(s.text), 0);
 }
 
 // ---------- 格式化工具 ----------
@@ -260,54 +265,43 @@ export function shouldShowHud(mode: HudMode, routingMode: string, model: Pick<Hu
 	return Boolean(model.run) || model.subagents.length > 0;
 }
 
-// ---------- 渲染 ----------
+// ---------- 渲染（1A 单行 Todo 圆角卡片） ----------
 
-const UNIT_GLYPH_SEG: Record<string, Seg> = {
-	done: seg("■", "success"),
-	active: seg("▣", "accent"),
-	failed: seg("✗", "error"),
-	skipped: seg("▫", "dim"),
-	pending: seg("□", "dim"),
+const SUBAGENT_BOX: Record<HudSubagentStatus, Seg> = {
+	running: seg("[▸]", "accent", true),
+	completed: seg("[x]", "success"),
+	failed: seg("[✗]", "error"),
+	timeout: seg("[✗]", "warning"),
+	idle_timeout: seg("[✗]", "warning"),
+	stagnancy_loop: seg("[✗]", "warning"),
+	aborted: seg("[-]", "dim"),
 };
 
-function unitGlyph(status: string): Seg {
-	return UNIT_GLYPH_SEG[unitStatusKind(status)];
-}
+const UNIT_BOX: Record<string, Seg> = {
+	done: seg("[x]", "success"),
+	active: seg("[▸]", "accent", true),
+	failed: seg("[✗]", "error"),
+	skipped: seg("[-]", "dim"),
+	pending: seg("[ ]", "dim"),
+};
 
-function bar(done: number, total: number, cells: number, color: string): Seg[] {
-	const filled = progressFilledCells(done, total, cells);
-	return [seg("▰".repeat(filled), color), seg("▱".repeat(cells - filled), "dim")];
-}
-
-const STATUS_ICON: Record<HudSubagentStatus, Seg> = {
-	running: seg("●", "accent"),
-	completed: seg("✓", "success"),
-	failed: seg("✗", "error"),
-	timeout: seg("⏱", "warning"),
-	idle_timeout: seg("⏱", "warning"),
-	stagnancy_loop: seg("↻", "warning"),
-	aborted: seg("⊘", "dim"),
+const UNIT_STATE_SEG: Record<string, Seg> = {
+	done: seg("已完成", "dim"),
+	active: seg("进行中", "accent"),
+	failed: seg("失败", "error"),
+	skipped: seg("已跳过", "dim"),
+	pending: seg("待开始", "dim"),
 };
 
 const STATUS_TEXT: Record<HudSubagentStatus, string> = {
 	running: "运行中",
 	completed: "完成",
 	failed: "失败",
-	timeout: "墙钟超时",
+	timeout: "超时",
 	idle_timeout: "空闲超时",
 	stagnancy_loop: "循环早停",
 	aborted: "已中止",
 };
-
-function activityOf(s: HudSubagent, now: number): Seg {
-	if (s.inFlight) {
-		const detail = s.inFlight.detail ? ` ${s.inFlight.detail}` : "";
-		return seg(`⟳ ${s.inFlight.name}${detail} ${formatDuration(now - s.inFlight.since)}`, "accent");
-	}
-	if (s.thinkingSince) return seg(`◐ 思考中 ${formatDuration(now - s.thinkingSince)}`, "muted");
-	if (s.lastAction) return seg(`· ${s.lastAction}`, "muted");
-	return seg("· 启动中", "dim");
-}
 
 function roleTag(s: HudSubagent): string {
 	return s.unit ? `${s.role}·${s.unit}` : s.role;
@@ -315,138 +309,170 @@ function roleTag(s: HudSubagent): string {
 
 export function renderZeeHud(model: HudModel, width: number, theme: HudTheme = PLAIN_HUD_THEME): string[] {
 	const W = Math.max(24, Math.floor(width));
-	const inner = W - 2;
+	const inner = W - 4;
 	const now = model.now;
-	const lines: string[] = [];
-	const rail = theme.fg("borderMuted", "│ ");
-	const row = (segs: Seg[]) => lines.push(rail + fitSegments(segs, inner, theme));
+	const border = (t: string) => theme.fg("borderMuted", t);
+	const leftRail = border("│ ");
+	const rightRail = border(" │");
+	const body: string[] = [];
 
-	// 顶栏：品牌 · 路由模式 · 写锁 · 夜间告警 —— 运行 slug · 状态 · 运行时长
-	const left: Seg[] = [seg("╭─ ", "borderMuted"), seg("ZEE HUD", "accent", true), seg(` · ${model.routingMode}`, "muted")];
-	if (model.writeGate !== "none") left.push(seg(` · ${model.writeGate}🔒`, "warning"));
-	if (model.nightWarning) left.push(seg(" · night⚠", "warning"));
-	const right: Seg[] = model.run
-		? [
-				seg(` ${model.run.slug}`, "text", true),
-				seg(` · ${model.run.status}`, model.run.status === "running" || model.run.status === "in_progress" ? "success" : "muted"),
-				...(model.run.createdAtMs ? [seg(` · ${formatDuration(now - model.run.createdAtMs)}`, "dim")] : []),
-				seg(" ─", "borderMuted"),
-			]
-		: [seg(" 无活动运行 ─", "dim")];
-	const leftW = left.reduce((a, s) => a + textWidth(s.text), 0);
-	const rightW = right.reduce((a, s) => a + textWidth(s.text), 0);
-	const gap = W - leftW - rightW - 1;
-	if (gap >= 1) lines.push(fitSegments([...left, seg(` ${"─".repeat(gap)}`, "borderMuted"), ...right], W, theme));
-	else lines.push(fitSegments([...left, seg(" ─", "borderMuted"), ...right], W, theme));
-
-	const run = model.run;
-	if (run) {
-		// 单元带：逐格状态（≤30 个）或进度条；▸ 当前执行单元
-		const total = run.units.length;
-		if (total > 0) {
-			const kinds = run.units.map((u) => unitStatusKind(u.status));
-			const done = kinds.filter((k) => k === "done").length;
-			const failed = kinds.filter((k) => k === "failed").length;
-			const active = run.units.filter((_u, i) => kinds[i] === "active");
-			const segs: Seg[] = [seg("单元 ", "muted")];
-			if (total <= 30) segs.push(...run.units.map((u) => unitGlyph(u.status)));
-			else segs.push(...bar(done, total, 20, "success"));
-			segs.push(seg(` ${done}/${total}`, "text", true));
-			if (failed) segs.push(seg(` ✗${failed}`, "error"));
-			const cur = active[0] ?? run.units.find((_u, i) => kinds[i] === "pending");
-			if (run.allRemainingBlocked) {
-				segs.push(seg("  ⚠ 剩余单元全部阻塞", "error", true));
-			} else if (cur) {
-				const meta = [cur.role, cur.wave !== undefined ? `W${cur.wave}` : ""].filter(Boolean).join("·");
-				segs.push(seg("  ▸ ", "accent"), seg(cur.id, "accent", true));
-				if (cur.title) segs.push(seg(` ${cur.title}`, "text"));
-				if (meta) segs.push(seg(` [${meta}]`, "dim"));
-				if (active.length > 1) segs.push(seg(` +${active.length - 1} 并行`, "accent"));
-				if (run.readyParallelBatch && run.readyParallelBatch.length > 0) {
-					segs.push(seg(` ⚡可并发[${run.readyParallelBatch.join(",")}]`, "accent"));
-				}
-			} else if (done === total) segs.push(seg("  全部完成", "success"));
-			row(segs);
-		} else if (run.allRemainingBlocked) {
-			row([seg("单元 ", "muted"), seg("⚠ 剩余单元全部阻塞", "error", true)]);
-		} else if (run.readyParallelBatch && run.readyParallelBatch.length > 0) {
-			row([seg("单元 ", "muted"), seg(`⚡可并发[${run.readyParallelBatch.join(",")}]`, "accent")]);
+	const row = (leftSegs: Seg[], rightSegs: Seg[] = []) => {
+		const rawR = segsWidth(rightSegs);
+		if (rawR === 0) {
+			const L = fitSegsWithWidth(leftSegs, inner, theme);
+			body.push(leftRail + L.text + " ".repeat(Math.max(0, inner - L.width)) + rightRail);
+			return;
 		}
+		const minGap = W >= 50 ? 2 : 1;
+		const rawL = segsWidth(leftSegs);
+		const rightBudget =
+			rawL + minGap + rawR <= inner ? rawR : Math.min(rawR, Math.max(8, Math.floor(inner * 0.46)));
+		const R = fitSegsWithWidth(rightSegs, rightBudget, theme);
+		const leftBudget = Math.max(0, inner - R.width - minGap);
+		const L = fitSegsWithWidth(leftSegs, leftBudget, theme);
+		const gap = " ".repeat(Math.max(0, inner - L.width - R.width));
+		body.push(leftRail + L.text + gap + R.text + rightRail);
+	};
 
-		// 预算带：派发 / 上限，接近 70% 截断线变黄、越线变红
-		const ratio = run.delegatesDispatched / run.cutoffAt;
-		const budgetColor = ratio >= 1 ? "error" : ratio >= 0.8 ? "warning" : "success";
-		const runCostUsd = Number(run.usage?.costUsd ?? run.costUsd) || 0;
-		const bSegs: Seg[] = [seg("预算 ", "muted"), ...bar(run.delegatesDispatched, run.maxDelegates, 10, budgetColor)];
-		bSegs.push(seg(` 派发 ${run.delegatesDispatched}/${run.maxDelegates}`, budgetColor), seg(` · 截断线 ${run.cutoffAt}`, "dim"));
-		if (runCostUsd > 0) bSegs.push(seg(` · $${runCostUsd.toFixed(3)}`, "dim"));
-		if (run.abortedDelegates) bSegs.push(seg(` · 中止 ${run.abortedDelegates}`, "warning"));
-		if (ratio >= 1) bSegs.push(seg(" · 已越线：停止新切片并合流", "error"));
-		if (run.resumeNext && run.resumeNext !== "none") bSegs.push(seg(` · 接棒→${run.resumeNext}`, "accent"));
-		row(bSegs);
-	}
-
-	// 子代理：汇总行 + 运行中（两行：任务 / 遥测）+ 最近结束（单行）
 	const running = model.subagents.filter((s) => s.status === "running").sort((a, b) => a.startedAt - b.startedAt);
 	const finished = model.subagents
 		.filter((s) => s.status !== "running")
 		.sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0));
-	if (running.length || finished.length) {
-		const ok = finished.filter((s) => s.status === "completed").length;
-		const bad = finished.length - ok;
-		const cost = model.subagents.reduce((a, s) => a + (s.cost || 0), 0);
-		const sSegs: Seg[] = [seg("子代理 ", "muted"), seg(`运行 ${running.length}`, running.length ? "accent" : "dim", running.length > 0)];
-		sSegs.push(seg(` · 完成 ${ok}`, ok ? "success" : "dim"));
-		if (bad) sSegs.push(seg(` · 异常 ${bad}`, "warning"));
-		if (cost > 0) sSegs.push(seg(` · $${cost.toFixed(3)}`, "dim"));
-		row(sSegs);
+	const okCount = finished.filter((s) => s.status === "completed").length;
+	const badCount = finished.length - okCount;
+	const visibleSubs = [...running.slice(0, HUD_MAX_RUNNING_ROWS), ...finished.slice(0, HUD_MAX_FINISHED_ROWS)];
 
-		const roleW = Math.min(16, Math.max(...running.map((s) => textWidth(roleTag(s))), ...finished.slice(0, HUD_MAX_FINISHED_ROWS).map((s) => textWidth(roleTag(s))), 5));
-		for (const s of running.slice(0, HUD_MAX_RUNNING_ROWS)) {
-			row([STATUS_ICON.running, seg(" "), seg(padText(clipText(roleTag(s), roleW), roleW), "accent", true), seg("  "), seg(s.label || "(无任务摘要)", "text")]);
-			const tele: Seg[] = [seg(`${" ".repeat(2)}└ `, "borderMuted"), seg(shortModel(s.model), "muted")];
-			if (s.thinkingLevel) tele.push(seg(`:${s.thinkingLevel}`, "dim"));
-			tele.push(seg(` · ${formatDuration(now - s.startedAt)}`, "text"), seg(` · T${s.turns}`, "dim"));
-			if (s.cost > 0) tele.push(seg(` · $${s.cost.toFixed(3)}`, "dim"));
-			tele.push(seg(" · "), activityOf(s, now));
-			row(tele);
+	const run = model.run;
+	const units = run?.units ?? [];
+	const totalUnits = units.length;
+	const doneUnits = totalUnits > 0 ? units.filter((u) => unitStatusKind(u.status) === "done").length : 0;
+
+	// 顶栏：TODO · 进度 · 运行中/完成计数
+	const headSegs: Seg[] = [seg("TODO", "accent", true)];
+	if (totalUnits > 0) headSegs.push(seg(` · ${doneUnits}/${totalUnits}`, doneUnits === totalUnits ? "success" : "text"));
+	if (running.length > 0) {
+		headSegs.push(seg(` · ●${running.length} 运行中`, "accent"));
+		if (badCount > 0) headSegs.push(seg(` · ✗${badCount} 异常`, "warning"));
+	} else if (finished.length > 0) {
+		if (okCount > 0) headSegs.push(seg(` · ✓${okCount} 完成`, "success"));
+		if (badCount > 0) headSegs.push(seg(` · ✗${badCount} 异常`, "warning"));
+	}
+	const headFit = fitSegsWithWidth(headSegs, Math.max(1, W - 5), theme);
+	const dashCount = W - 4 - headFit.width;
+	const topLine =
+		dashCount >= 2
+			? border("╭─ ") + headFit.text + border(` ${"─".repeat(dashCount - 1)}╮`)
+			: border("╭─ ") + headFit.text + border(`${"─".repeat(Math.max(0, dashCount))}╮`);
+
+	const subagentRow = (s: HudSubagent, fallbackTitle?: string) => {
+		const isRun = s.status === "running";
+		const isDone = s.status === "completed";
+		const rawTask = s.label || fallbackTitle || "";
+		let tailSeg: Seg | null = null;
+		if (isRun) {
+			if (s.inFlight) {
+				const detail = s.inFlight.detail ? ` ${s.inFlight.detail}` : "";
+				tailSeg = seg(`${s.inFlight.name}${detail}`, "accent");
+			} else if (s.thinkingSince) {
+				tailSeg = seg("思考中", "muted");
+			} else if (s.lastAction) {
+				tailSeg = seg(s.lastAction, "muted");
+			}
+		} else if (!isDone && rawTask !== STATUS_TEXT[s.status]) {
+			const statusColor = s.status === "failed" ? "error" : s.status === "aborted" ? "dim" : "warning";
+			tailSeg = seg(STATUS_TEXT[s.status], statusColor);
 		}
-		if (running.length > HUD_MAX_RUNNING_ROWS) row([seg(`  … 另有 ${running.length - HUD_MAX_RUNNING_ROWS} 个运行中`, "dim")]);
-		for (const s of finished.slice(0, HUD_MAX_FINISHED_ROWS)) {
-			const dur = formatDuration((s.endedAt ?? now) - s.startedAt);
-			const textColor = s.status === "completed" ? "muted" : STATUS_ICON[s.status].color;
-			row([
-				STATUS_ICON[s.status],
-				seg(" "),
-				seg(padText(clipText(roleTag(s), roleW), roleW), "muted"),
-				seg("  "),
-				seg(s.label || "(无任务摘要)", "dim"),
-				seg(` · ${STATUS_TEXT[s.status]} ${dur}`, textColor),
-				...(s.cost > 0 ? [seg(` · $${s.cost.toFixed(3)}`, "dim")] : []),
-			]);
+		const dur = formatDuration((isRun ? now : (s.endedAt ?? now)) - s.startedAt);
+		const rightSegs: Seg[] = [
+			seg(roleTag(s), isRun ? "accent" : "muted"),
+			seg(` · ${shortModel(s.model)} · ${dur}`, "dim"),
+		];
+		const minGap = W >= 50 ? 2 : 1;
+		const rawR = segsWidth(rightSegs);
+		const approxRightW = Math.min(rawR, Math.max(8, Math.floor(inner * 0.46)));
+		const leftBudget = Math.max(4, inner - approxRightW - minGap);
+		const textColor = isRun ? "text" : isDone ? "dim" : "muted";
+		const leftSegs: Seg[] = [SUBAGENT_BOX[s.status], seg(" ")];
+		if (!rawTask && tailSeg) {
+			leftSegs.push(tailSeg);
+		} else {
+			const taskText = rawTask || "(无任务)";
+			if (tailSeg) {
+				const tailW = textWidth(tailSeg.text);
+				const sepW = 3; // " · "
+				const availForTaskAndTail = Math.max(0, leftBudget - 4);
+				if (textWidth(taskText) + sepW + tailW <= availForTaskAndTail) {
+					leftSegs.push(seg(taskText, textColor), seg(" · ", "dim"), tailSeg);
+				} else if (availForTaskAndTail >= 14) {
+					const tailCap = Math.min(tailW, Math.max(8, Math.floor(availForTaskAndTail * 0.42)));
+					const taskCap = Math.max(4, availForTaskAndTail - sepW - tailCap);
+					leftSegs.push(seg(clipText(taskText, taskCap), textColor), seg(" · ", "dim"), tailSeg);
+				} else {
+					leftSegs.push(seg(taskText, textColor));
+				}
+			} else {
+				leftSegs.push(seg(taskText, textColor));
+			}
 		}
-	} else if (!run) {
-		row([seg("空闲：暂无子代理与活动运行", "dim")]);
+		row(leftSegs, rightSegs);
+	};
+
+	const byUnit = new Map<string, HudSubagent[]>();
+	for (const s of visibleSubs) {
+		if (!s.unit) continue;
+		const arr = byUnit.get(s.unit) ?? [];
+		arr.push(s);
+		byUnit.set(s.unit, arr);
+	}
+	const placed = new Set<string>();
+
+	if (totalUnits > 0) {
+		const folded = totalUnits > HUD_MAX_UNIT_ROWS;
+		const idleLimit = folded ? HUD_MAX_PENDING_ROWS : Number.POSITIVE_INFINITY;
+		let displayUnits = units;
+		if (folded) {
+			const keep = units.filter((u) => unitStatusKind(u.status) !== "done" || byUnit.has(u.id));
+			const hiddenDone = totalUnits - keep.length;
+			if (hiddenDone > 0) row([UNIT_BOX.done, seg(` 已完成 ${hiddenDone} 个任务`, "dim")]);
+			displayUnits = keep;
+		}
+		let idleShown = 0;
+		let hiddenPending = 0;
+		for (const u of displayUnits) {
+			const kind = unitStatusKind(u.status);
+			const attached = byUnit.get(u.id) ?? [];
+			if (attached.length > 0) {
+				for (const s of attached) {
+					subagentRow(s, u.title || u.id);
+					placed.add(s.id);
+				}
+				continue;
+			}
+			if (kind === "pending") {
+				if (idleShown >= idleLimit) {
+					hiddenPending += 1;
+					continue;
+				}
+				idleShown += 1;
+			}
+			const title = u.title ? `${u.id} ${u.title}` : u.id;
+			const textColor = kind === "active" ? "text" : kind === "done" ? "dim" : "muted";
+			row([UNIT_BOX[kind], seg(" "), seg(title, textColor)], [UNIT_STATE_SEG[kind]]);
+		}
+		if (hiddenPending > 0) row([seg(`… 另有 ${hiddenPending} 个待办`, "dim")]);
 	}
 
-	// 最近决策（decisions.tsv 尾行）
-	const d = run?.lastDecision;
-	if (d) {
-		const t = new Date(d.ts);
-		const hhmm = Number.isFinite(t.getTime()) ? `${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}` : "--:--";
-		const resultColor = /fail|block|revert|rollback|失败|回滚/i.test(d.result) ? "error" : d.result ? "success" : "dim";
-		row([
-			seg("决策 ", "muted"),
-			seg(`${hhmm} `, "dim"),
-			seg(`${d.unit}·${d.phase} `, "accent"),
-			seg(d.decision, "text"),
-			...(d.result ? [seg(` → ${d.result}`, resultColor)] : []),
-		]);
+	for (const s of visibleSubs) {
+		if (!placed.has(s.id)) subagentRow(s);
+	}
+	if (running.length > HUD_MAX_RUNNING_ROWS) {
+		row([seg(`… 另有 ${running.length - HUD_MAX_RUNNING_ROWS} 个子代理运行中`, "dim")]);
+	}
+	if (body.length === 0) {
+		row([seg("暂无任务", "dim")]);
 	}
 
-	const hint = " /zee-hud off 隐藏 ";
-	lines.push(fitSegments([seg("╰─", "borderMuted"), seg(hint, "dim"), seg("─".repeat(Math.max(0, W - 2 - textWidth(hint))), "borderMuted")], W, theme));
-	return lines;
+	return [topLine, ...body, border(`╰${"─".repeat(W - 2)}╯`)];
 }
 
 export const renderHudLines = renderZeeHud;

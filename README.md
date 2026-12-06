@@ -39,7 +39,7 @@ npm run typecheck && npm test && npm run verify
 - `/zee-restate` — 用自己的话复述你的目标和要解决的问题，确认理解没错再开工（只复述不执行）
 - `/zee-why` — 只读溯源：从提交、PR 与决策记录回答“为什么这样写”（**可自动唤醒**）
 - `/zee-mode`（Pi）— 切换 `auto`（默认）| `strict` | `off` | `status`
-- `/zee-hud`（Pi）— 编辑器上方的多行 HUD 仪表：运行总线单元进度、委派预算与 70% 截断线、每个运行中子代理的角色/任务摘要/模型/耗时/成本/在途工具、最近决策；`auto`（默认，有活动运行或子代理时展开）| `on` | `off` | `status`
+- `/zee-hud`（Pi）— 编辑器上方的单行 Todo 圆角卡片：展示任务勾选状态、正在做什么、子代理名字、模型与耗时；`auto`（默认，有活动任务或子代理时展开）| `on` | `off` | `status`
 - `/zee-catchup` — 只读进度速览：大白话讲清做了什么、哪些等你拍板；`plain` 把上一条回复说成人话（**可自动唤醒**）
 - `/zee-verify` — `init` 自建并双向验真 `.agents/verify-ctl.mjs`、`maintain` 防腐保鲜、`run [--fuzz]` 实机验收与防篡改
 - `/zee-review` — 只读跨家族实证对抗审查与爆炸半径校验（`--strict` / `--quick`）

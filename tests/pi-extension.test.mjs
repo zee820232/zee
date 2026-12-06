@@ -1067,7 +1067,7 @@ test("setStatus 单行状态栏实时显示运行中子代理数 (sub:N) 与当�
   }
 });
 
-test("HUD 纯渲染：单元进度、预算截断、运行中子代理任务与在途工具，且不超宽", () => {
+test("HUD 纯渲染：1A 单行 Todo 圆角卡片（勾选框、在干什么、子代理名/模型/耗时、超 8 项折叠且严格不超宽）", () => {
   const now = Date.parse("2026-01-01T10:10:00Z");
   const model = {
     routingMode: "auto",
@@ -1093,7 +1093,7 @@ test("HUD 纯渲染：单元进度、预算截断、运行中子代理任务与�
     },
     subagents: [
       {
-        id: "a", role: "coder", label: "实现 HUD 渲染层与控制器", unit: "U2", model: "claude-x", thinkingLevel: "high",
+        id: "a", role: "coder", label: "实现 HUD 渲染层与控制器", unit: "U2", model: "anthropic/claude-sonnet-4-5-20250929", thinkingLevel: "high",
         status: "running", startedAt: now - 90_000, turns: 3, cost: 0.1234,
         inFlight: { name: "bash", detail: "npm test", since: now - 12_000 },
       },
@@ -1102,21 +1102,29 @@ test("HUD 纯渲染：单元进度、预算截断、运行中子代理任务与�
   };
   const lines = hudLib.renderZeeHud(model, 90);
   const text = lines.join("\n");
-  assert.match(lines[0], /ZEE HUD/);
-  assert.match(text, /plan🔒/);
-  assert.match(text, /hud-demo/);
-  assert.match(text, /U2/);
-  assert.match(text, /1\/3/);
-  assert.match(text, /29\/40/);
-  assert.match(text, /已越线/);
-  assert.match(text, /coder/);
-  assert.match(text, /实现 HUD 渲染层与控制器/);
-  assert.match(text, /bash/);
-  assert.match(text, /npm test/);
-  assert.match(text, /scout/);
-  assert.match(text, /跑目标测试/);
-  for (const l of lines) assert.ok(hudLib.textWidth(l) <= 90, `行超宽(${hudLib.textWidth(l)}): ${l}`);
-  for (const l of hudLib.renderZeeHud(model, 40)) assert.ok(hudLib.textWidth(l) <= 40, `窄屏行超宽: ${l}`);
+  assert.match(lines[0], /^╭─ TODO · 1\/3 · ●1 运行中 ─+╮$/);
+  assert.match(lines.at(-1), /^╰─+╯$/);
+  assert.match(text, /\[x\] U1 数据模型/);
+  assert.match(text, /\[▸\] 实现 HUD 渲染层与控制器 · bash npm test/);
+  assert.match(text, /coder·U2 · claude-sonnet-4-5 · 1m30s/);
+  assert.match(text, /\[ \] U3 接线/);
+  assert.match(text, /\[x\] 摸底事件流/);
+  assert.match(text, /scout · default · 1m40s/);
+  // 不应出现多余噪声（预算/费用/决策/轮次）
+  assert.doesNotMatch(text, /预算|截断线|决策|T3|\$0\.123/);
+  for (const l of lines) assert.equal(hudLib.textWidth(l), 90, `90 列每行宽度应精确对齐(${hudLib.textWidth(l)}): ${l}`);
+  for (const l of hudLib.renderZeeHud(model, 40)) assert.equal(hudLib.textWidth(l), 40, `窄屏行宽度应对齐: ${l}`);
+  for (const l of hudLib.renderZeeHud(model, 24)) assert.equal(hudLib.textWidth(l), 24, `超窄屏行宽度应对齐: ${l}`);
+
+  // 超过 8 个单元自动折叠已完成项与多余待办
+  const manyUnits = Array.from({ length: 12 }, (_, i) => ({
+    id: `U${i + 1}`,
+    title: `任务 ${i + 1}`,
+    status: i < 4 ? "done" : i === 4 ? "in_progress" : "pending",
+  }));
+  const foldedText = hudLib.renderZeeHud({ ...model, run: { ...model.run, units: manyUnits }, subagents: [] }, 80).join("\n");
+  assert.match(foldedText, /\[x\] 已完成 4 个任务/);
+  assert.match(foldedText, /… 另有 4 个待办/);
 
   assert.equal(hudLib.shouldShowHud("auto", "auto", { run: null, subagents: [] }), false);
   assert.equal(hudLib.shouldShowHud("on", "auto", { run: null, subagents: [] }), true);
@@ -1171,7 +1179,8 @@ test("HUD 接线：TUI 下 zee_subagent 运行期间面板展示子代理任务�
 
     zeeExtension(m.pi);
     await m.emit("session_start");
-    assert.match(renderNow() || "", /hud-live/, "有活动运行时 auto 模式应挂载 HUD");
+    assert.match(renderNow() || "", /TODO · 0\/1/, "有活动运行时 auto 模式应挂载 HUD");
+    assert.match(renderNow() || "", /\[▸\] U1 接线/);
 
     const seen = [];
     await m.tools.get("zee_subagent").execute(
@@ -1184,8 +1193,8 @@ test("HUD 接线：TUI 下 zee_subagent 运行期间面板展示子代理任务�
     assert.ok(seen.some((t) => /scout/.test(t) && /核对 app 入口/.test(t)), "运行中应显示子代理角色与任务摘要");
     assert.ok(seen.some((t) => /read/.test(t) && /src\/app\.ts/.test(t)), "运行中应显示在途工具与参数");
     const after = renderNow() || "";
-    assert.match(after, /✓/);
-    assert.match(after, /核对 app 入口/);
+    assert.match(after, /\[x\] 核对 app 入口/);
+    assert.match(after, /scout · fake-model/);
     assert.ok(renders > 0, "子代理事件应触发 requestRender");
 
     await m.commands.get("zee-hud").handler("off", m.ctx);
@@ -1211,7 +1220,7 @@ test("HUD 在无 setWidget 的宿主与 ZEE_WORKER=1 / print 模式下静默降�
   await m.commands.get("zee-hud").handler("on", m.ctx);
   assert.match(m.notifications.at(-1)?.msg || "", /zee HUD 已切换为：on/);
   await m.commands.get("zee-hud").handler("status", m.ctx);
-  assert.match(m.notifications.at(-1)?.msg || "", /ZEE HUD/);
+  assert.match(m.notifications.at(-1)?.msg || "", /╭─ TODO/);
 
   const mp = createMockPi({ hasUI: false, mode: "print" });
   let called = 0;
@@ -1814,7 +1823,7 @@ if (mode === "cmd_fail_3") {
     assert.match(pickup.msg.content, /readyBatch=\[U2,U3\]/);
     assert.doesNotMatch(pickup.msg.content, /secret-value-123456/, "胶囊中的历史决策必须脱敏");
 
-    // 6. HUD 支持渲染 readyParallelBatch、allRemainingBlocked 与 usage.costUsd，且窄屏不超宽
+    // 6. readActiveHudRun 保留 readyParallelBatch、costUsd，且 1A Todo HUD 窄宽屏均不超宽
     const hudRun = readActiveHudRun(repo);
     assert.deepEqual(hudRun?.readyParallelBatch, ["U2", "U3"]);
     assert.equal(hudRun?.costUsd, 0.25);
@@ -1822,10 +1831,8 @@ if (mode === "cmd_fail_3") {
       { routingMode: "auto", writeGate: "none", nightWarning: false, run: hudRun, subagents: [], now: Date.now() },
       90,
     );
-    const hudTextReady = hudLinesReady.join("\n");
-    assert.match(hudTextReady, /⚡可并发\[U2,U3\]/);
-    assert.match(hudTextReady, /\$0\.250/);
-    for (const l of hudLinesReady) assert.ok(hudLib.textWidth(l) <= 90);
+    assert.match(hudLinesReady[0], /╭─ TODO/);
+    for (const l of hudLinesReady) assert.equal(hudLib.textWidth(l), 90);
 
     const blockedHudLines = hudLib.renderZeeHud(
       {
@@ -1838,9 +1845,9 @@ if (mode === "cmd_fail_3") {
       },
       90,
     );
-    assert.match(blockedHudLines.join("\n"), /⚠ 剩余单元全部阻塞/);
+    assert.match(blockedHudLines[0], /╭─ TODO/);
     for (const l of hudLib.renderZeeHud({ routingMode: "auto", writeGate: "none", nightWarning: false, run: { ...hudRun, allRemainingBlocked: true }, subagents: [], now: Date.now() }, 40)) {
-      assert.ok(hudLib.textWidth(l) <= 40);
+      assert.equal(hudLib.textWidth(l), 40);
     }
   } finally {
     if (prevBin === undefined) delete process.env.ZEE_PI_BIN; else process.env.ZEE_PI_BIN = prevBin;
@@ -2817,7 +2824,7 @@ test("配置读取：zee-config.json 损坏、改写与路径解析时 Pi 侧归
   }
 });
 
-test("HUD 渲染特征夹具：renderZeeHud、textWidth、clipText、deriveDelegateBudget 输出与迁移前逐行一致", () => {
+test("HUD 渲染特征夹具：1A Todo 卡片 renderZeeHud、textWidth、clipText、deriveDelegateBudget 逐行一致", () => {
   const fixture = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "tests", "fixtures", "hud-render-snapshots.json"), "utf8"));
   const tagTheme = { fg: (c, t) => `<${c}>${t}</${c}>`, bold: (t) => `*${t}*` };
   assert.ok(fixture.cases.length >= 20, "夹具用例过少");

@@ -1,1123 +1,1143 @@
 {
- "note": "HUD 渲染特征夹具：由 M5 迁移前的 pi-extension/hud.ts 生成；theme 为标签主题 fg=<c>t</c>、bold=*t*；clipMax 为 clipText 的宽度参数",
- "clipMax": [
-  0,
-  1,
-  3,
-  5
- ],
- "models": {
-  "idle": {
-   "routingMode": "auto",
-   "writeGate": "none",
-   "nightWarning": false,
-   "run": null,
-   "subagents": [],
-   "now": 1800000000000
-  },
-  "gateNight": {
-   "routingMode": "night",
-   "writeGate": "plan",
-   "nightWarning": true,
-   "run": null,
-   "subagents": [],
-   "now": 1800000000000
-  },
-  "mixedUnits": {
-   "routingMode": "auto",
-   "writeGate": "none",
-   "nightWarning": false,
-   "now": 1800000000000,
-   "run": {
-    "slug": "demo-run",
-    "status": "running",
-    "units": [
-     {
-      "id": "U1",
-      "status": "done"
-     },
-     {
-      "id": "U2",
-      "status": "completed"
-     },
-     {
-      "id": "U3",
-      "status": "passed"
-     },
-     {
-      "id": "U4",
-      "status": "in_progress"
-     },
-     {
-      "id": "U5",
-      "status": "active"
-     },
-     {
-      "id": "U6",
-      "status": "failed"
-     },
-     {
-      "id": "U7",
-      "status": "blocked"
-     },
-     {
-      "id": "U8",
-      "status": "error"
-     },
-     {
-      "id": "U9",
-      "status": "skipped"
-     },
-     {
-      "id": "U10",
-      "status": "pending"
-     },
-     {
-      "id": "U11",
-      "status": "weird"
-     },
-     {
-      "id": "U12",
-      "title": "实现 HUD 渲染层 🚀 与控制器",
-      "role": "coder",
-      "wave": 2,
-      "status": "pending"
-     }
-    ],
-    "delegatesDispatched": 23,
-    "abortedDelegates": 2,
-    "maxDelegates": 40,
-    "cutoffAt": 28,
-    "createdAtMs": 1799996275000,
-    "costUsd": 1.23456,
-    "resumeNext": "U12",
-    "readyParallelBatch": [
-     "U10",
-     "U12"
-    ],
-    "lastDecision": {
-     "ts": "not-a-date",
-     "unit": "U3",
-     "phase": "review",
-     "decision": "采纳审查意见 P1，回滚 ✗",
-     "result": "rollback"
+  "note": "HUD 渲染特征夹具：由 M5 迁移前的 pi-extension/hud.ts 生成；theme 为标签主题 fg=<c>t</c>、bold=*t*；clipMax 为 clipText 的宽度参数",
+  "clipMax": [
+    0,
+    1,
+    3,
+    5
+  ],
+  "models": {
+    "idle": {
+      "routingMode": "auto",
+      "writeGate": "none",
+      "nightWarning": false,
+      "run": null,
+      "subagents": [],
+      "now": 1800000000000
+    },
+    "gateNight": {
+      "routingMode": "night",
+      "writeGate": "plan",
+      "nightWarning": true,
+      "run": null,
+      "subagents": [],
+      "now": 1800000000000
+    },
+    "mixedUnits": {
+      "routingMode": "auto",
+      "writeGate": "none",
+      "nightWarning": false,
+      "now": 1800000000000,
+      "run": {
+        "slug": "demo-run",
+        "status": "running",
+        "units": [
+          {
+            "id": "U1",
+            "status": "done"
+          },
+          {
+            "id": "U2",
+            "status": "completed"
+          },
+          {
+            "id": "U3",
+            "status": "passed"
+          },
+          {
+            "id": "U4",
+            "status": "in_progress"
+          },
+          {
+            "id": "U5",
+            "status": "active"
+          },
+          {
+            "id": "U6",
+            "status": "failed"
+          },
+          {
+            "id": "U7",
+            "status": "blocked"
+          },
+          {
+            "id": "U8",
+            "status": "error"
+          },
+          {
+            "id": "U9",
+            "status": "skipped"
+          },
+          {
+            "id": "U10",
+            "status": "pending"
+          },
+          {
+            "id": "U11",
+            "status": "weird"
+          },
+          {
+            "id": "U12",
+            "title": "实现 HUD 渲染层 🚀 与控制器",
+            "role": "coder",
+            "wave": 2,
+            "status": "pending"
+          }
+        ],
+        "delegatesDispatched": 23,
+        "abortedDelegates": 2,
+        "maxDelegates": 40,
+        "cutoffAt": 28,
+        "createdAtMs": 1799996275000,
+        "costUsd": 1.23456,
+        "resumeNext": "U12",
+        "readyParallelBatch": [
+          "U10",
+          "U12"
+        ],
+        "lastDecision": {
+          "ts": "not-a-date",
+          "unit": "U3",
+          "phase": "review",
+          "decision": "采纳审查意见 P1，回滚 ✗",
+          "result": "rollback"
+        }
+      },
+      "subagents": []
+    },
+    "activeRole": {
+      "routingMode": "auto",
+      "writeGate": "review",
+      "nightWarning": false,
+      "now": 1800000000000,
+      "run": {
+        "slug": "demo-run",
+        "status": "running",
+        "units": [
+          {
+            "id": "U1",
+            "status": "done"
+          },
+          {
+            "id": "U2",
+            "title": "接线",
+            "role": "coder",
+            "wave": "B",
+            "status": "in_progress"
+          },
+          {
+            "id": "U3",
+            "status": "running"
+          }
+        ],
+        "delegatesDispatched": 0,
+        "abortedDelegates": 0,
+        "maxDelegates": 40,
+        "cutoffAt": 28,
+        "usage": {
+          "costUsd": 0.5,
+          "totalTokens": 10
+        },
+        "lastDecision": {
+          "ts": "not-a-date",
+          "unit": "U1",
+          "phase": "impl",
+          "decision": "keep",
+          "result": ""
+        }
+      },
+      "subagents": []
+    },
+    "bigBar": {
+      "routingMode": "auto",
+      "writeGate": "none",
+      "nightWarning": false,
+      "now": 1800000000000,
+      "run": {
+        "slug": "demo-run",
+        "status": "running",
+        "units": [
+          {
+            "id": "U1",
+            "status": "done"
+          },
+          {
+            "id": "U2",
+            "status": "done"
+          },
+          {
+            "id": "U3",
+            "status": "done"
+          },
+          {
+            "id": "U4",
+            "status": "done"
+          },
+          {
+            "id": "U5",
+            "status": "done"
+          },
+          {
+            "id": "U6",
+            "status": "done"
+          },
+          {
+            "id": "U7",
+            "status": "done"
+          },
+          {
+            "id": "U8",
+            "status": "done"
+          },
+          {
+            "id": "U9",
+            "status": "done"
+          },
+          {
+            "id": "U10",
+            "status": "done"
+          },
+          {
+            "id": "U11",
+            "status": "done"
+          },
+          {
+            "id": "U12",
+            "status": "done"
+          },
+          {
+            "id": "U13",
+            "status": "done"
+          },
+          {
+            "id": "U14",
+            "status": "done"
+          },
+          {
+            "id": "U15",
+            "status": "done"
+          },
+          {
+            "id": "U16",
+            "status": "done"
+          },
+          {
+            "id": "U17",
+            "status": "done"
+          },
+          {
+            "id": "U18",
+            "status": "done"
+          },
+          {
+            "id": "U19",
+            "status": "done"
+          },
+          {
+            "id": "U20",
+            "status": "done"
+          },
+          {
+            "id": "U21",
+            "status": "pending"
+          },
+          {
+            "id": "U22",
+            "status": "pending"
+          },
+          {
+            "id": "U23",
+            "status": "pending"
+          },
+          {
+            "id": "U24",
+            "status": "pending"
+          },
+          {
+            "id": "U25",
+            "status": "pending"
+          },
+          {
+            "id": "U26",
+            "status": "pending"
+          },
+          {
+            "id": "U27",
+            "status": "pending"
+          },
+          {
+            "id": "U28",
+            "status": "pending"
+          },
+          {
+            "id": "U29",
+            "status": "pending"
+          },
+          {
+            "id": "U30",
+            "status": "pending"
+          },
+          {
+            "id": "U31",
+            "status": "pending"
+          },
+          {
+            "id": "U32",
+            "status": "pending"
+          },
+          {
+            "id": "U33",
+            "status": "pending"
+          },
+          {
+            "id": "U34",
+            "status": "pending"
+          },
+          {
+            "id": "U35",
+            "status": "failed"
+          }
+        ],
+        "delegatesDispatched": 41,
+        "abortedDelegates": 0,
+        "maxDelegates": 40,
+        "cutoffAt": 28
+      },
+      "subagents": []
+    },
+    "allDone": {
+      "routingMode": "auto",
+      "writeGate": "none",
+      "nightWarning": false,
+      "now": 1800000000000,
+      "run": {
+        "slug": "demo-run",
+        "status": "completed",
+        "units": [
+          {
+            "id": "U1",
+            "status": "done"
+          },
+          {
+            "id": "U2",
+            "status": "done"
+          },
+          {
+            "id": "U3",
+            "status": "done"
+          },
+          {
+            "id": "U4",
+            "status": "done"
+          },
+          {
+            "id": "U5",
+            "status": "skipped"
+          }
+        ],
+        "delegatesDispatched": 5,
+        "abortedDelegates": 0,
+        "maxDelegates": 40,
+        "cutoffAt": 28
+      },
+      "subagents": []
+    },
+    "blocked": {
+      "routingMode": "auto",
+      "writeGate": "none",
+      "nightWarning": false,
+      "now": 1800000000000,
+      "run": {
+        "slug": "demo-run",
+        "status": "running",
+        "units": [
+          {
+            "id": "U1",
+            "status": "done"
+          },
+          {
+            "id": "U2",
+            "status": "blocked"
+          },
+          {
+            "id": "U3",
+            "status": "pending"
+          }
+        ],
+        "delegatesDispatched": 25,
+        "abortedDelegates": 0,
+        "maxDelegates": 40,
+        "cutoffAt": 28,
+        "allRemainingBlocked": true
+      },
+      "subagents": []
+    },
+    "blockedNoUnits": {
+      "routingMode": "auto",
+      "writeGate": "none",
+      "nightWarning": false,
+      "now": 1800000000000,
+      "run": {
+        "slug": "demo-run",
+        "status": "running",
+        "units": [],
+        "delegatesDispatched": 0,
+        "abortedDelegates": 0,
+        "maxDelegates": 40,
+        "cutoffAt": 28,
+        "allRemainingBlocked": true
+      },
+      "subagents": []
+    },
+    "readyNoUnits": {
+      "routingMode": "auto",
+      "writeGate": "none",
+      "nightWarning": false,
+      "now": 1800000000000,
+      "run": {
+        "slug": "demo-run",
+        "status": "running",
+        "units": [],
+        "delegatesDispatched": 0,
+        "abortedDelegates": 0,
+        "maxDelegates": 40,
+        "cutoffAt": 28,
+        "readyParallelBatch": [
+          "A",
+          "B"
+        ]
+      },
+      "subagents": []
+    },
+    "subagents": {
+      "routingMode": "auto",
+      "writeGate": "none",
+      "nightWarning": false,
+      "now": 1800000000000,
+      "run": null,
+      "subagents": [
+        {
+          "turns": 3,
+          "cost": 0.1234,
+          "startedAt": 1799999910000,
+          "id": "a",
+          "role": "coder",
+          "unit": "U2",
+          "label": "实现 HUD 渲染层与控制器，附带一段很长很长的中文描述用于截断",
+          "model": "anthropic/claude-x-20250101",
+          "thinkingLevel": "high",
+          "status": "running",
+          "inFlight": {
+            "name": "bash",
+            "detail": "npm test",
+            "since": 1799999988000
+          }
+        },
+        {
+          "turns": 1,
+          "cost": 0,
+          "startedAt": 1799999920000,
+          "id": "b",
+          "role": "scout",
+          "label": "摸底 📦 事件流",
+          "status": "running",
+          "thinkingSince": 1799999995000
+        },
+        {
+          "turns": 1,
+          "cost": 0,
+          "startedAt": 1799999930000,
+          "id": "c",
+          "role": "verifier-with-long-role-name",
+          "unit": "U9",
+          "label": "",
+          "status": "running",
+          "lastAction": "read src/a.ts"
+        },
+        {
+          "turns": 1,
+          "cost": 0,
+          "startedAt": 1799999940000,
+          "id": "d",
+          "role": "ui",
+          "label": "\u001b[31m红色\u001b[0m 文本",
+          "status": "running"
+        },
+        {
+          "turns": 1,
+          "cost": 0,
+          "startedAt": 1799999950000,
+          "id": "e",
+          "role": "coder",
+          "label": "第五个运行中",
+          "status": "running"
+        },
+        {
+          "turns": 1,
+          "cost": 0.02,
+          "startedAt": 1799999500000,
+          "id": "f",
+          "role": "reviewer",
+          "label": "审查完成",
+          "status": "completed",
+          "endedAt": 1799999900000
+        },
+        {
+          "turns": 1,
+          "cost": 0,
+          "startedAt": 1799999600000,
+          "id": "g",
+          "role": "judge",
+          "label": "超时",
+          "status": "timeout",
+          "endedAt": 1799999910000
+        },
+        {
+          "turns": 1,
+          "cost": 0,
+          "startedAt": 1799999700000,
+          "id": "h",
+          "role": "coder",
+          "label": "失败",
+          "status": "failed",
+          "endedAt": 1799999920000
+        },
+        {
+          "turns": 1,
+          "cost": 0,
+          "startedAt": 1799999700000,
+          "id": "i",
+          "role": "coder",
+          "label": "空闲",
+          "status": "idle_timeout",
+          "endedAt": 1799999800000
+        },
+        {
+          "turns": 1,
+          "cost": 0,
+          "startedAt": 1799999700000,
+          "id": "j",
+          "role": "coder",
+          "label": "循环",
+          "status": "stagnancy_loop",
+          "endedAt": 1799999790000
+        },
+        {
+          "turns": 1,
+          "cost": 0,
+          "startedAt": 1799999700000,
+          "id": "k",
+          "role": "coder",
+          "label": "中止",
+          "status": "aborted",
+          "endedAt": 1799999780000
+        }
+      ]
     }
-   },
-   "subagents": []
   },
-  "activeRole": {
-   "routingMode": "auto",
-   "writeGate": "review",
-   "nightWarning": false,
-   "now": 1800000000000,
-   "run": {
-    "slug": "demo-run",
-    "status": "running",
-    "units": [
-     {
-      "id": "U1",
-      "status": "done"
-     },
-     {
-      "id": "U2",
-      "title": "接线",
-      "role": "coder",
-      "wave": "B",
-      "status": "in_progress"
-     },
-     {
-      "id": "U3",
-      "status": "running"
-     }
-    ],
-    "delegatesDispatched": 0,
-    "abortedDelegates": 0,
-    "maxDelegates": 40,
-    "cutoffAt": 28,
-    "usage": {
-     "costUsd": 0.5,
-     "totalTokens": 10
+  "cases": [
+    {
+      "name": "idle",
+      "width": 40,
+      "lines": [
+        "<borderMuted>╭─ </borderMuted><accent>*TODO*</accent><borderMuted> ───────────────────────────────╮</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>暂无任务</dim>                            <borderMuted> │</borderMuted>",
+        "<borderMuted>╰──────────────────────────────────────╯</borderMuted>"
+      ]
     },
-    "lastDecision": {
-     "ts": "not-a-date",
-     "unit": "U1",
-     "phase": "impl",
-     "decision": "keep",
-     "result": ""
+    {
+      "name": "idle",
+      "width": 90,
+      "lines": [
+        "<borderMuted>╭─ </borderMuted><accent>*TODO*</accent><borderMuted> ─────────────────────────────────────────────────────────────────────────────────╮</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>暂无任务</dim>                                                                              <borderMuted> │</borderMuted>",
+        "<borderMuted>╰────────────────────────────────────────────────────────────────────────────────────────╯</borderMuted>"
+      ]
+    },
+    {
+      "name": "gateNight",
+      "width": 40,
+      "lines": [
+        "<borderMuted>╭─ </borderMuted><accent>*TODO*</accent><borderMuted> ───────────────────────────────╮</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>暂无任务</dim>                            <borderMuted> │</borderMuted>",
+        "<borderMuted>╰──────────────────────────────────────╯</borderMuted>"
+      ]
+    },
+    {
+      "name": "gateNight",
+      "width": 90,
+      "lines": [
+        "<borderMuted>╭─ </borderMuted><accent>*TODO*</accent><borderMuted> ─────────────────────────────────────────────────────────────────────────────────╮</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>暂无任务</dim>                                                                              <borderMuted> │</borderMuted>",
+        "<borderMuted>╰────────────────────────────────────────────────────────────────────────────────────────╯</borderMuted>"
+      ]
+    },
+    {
+      "name": "mixedUnits",
+      "width": 24,
+      "lines": [
+        "<borderMuted>╭─ </borderMuted><accent>*TODO*</accent><text> · 3/12</text><borderMuted> ────────╮</borderMuted>",
+        "<borderMuted>│ </borderMuted><success>[x]</success><dim> 已完成 3 个任务</dim> <borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <text>U4</text>        <accent>进行中</accent><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <text>U5</text>        <accent>进行中</accent><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><error>[✗]</error> <muted>U6</muted>          <error>失败</error><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><error>[✗]</error> <muted>U7</muted>          <error>失败</error><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><error>[✗]</error> <muted>U8</muted>          <error>失败</error><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>[-]</dim> <muted>U9</muted>        <dim>已跳过</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>[ ]</dim> <muted>U10</muted>       <dim>待开始</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>[ ]</dim> <muted>U11</muted>       <dim>待开始</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>[ ]</dim> <muted>U12 实现…</muted> <dim>待开始</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>╰──────────────────────╯</borderMuted>"
+      ]
+    },
+    {
+      "name": "mixedUnits",
+      "width": 40,
+      "lines": [
+        "<borderMuted>╭─ </borderMuted><accent>*TODO*</accent><text> · 3/12</text><borderMuted> ────────────────────────╮</borderMuted>",
+        "<borderMuted>│ </borderMuted><success>[x]</success><dim> 已完成 3 个任务</dim>                 <borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <text>U4</text>                        <accent>进行中</accent><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <text>U5</text>                        <accent>进行中</accent><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><error>[✗]</error> <muted>U6</muted>                          <error>失败</error><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><error>[✗]</error> <muted>U7</muted>                          <error>失败</error><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><error>[✗]</error> <muted>U8</muted>                          <error>失败</error><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>[-]</dim> <muted>U9</muted>                        <dim>已跳过</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>[ ]</dim> <muted>U10</muted>                       <dim>待开始</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>[ ]</dim> <muted>U11</muted>                       <dim>待开始</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>[ ]</dim> <muted>U12 实现 HUD 渲染层 🚀 与…</muted> <dim>待开始</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>╰──────────────────────────────────────╯</borderMuted>"
+      ]
+    },
+    {
+      "name": "mixedUnits",
+      "width": 90,
+      "lines": [
+        "<borderMuted>╭─ </borderMuted><accent>*TODO*</accent><text> · 3/12</text><borderMuted> ──────────────────────────────────────────────────────────────────────────╮</borderMuted>",
+        "<borderMuted>│ </borderMuted><success>[x]</success><dim> 已完成 3 个任务</dim>                                                                   <borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <text>U4</text>                                                                          <accent>进行中</accent><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <text>U5</text>                                                                          <accent>进行中</accent><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><error>[✗]</error> <muted>U6</muted>                                                                            <error>失败</error><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><error>[✗]</error> <muted>U7</muted>                                                                            <error>失败</error><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><error>[✗]</error> <muted>U8</muted>                                                                            <error>失败</error><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>[-]</dim> <muted>U9</muted>                                                                          <dim>已跳过</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>[ ]</dim> <muted>U10</muted>                                                                         <dim>待开始</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>[ ]</dim> <muted>U11</muted>                                                                         <dim>待开始</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>[ ]</dim> <muted>U12 实现 HUD 渲染层 🚀 与控制器</muted>                                              <dim>待开始</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>╰────────────────────────────────────────────────────────────────────────────────────────╯</borderMuted>"
+      ]
+    },
+    {
+      "name": "mixedUnits",
+      "width": 160,
+      "lines": [
+        "<borderMuted>╭─ </borderMuted><accent>*TODO*</accent><text> · 3/12</text><borderMuted> ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮</borderMuted>",
+        "<borderMuted>│ </borderMuted><success>[x]</success><dim> 已完成 3 个任务</dim>                                                                                                                                         <borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <text>U4</text>                                                                                                                                                <accent>进行中</accent><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <text>U5</text>                                                                                                                                                <accent>进行中</accent><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><error>[✗]</error> <muted>U6</muted>                                                                                                                                                  <error>失败</error><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><error>[✗]</error> <muted>U7</muted>                                                                                                                                                  <error>失败</error><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><error>[✗]</error> <muted>U8</muted>                                                                                                                                                  <error>失败</error><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>[-]</dim> <muted>U9</muted>                                                                                                                                                <dim>已跳过</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>[ ]</dim> <muted>U10</muted>                                                                                                                                               <dim>待开始</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>[ ]</dim> <muted>U11</muted>                                                                                                                                               <dim>待开始</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>[ ]</dim> <muted>U12 实现 HUD 渲染层 🚀 与控制器</muted>                                                                                                                    <dim>待开始</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯</borderMuted>"
+      ]
+    },
+    {
+      "name": "activeRole",
+      "width": 40,
+      "lines": [
+        "<borderMuted>╭─ </borderMuted><accent>*TODO*</accent><text> · 1/3</text><borderMuted> ─────────────────────────╮</borderMuted>",
+        "<borderMuted>│ </borderMuted><success>[x]</success> <dim>U1</dim>                        <dim>已完成</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <text>U2 接线</text>                   <accent>进行中</accent><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <text>U3</text>                        <accent>进行中</accent><borderMuted> │</borderMuted>",
+        "<borderMuted>╰──────────────────────────────────────╯</borderMuted>"
+      ]
+    },
+    {
+      "name": "activeRole",
+      "width": 90,
+      "lines": [
+        "<borderMuted>╭─ </borderMuted><accent>*TODO*</accent><text> · 1/3</text><borderMuted> ───────────────────────────────────────────────────────────────────────────╮</borderMuted>",
+        "<borderMuted>│ </borderMuted><success>[x]</success> <dim>U1</dim>                                                                          <dim>已完成</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <text>U2 接线</text>                                                                     <accent>进行中</accent><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <text>U3</text>                                                                          <accent>进行中</accent><borderMuted> │</borderMuted>",
+        "<borderMuted>╰────────────────────────────────────────────────────────────────────────────────────────╯</borderMuted>"
+      ]
+    },
+    {
+      "name": "bigBar",
+      "width": 40,
+      "lines": [
+        "<borderMuted>╭─ </borderMuted><accent>*TODO*</accent><text> · 20/35</text><borderMuted> ───────────────────────╮</borderMuted>",
+        "<borderMuted>│ </borderMuted><success>[x]</success><dim> 已完成 20 个任务</dim>                <borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>[ ]</dim> <muted>U21</muted>                       <dim>待开始</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>[ ]</dim> <muted>U22</muted>                       <dim>待开始</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>[ ]</dim> <muted>U23</muted>                       <dim>待开始</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><error>[✗]</error> <muted>U35</muted>                         <error>失败</error><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>… 另有 11 个待办</dim>                    <borderMuted> │</borderMuted>",
+        "<borderMuted>╰──────────────────────────────────────╯</borderMuted>"
+      ]
+    },
+    {
+      "name": "bigBar",
+      "width": 90,
+      "lines": [
+        "<borderMuted>╭─ </borderMuted><accent>*TODO*</accent><text> · 20/35</text><borderMuted> ─────────────────────────────────────────────────────────────────────────╮</borderMuted>",
+        "<borderMuted>│ </borderMuted><success>[x]</success><dim> 已完成 20 个任务</dim>                                                                  <borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>[ ]</dim> <muted>U21</muted>                                                                         <dim>待开始</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>[ ]</dim> <muted>U22</muted>                                                                         <dim>待开始</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>[ ]</dim> <muted>U23</muted>                                                                         <dim>待开始</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><error>[✗]</error> <muted>U35</muted>                                                                           <error>失败</error><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>… 另有 11 个待办</dim>                                                                      <borderMuted> │</borderMuted>",
+        "<borderMuted>╰────────────────────────────────────────────────────────────────────────────────────────╯</borderMuted>"
+      ]
+    },
+    {
+      "name": "allDone",
+      "width": 40,
+      "lines": [
+        "<borderMuted>╭─ </borderMuted><accent>*TODO*</accent><text> · 4/5</text><borderMuted> ─────────────────────────╮</borderMuted>",
+        "<borderMuted>│ </borderMuted><success>[x]</success> <dim>U1</dim>                        <dim>已完成</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><success>[x]</success> <dim>U2</dim>                        <dim>已完成</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><success>[x]</success> <dim>U3</dim>                        <dim>已完成</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><success>[x]</success> <dim>U4</dim>                        <dim>已完成</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>[-]</dim> <muted>U5</muted>                        <dim>已跳过</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>╰──────────────────────────────────────╯</borderMuted>"
+      ]
+    },
+    {
+      "name": "allDone",
+      "width": 90,
+      "lines": [
+        "<borderMuted>╭─ </borderMuted><accent>*TODO*</accent><text> · 4/5</text><borderMuted> ───────────────────────────────────────────────────────────────────────────╮</borderMuted>",
+        "<borderMuted>│ </borderMuted><success>[x]</success> <dim>U1</dim>                                                                          <dim>已完成</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><success>[x]</success> <dim>U2</dim>                                                                          <dim>已完成</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><success>[x]</success> <dim>U3</dim>                                                                          <dim>已完成</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><success>[x]</success> <dim>U4</dim>                                                                          <dim>已完成</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>[-]</dim> <muted>U5</muted>                                                                          <dim>已跳过</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>╰────────────────────────────────────────────────────────────────────────────────────────╯</borderMuted>"
+      ]
+    },
+    {
+      "name": "blocked",
+      "width": 40,
+      "lines": [
+        "<borderMuted>╭─ </borderMuted><accent>*TODO*</accent><text> · 1/3</text><borderMuted> ─────────────────────────╮</borderMuted>",
+        "<borderMuted>│ </borderMuted><success>[x]</success> <dim>U1</dim>                        <dim>已完成</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><error>[✗]</error> <muted>U2</muted>                          <error>失败</error><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>[ ]</dim> <muted>U3</muted>                        <dim>待开始</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>╰──────────────────────────────────────╯</borderMuted>"
+      ]
+    },
+    {
+      "name": "blocked",
+      "width": 90,
+      "lines": [
+        "<borderMuted>╭─ </borderMuted><accent>*TODO*</accent><text> · 1/3</text><borderMuted> ───────────────────────────────────────────────────────────────────────────╮</borderMuted>",
+        "<borderMuted>│ </borderMuted><success>[x]</success> <dim>U1</dim>                                                                          <dim>已完成</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><error>[✗]</error> <muted>U2</muted>                                                                            <error>失败</error><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>[ ]</dim> <muted>U3</muted>                                                                          <dim>待开始</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>╰────────────────────────────────────────────────────────────────────────────────────────╯</borderMuted>"
+      ]
+    },
+    {
+      "name": "blockedNoUnits",
+      "width": 40,
+      "lines": [
+        "<borderMuted>╭─ </borderMuted><accent>*TODO*</accent><borderMuted> ───────────────────────────────╮</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>暂无任务</dim>                            <borderMuted> │</borderMuted>",
+        "<borderMuted>╰──────────────────────────────────────╯</borderMuted>"
+      ]
+    },
+    {
+      "name": "blockedNoUnits",
+      "width": 90,
+      "lines": [
+        "<borderMuted>╭─ </borderMuted><accent>*TODO*</accent><borderMuted> ─────────────────────────────────────────────────────────────────────────────────╮</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>暂无任务</dim>                                                                              <borderMuted> │</borderMuted>",
+        "<borderMuted>╰────────────────────────────────────────────────────────────────────────────────────────╯</borderMuted>"
+      ]
+    },
+    {
+      "name": "readyNoUnits",
+      "width": 40,
+      "lines": [
+        "<borderMuted>╭─ </borderMuted><accent>*TODO*</accent><borderMuted> ───────────────────────────────╮</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>暂无任务</dim>                            <borderMuted> │</borderMuted>",
+        "<borderMuted>╰──────────────────────────────────────╯</borderMuted>"
+      ]
+    },
+    {
+      "name": "readyNoUnits",
+      "width": 90,
+      "lines": [
+        "<borderMuted>╭─ </borderMuted><accent>*TODO*</accent><borderMuted> ─────────────────────────────────────────────────────────────────────────────────╮</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>暂无任务</dim>                                                                              <borderMuted> │</borderMuted>",
+        "<borderMuted>╰────────────────────────────────────────────────────────────────────────────────────────╯</borderMuted>"
+      ]
+    },
+    {
+      "name": "subagents",
+      "width": 24,
+      "lines": [
+        "<borderMuted>╭─ </borderMuted><accent>*TODO*</accent><accent> · ●5 运行中</accent><warning> ·…</warning><borderMuted>─╮</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <text>实现 …</text> <accent>coder·U2</accent><dim>…</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <text>摸底 …</text> <accent>scout</accent><dim> · …</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <muted>read …</muted> <accent>verifier…</accent><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <text>\u001b[31m…</text>      <accent>ui</accent><dim> · def…</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><error>[✗]</error> <muted>失败</muted>   <muted>coder</muted><dim> · …</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><warning>[✗]</warning> <muted>超时</muted>   <muted>judge</muted><dim> · …</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><success>[x]</success> <dim>审查…</dim>  <muted>reviewer</muted><dim>…</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>… 另有 1 个子代理运…</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>╰──────────────────────╯</borderMuted>"
+      ]
+    },
+    {
+      "name": "subagents",
+      "width": 40,
+      "lines": [
+        "<borderMuted>╭─ </borderMuted><accent>*TODO*</accent><accent> · ●5 运行中</accent><warning> · ✗5 异常</warning><borderMuted> ─────────╮</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <text>实…</text><dim> · </dim><accent>bash npm…</accent> <accent>coder·U2</accent><dim> · clau…</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <text>摸底 …</text><dim> · </dim><muted>思考中</muted> <accent>scout</accent><dim> · default…</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <muted>read src/a.ts</muted>   <accent>verifier-with-l…</accent><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <text>\u001b[31m红色\u001b[0m 文本</text>   <accent>ui</accent><dim> · default · 1m00s</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><error>[✗]</error> <muted>失败</muted>     <muted>coder</muted><dim> · default · 3m40s</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><warning>[✗]</warning> <muted>超时</muted>     <muted>judge</muted><dim> · default · 5m10s</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><success>[x]</success> <dim>审查完成</dim>        <muted>reviewer</muted><dim> · defa…</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>… 另有 1 个子代理运行中</dim>             <borderMuted> │</borderMuted>",
+        "<borderMuted>╰──────────────────────────────────────╯</borderMuted>"
+      ]
+    },
+    {
+      "name": "subagents",
+      "width": 90,
+      "lines": [
+        "<borderMuted>╭─ </borderMuted><accent>*TODO*</accent><accent> · ●5 运行中</accent><warning> · ✗5 异常</warning><borderMuted> ───────────────────────────────────────────────────────────╮</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <text>实现 HUD 渲染层与控制器，附带一段很…</text><dim> · </dim><accent>bash npm test</accent>   <accent>coder·U2</accent><dim> · claude-x · 1m30s</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <text>摸底 📦 事件流</text><dim> · </dim><muted>思考中</muted>                                    <accent>scout</accent><dim> · default · 1m20s</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <muted>read src/a.ts</muted>                    <accent>verifier-with-long-role-name·U9</accent><dim> · default · 1m10s</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <text>\u001b[31m红色\u001b[0m 文本</text>                                                     <accent>ui</accent><dim> · default · 1m00s</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><error>[✗]</error> <muted>失败</muted>                                                       <muted>coder</muted><dim> · default · 3m40s</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><warning>[✗]</warning> <muted>超时</muted>                                                       <muted>judge</muted><dim> · default · 5m10s</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><success>[x]</success> <dim>审查完成</dim>                                                <muted>reviewer</muted><dim> · default · 6m40s</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>… 另有 1 个子代理运行中</dim>                                                               <borderMuted> │</borderMuted>",
+        "<borderMuted>╰────────────────────────────────────────────────────────────────────────────────────────╯</borderMuted>"
+      ]
+    },
+    {
+      "name": "subagents",
+      "width": 160,
+      "lines": [
+        "<borderMuted>╭─ </borderMuted><accent>*TODO*</accent><accent> · ●5 运行中</accent><warning> · ✗5 异常</warning><borderMuted> ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <text>实现 HUD 渲染层与控制器，附带一段很长很长的中文描述用于截断</text><dim> · </dim><accent>bash npm test</accent>                                                  <accent>coder·U2</accent><dim> · claude-x · 1m30s</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <text>摸底 📦 事件流</text><dim> · </dim><muted>思考中</muted>                                                                                                          <accent>scout</accent><dim> · default · 1m20s</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <muted>read src/a.ts</muted>                                                                                          <accent>verifier-with-long-role-name·U9</accent><dim> · default · 1m10s</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><accent>*[▸]*</accent> <text>\u001b[31m红色\u001b[0m 文本</text>                                                                                                                           <accent>ui</accent><dim> · default · 1m00s</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><error>[✗]</error> <muted>失败</muted>                                                                                                                             <muted>coder</muted><dim> · default · 3m40s</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><warning>[✗]</warning> <muted>超时</muted>                                                                                                                             <muted>judge</muted><dim> · default · 5m10s</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><success>[x]</success> <dim>审查完成</dim>                                                                                                                      <muted>reviewer</muted><dim> · default · 6m40s</dim><borderMuted> │</borderMuted>",
+        "<borderMuted>│ </borderMuted><dim>… 另有 1 个子代理运行中</dim>                                                                                                                                     <borderMuted> │</borderMuted>",
+        "<borderMuted>╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯</borderMuted>"
+      ]
     }
-   },
-   "subagents": []
-  },
-  "bigBar": {
-   "routingMode": "auto",
-   "writeGate": "none",
-   "nightWarning": false,
-   "now": 1800000000000,
-   "run": {
-    "slug": "demo-run",
-    "status": "running",
-    "units": [
-     {
-      "id": "U1",
-      "status": "done"
-     },
-     {
-      "id": "U2",
-      "status": "done"
-     },
-     {
-      "id": "U3",
-      "status": "done"
-     },
-     {
-      "id": "U4",
-      "status": "done"
-     },
-     {
-      "id": "U5",
-      "status": "done"
-     },
-     {
-      "id": "U6",
-      "status": "done"
-     },
-     {
-      "id": "U7",
-      "status": "done"
-     },
-     {
-      "id": "U8",
-      "status": "done"
-     },
-     {
-      "id": "U9",
-      "status": "done"
-     },
-     {
-      "id": "U10",
-      "status": "done"
-     },
-     {
-      "id": "U11",
-      "status": "done"
-     },
-     {
-      "id": "U12",
-      "status": "done"
-     },
-     {
-      "id": "U13",
-      "status": "done"
-     },
-     {
-      "id": "U14",
-      "status": "done"
-     },
-     {
-      "id": "U15",
-      "status": "done"
-     },
-     {
-      "id": "U16",
-      "status": "done"
-     },
-     {
-      "id": "U17",
-      "status": "done"
-     },
-     {
-      "id": "U18",
-      "status": "done"
-     },
-     {
-      "id": "U19",
-      "status": "done"
-     },
-     {
-      "id": "U20",
-      "status": "done"
-     },
-     {
-      "id": "U21",
-      "status": "pending"
-     },
-     {
-      "id": "U22",
-      "status": "pending"
-     },
-     {
-      "id": "U23",
-      "status": "pending"
-     },
-     {
-      "id": "U24",
-      "status": "pending"
-     },
-     {
-      "id": "U25",
-      "status": "pending"
-     },
-     {
-      "id": "U26",
-      "status": "pending"
-     },
-     {
-      "id": "U27",
-      "status": "pending"
-     },
-     {
-      "id": "U28",
-      "status": "pending"
-     },
-     {
-      "id": "U29",
-      "status": "pending"
-     },
-     {
-      "id": "U30",
-      "status": "pending"
-     },
-     {
-      "id": "U31",
-      "status": "pending"
-     },
-     {
-      "id": "U32",
-      "status": "pending"
-     },
-     {
-      "id": "U33",
-      "status": "pending"
-     },
-     {
-      "id": "U34",
-      "status": "pending"
-     },
-     {
-      "id": "U35",
-      "status": "failed"
-     }
-    ],
-    "delegatesDispatched": 41,
-    "abortedDelegates": 0,
-    "maxDelegates": 40,
-    "cutoffAt": 28
-   },
-   "subagents": []
-  },
-  "allDone": {
-   "routingMode": "auto",
-   "writeGate": "none",
-   "nightWarning": false,
-   "now": 1800000000000,
-   "run": {
-    "slug": "demo-run",
-    "status": "completed",
-    "units": [
-     {
-      "id": "U1",
-      "status": "done"
-     },
-     {
-      "id": "U2",
-      "status": "done"
-     },
-     {
-      "id": "U3",
-      "status": "done"
-     },
-     {
-      "id": "U4",
-      "status": "done"
-     },
-     {
-      "id": "U5",
-      "status": "skipped"
-     }
-    ],
-    "delegatesDispatched": 5,
-    "abortedDelegates": 0,
-    "maxDelegates": 40,
-    "cutoffAt": 28
-   },
-   "subagents": []
-  },
-  "blocked": {
-   "routingMode": "auto",
-   "writeGate": "none",
-   "nightWarning": false,
-   "now": 1800000000000,
-   "run": {
-    "slug": "demo-run",
-    "status": "running",
-    "units": [
-     {
-      "id": "U1",
-      "status": "done"
-     },
-     {
-      "id": "U2",
-      "status": "blocked"
-     },
-     {
-      "id": "U3",
-      "status": "pending"
-     }
-    ],
-    "delegatesDispatched": 25,
-    "abortedDelegates": 0,
-    "maxDelegates": 40,
-    "cutoffAt": 28,
-    "allRemainingBlocked": true
-   },
-   "subagents": []
-  },
-  "blockedNoUnits": {
-   "routingMode": "auto",
-   "writeGate": "none",
-   "nightWarning": false,
-   "now": 1800000000000,
-   "run": {
-    "slug": "demo-run",
-    "status": "running",
-    "units": [],
-    "delegatesDispatched": 0,
-    "abortedDelegates": 0,
-    "maxDelegates": 40,
-    "cutoffAt": 28,
-    "allRemainingBlocked": true
-   },
-   "subagents": []
-  },
-  "readyNoUnits": {
-   "routingMode": "auto",
-   "writeGate": "none",
-   "nightWarning": false,
-   "now": 1800000000000,
-   "run": {
-    "slug": "demo-run",
-    "status": "running",
-    "units": [],
-    "delegatesDispatched": 0,
-    "abortedDelegates": 0,
-    "maxDelegates": 40,
-    "cutoffAt": 28,
-    "readyParallelBatch": [
-     "A",
-     "B"
-    ]
-   },
-   "subagents": []
-  },
-  "subagents": {
-   "routingMode": "auto",
-   "writeGate": "none",
-   "nightWarning": false,
-   "now": 1800000000000,
-   "run": null,
-   "subagents": [
+  ],
+  "widths": [
     {
-     "turns": 3,
-     "cost": 0.1234,
-     "startedAt": 1799999910000,
-     "id": "a",
-     "role": "coder",
-     "unit": "U2",
-     "label": "实现 HUD 渲染层与控制器，附带一段很长很长的中文描述用于截断",
-     "model": "anthropic/claude-x-20250101",
-     "thinkingLevel": "high",
-     "status": "running",
-     "inFlight": {
-      "name": "bash",
-      "detail": "npm test",
-      "since": 1799999988000
-     }
+      "text": "",
+      "width": 0,
+      "clip": [
+        "",
+        "",
+        "",
+        ""
+      ]
     },
     {
-     "turns": 1,
-     "cost": 0,
-     "startedAt": 1799999920000,
-     "id": "b",
-     "role": "scout",
-     "label": "摸底 📦 事件流",
-     "status": "running",
-     "thinkingSince": 1799999995000
+      "text": "abc",
+      "width": 3,
+      "clip": [
+        "",
+        "…",
+        "abc",
+        "abc"
+      ]
     },
     {
-     "turns": 1,
-     "cost": 0,
-     "startedAt": 1799999930000,
-     "id": "c",
-     "role": "verifier-with-long-role-name",
-     "unit": "U9",
-     "label": "",
-     "status": "running",
-     "lastAction": "read src/a.ts"
+      "text": "中文",
+      "width": 4,
+      "clip": [
+        "",
+        "…",
+        "中…",
+        "中文"
+      ]
     },
     {
-     "turns": 1,
-     "cost": 0,
-     "startedAt": 1799999940000,
-     "id": "d",
-     "role": "ui",
-     "label": "\u001b[31m红色\u001b[0m 文本",
-     "status": "running"
+      "text": "a中b",
+      "width": 4,
+      "clip": [
+        "",
+        "…",
+        "a…",
+        "a中b"
+      ]
     },
     {
-     "turns": 1,
-     "cost": 0,
-     "startedAt": 1799999950000,
-     "id": "e",
-     "role": "coder",
-     "label": "第五个运行中",
-     "status": "running"
+      "text": "🚀",
+      "width": 1,
+      "clip": [
+        "",
+        "🚀",
+        "🚀",
+        "🚀"
+      ]
     },
     {
-     "turns": 1,
-     "cost": 0.02,
-     "startedAt": 1799999500000,
-     "id": "f",
-     "role": "reviewer",
-     "label": "审查完成",
-     "status": "completed",
-     "endedAt": 1799999900000
+      "text": "📦x",
+      "width": 3,
+      "clip": [
+        "",
+        "…",
+        "📦x",
+        "📦x"
+      ]
     },
     {
-     "turns": 1,
-     "cost": 0,
-     "startedAt": 1799999600000,
-     "id": "g",
-     "role": "judge",
-     "label": "超时",
-     "status": "timeout",
-     "endedAt": 1799999910000
+      "text": "é",
+      "width": 1,
+      "clip": [
+        "",
+        "é",
+        "é",
+        "é"
+      ]
     },
     {
-     "turns": 1,
-     "cost": 0,
-     "startedAt": 1799999700000,
-     "id": "h",
-     "role": "coder",
-     "label": "失败",
-     "status": "failed",
-     "endedAt": 1799999920000
+      "text": "​zw",
+      "width": 2,
+      "clip": [
+        "",
+        "​…",
+        "​zw",
+        "​zw"
+      ]
     },
     {
-     "turns": 1,
-     "cost": 0,
-     "startedAt": 1799999700000,
-     "id": "i",
-     "role": "coder",
-     "label": "空闲",
-     "status": "idle_timeout",
-     "endedAt": 1799999800000
+      "text": "️",
+      "width": 0,
+      "clip": [
+        "",
+        "️",
+        "️",
+        "️"
+      ]
     },
     {
-     "turns": 1,
-     "cost": 0,
-     "startedAt": 1799999700000,
-     "id": "j",
-     "role": "coder",
-     "label": "循环",
-     "status": "stagnancy_loop",
-     "endedAt": 1799999790000
+      "text": "\u001b[31m红\u001b[0m",
+      "width": 2,
+      "clip": [
+        "",
+        "\u001b…",
+        "\u001b[31m红\u001b[0m",
+        "\u001b[31m红\u001b[0m"
+      ]
     },
     {
-     "turns": 1,
-     "cost": 0,
-     "startedAt": 1799999700000,
-     "id": "k",
-     "role": "coder",
-     "label": "中止",
-     "status": "aborted",
-     "endedAt": 1799999780000
+      "text": "\u001b]8;;http://x\u0007link\u001b]8;;\u0007",
+      "width": 4,
+      "clip": [
+        "",
+        "\u001b…",
+        "\u001b]8…",
+        "\u001b]8;;http://x\u0007link\u001b]8;;\u0007"
+      ]
+    },
+    {
+      "text": "ｆｕｌｌ",
+      "width": 8,
+      "clip": [
+        "",
+        "…",
+        "ｆ…",
+        "ｆｕ…"
+      ]
+    },
+    {
+      "text": "한글",
+      "width": 4,
+      "clip": [
+        "",
+        "…",
+        "한…",
+        "한글"
+      ]
+    },
+    {
+      "text": "𠀀",
+      "width": 2,
+      "clip": [
+        "",
+        "…",
+        "𠀀",
+        "𠀀"
+      ]
+    },
+    {
+      "text": "　",
+      "width": 2,
+      "clip": [
+        "",
+        "…",
+        "　",
+        "　"
+      ]
+    },
+    {
+      "text": "〿",
+      "width": 1,
+      "clip": [
+        "",
+        "〿",
+        "〿",
+        "〿"
+      ]
+    },
+    {
+      "text": "tab\tx",
+      "width": 4,
+      "clip": [
+        "",
+        "…",
+        "ta…",
+        "tab\tx"
+      ]
+    },
+    {
+      "text": "",
+      "width": 0,
+      "clip": [
+        "",
+        "",
+        "",
+        ""
+      ]
+    },
+    {
+      "text": "╭─ ZEE HUD",
+      "width": 10,
+      "clip": [
+        "",
+        "…",
+        "╭─…",
+        "╭─ Z…"
+      ]
+    },
+    {
+      "text": "▰▱■▣✗▫□",
+      "width": 7,
+      "clip": [
+        "",
+        "…",
+        "▰▱…",
+        "▰▱■▣…"
+      ]
+    },
+    {
+      "text": "⏱↻⊘●✓",
+      "width": 5,
+      "clip": [
+        "",
+        "…",
+        "⏱↻…",
+        "⏱↻⊘●✓"
+      ]
     }
-   ]
-  }
- },
- "cases": [
-  {
-   "name": "idle",
-   "width": 40,
-   "lines": [
-    "<borderMuted>╭─ </borderMuted><accent>*ZEE HUD*</accent><muted> · auto</muted><borderMuted> ─────────</borderMuted><dim> 无活动运行 ─</dim>",
-    "<borderMuted>│ </borderMuted><dim>空闲：暂无子代理与活动运行</dim>",
-    "<borderMuted>╰─</borderMuted><dim> /zee-hud off 隐藏 </dim><borderMuted>───────────────────</borderMuted>"
-   ]
-  },
-  {
-   "name": "idle",
-   "width": 90,
-   "lines": [
-    "<borderMuted>╭─ </borderMuted><accent>*ZEE HUD*</accent><muted> · auto</muted><borderMuted> ───────────────────────────────────────────────────────────</borderMuted><dim> 无活动运行 ─</dim>",
-    "<borderMuted>│ </borderMuted><dim>空闲：暂无子代理与活动运行</dim>",
-    "<borderMuted>╰─</borderMuted><dim> /zee-hud off 隐藏 </dim><borderMuted>─────────────────────────────────────────────────────────────────────</borderMuted>"
-   ]
-  },
-  {
-   "name": "gateNight",
-   "width": 40,
-   "lines": [
-    "<borderMuted>╭─ </borderMuted><accent>*ZEE HUD*</accent><muted> · night</muted><warning> · plan🔒</warning><warning> · night⚠</warning><borderMuted> ─</borderMuted><dim> …</dim>",
-    "<borderMuted>│ </borderMuted><dim>空闲：暂无子代理与活动运行</dim>",
-    "<borderMuted>╰─</borderMuted><dim> /zee-hud off 隐藏 </dim><borderMuted>───────────────────</borderMuted>"
-   ]
-  },
-  {
-   "name": "gateNight",
-   "width": 90,
-   "lines": [
-    "<borderMuted>╭─ </borderMuted><accent>*ZEE HUD*</accent><muted> · night</muted><warning> · plan🔒</warning><warning> · night⚠</warning><borderMuted> ────────────────────────────────────────</borderMuted><dim> 无活动运行 ─</dim>",
-    "<borderMuted>│ </borderMuted><dim>空闲：暂无子代理与活动运行</dim>",
-    "<borderMuted>╰─</borderMuted><dim> /zee-hud off 隐藏 </dim><borderMuted>─────────────────────────────────────────────────────────────────────</borderMuted>"
-   ]
-  },
-  {
-   "name": "mixedUnits",
-   "width": 24,
-   "lines": [
-    "<borderMuted>╭─ </borderMuted><accent>*ZEE HUD*</accent><muted> · auto</muted><borderMuted> ─</borderMuted><text>* dem…*</text>",
-    "<borderMuted>│ </borderMuted><muted>单元 </muted><success>■</success><success>■</success><success>■</success><accent>▣</accent><accent>▣</accent><error>✗</error><error>✗</error><error>✗</error><dim>▫</dim><dim>□</dim><dim>□</dim><dim>□</dim><text>* 3/12*</text>",
-    "<borderMuted>│ </borderMuted><muted>预算 </muted><warning>▰▰▰▰▰▰</warning><dim>▱▱▱▱</dim><warning> 派发 …</warning>",
-    "<borderMuted>│ </borderMuted><muted>决策 </muted><dim>--:-- </dim><accent>U3·review </accent><text>…</text>",
-    "<borderMuted>╰─</borderMuted><dim> /zee-hud off 隐藏 </dim><borderMuted>───</borderMuted>"
-   ]
-  },
-  {
-   "name": "mixedUnits",
-   "width": 40,
-   "lines": [
-    "<borderMuted>╭─ </borderMuted><accent>*ZEE HUD*</accent><muted> · auto</muted><borderMuted> ─</borderMuted><text>* demo-run*</text><success> · running</success><dim> …</dim>",
-    "<borderMuted>│ </borderMuted><muted>单元 </muted><success>■</success><success>■</success><success>■</success><accent>▣</accent><accent>▣</accent><error>✗</error><error>✗</error><error>✗</error><dim>▫</dim><dim>□</dim><dim>□</dim><dim>□</dim><text>* 3/12*</text><error> ✗3</error><accent>  ▸ </accent><accent>*U4*</accent><accent> +1 并…</accent>",
-    "<borderMuted>│ </borderMuted><muted>预算 </muted><warning>▰▰▰▰▰▰</warning><dim>▱▱▱▱</dim><warning> 派发 23/40</warning><dim> · 截断线 28</dim>",
-    "<borderMuted>│ </borderMuted><muted>决策 </muted><dim>--:-- </dim><accent>U3·review </accent><text>采纳审查意见 P1…</text>",
-    "<borderMuted>╰─</borderMuted><dim> /zee-hud off 隐藏 </dim><borderMuted>───────────────────</borderMuted>"
-   ]
-  },
-  {
-   "name": "mixedUnits",
-   "width": 90,
-   "lines": [
-    "<borderMuted>╭─ </borderMuted><accent>*ZEE HUD*</accent><muted> · auto</muted><borderMuted> ───────────────────────────────────────────</borderMuted><text>* demo-run*</text><success> · running</success><dim> · 1h02m</dim><borderMuted> ─</borderMuted>",
-    "<borderMuted>│ </borderMuted><muted>单元 </muted><success>■</success><success>■</success><success>■</success><accent>▣</accent><accent>▣</accent><error>✗</error><error>✗</error><error>✗</error><dim>▫</dim><dim>□</dim><dim>□</dim><dim>□</dim><text>* 3/12*</text><error> ✗3</error><accent>  ▸ </accent><accent>*U4*</accent><accent> +1 并行</accent><accent> ⚡可并发[U10,U12]</accent>",
-    "<borderMuted>│ </borderMuted><muted>预算 </muted><warning>▰▰▰▰▰▰</warning><dim>▱▱▱▱</dim><warning> 派发 23/40</warning><dim> · 截断线 28</dim><dim> · $1.235</dim><warning> · 中止 2</warning><accent> · 接棒→U12</accent>",
-    "<borderMuted>│ </borderMuted><muted>决策 </muted><dim>--:-- </dim><accent>U3·review </accent><text>采纳审查意见 P1，回滚 ✗</text><error> → rollback</error>",
-    "<borderMuted>╰─</borderMuted><dim> /zee-hud off 隐藏 </dim><borderMuted>─────────────────────────────────────────────────────────────────────</borderMuted>"
-   ]
-  },
-  {
-   "name": "mixedUnits",
-   "width": 160,
-   "lines": [
-    "<borderMuted>╭─ </borderMuted><accent>*ZEE HUD*</accent><muted> · auto</muted><borderMuted> ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────</borderMuted><text>* demo-run*</text><success> · running</success><dim> · 1h02m</dim><borderMuted> ─</borderMuted>",
-    "<borderMuted>│ </borderMuted><muted>单元 </muted><success>■</success><success>■</success><success>■</success><accent>▣</accent><accent>▣</accent><error>✗</error><error>✗</error><error>✗</error><dim>▫</dim><dim>□</dim><dim>□</dim><dim>□</dim><text>* 3/12*</text><error> ✗3</error><accent>  ▸ </accent><accent>*U4*</accent><accent> +1 并行</accent><accent> ⚡可并发[U10,U12]</accent>",
-    "<borderMuted>│ </borderMuted><muted>预算 </muted><warning>▰▰▰▰▰▰</warning><dim>▱▱▱▱</dim><warning> 派发 23/40</warning><dim> · 截断线 28</dim><dim> · $1.235</dim><warning> · 中止 2</warning><accent> · 接棒→U12</accent>",
-    "<borderMuted>│ </borderMuted><muted>决策 </muted><dim>--:-- </dim><accent>U3·review </accent><text>采纳审查意见 P1，回滚 ✗</text><error> → rollback</error>",
-    "<borderMuted>╰─</borderMuted><dim> /zee-hud off 隐藏 </dim><borderMuted>───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</borderMuted>"
-   ]
-  },
-  {
-   "name": "activeRole",
-   "width": 40,
-   "lines": [
-    "<borderMuted>╭─ </borderMuted><accent>*ZEE HUD*</accent><muted> · auto</muted><warning> · review🔒</warning><borderMuted> ─</borderMuted><text>* demo-run*</text><success>…</success>",
-    "<borderMuted>│ </borderMuted><muted>单元 </muted><success>■</success><accent>▣</accent><accent>▣</accent><text>* 1/3*</text><accent>  ▸ </accent><accent>*U2*</accent><text> 接线</text><dim> [coder·WB]</dim><accent> +1…</accent>",
-    "<borderMuted>│ </borderMuted><muted>预算 </muted><dim>▱▱▱▱▱▱▱▱▱▱</dim><success> 派发 0/40</success><dim> · 截断线 28</dim><dim>…</dim>",
-    "<borderMuted>│ </borderMuted><muted>决策 </muted><dim>--:-- </dim><accent>U1·impl </accent><text>keep</text>",
-    "<borderMuted>╰─</borderMuted><dim> /zee-hud off 隐藏 </dim><borderMuted>───────────────────</borderMuted>"
-   ]
-  },
-  {
-   "name": "activeRole",
-   "width": 90,
-   "lines": [
-    "<borderMuted>╭─ </borderMuted><accent>*ZEE HUD*</accent><muted> · auto</muted><warning> · review🔒</warning><borderMuted> ────────────────────────────────────────</borderMuted><text>* demo-run*</text><success> · running</success><borderMuted> ─</borderMuted>",
-    "<borderMuted>│ </borderMuted><muted>单元 </muted><success>■</success><accent>▣</accent><accent>▣</accent><text>* 1/3*</text><accent>  ▸ </accent><accent>*U2*</accent><text> 接线</text><dim> [coder·WB]</dim><accent> +1 并行</accent>",
-    "<borderMuted>│ </borderMuted><muted>预算 </muted><dim>▱▱▱▱▱▱▱▱▱▱</dim><success> 派发 0/40</success><dim> · 截断线 28</dim><dim> · $0.500</dim>",
-    "<borderMuted>│ </borderMuted><muted>决策 </muted><dim>--:-- </dim><accent>U1·impl </accent><text>keep</text>",
-    "<borderMuted>╰─</borderMuted><dim> /zee-hud off 隐藏 </dim><borderMuted>─────────────────────────────────────────────────────────────────────</borderMuted>"
-   ]
-  },
-  {
-   "name": "bigBar",
-   "width": 40,
-   "lines": [
-    "<borderMuted>╭─ </borderMuted><accent>*ZEE HUD*</accent><muted> · auto</muted><borderMuted> ─</borderMuted><text>* demo-run*</text><success> · running</success><borderMuted> ─</borderMuted>",
-    "<borderMuted>│ </borderMuted><muted>单元 </muted><success>▰▰▰▰▰▰▰▰▰▰▰</success><dim>▱▱▱▱▱▱▱▱▱</dim><text>* 20/35*</text><error> ✗1</error><accent>  ▸ </accent>",
-    "<borderMuted>│ </borderMuted><muted>预算 </muted><error>▰▰▰▰▰▰▰▰▰▰</error><error> 派发 41/40</error><dim> · 截断线 28</dim>",
-    "<borderMuted>╰─</borderMuted><dim> /zee-hud off 隐藏 </dim><borderMuted>───────────────────</borderMuted>"
-   ]
-  },
-  {
-   "name": "bigBar",
-   "width": 90,
-   "lines": [
-    "<borderMuted>╭─ </borderMuted><accent>*ZEE HUD*</accent><muted> · auto</muted><borderMuted> ───────────────────────────────────────────────────</borderMuted><text>* demo-run*</text><success> · running</success><borderMuted> ─</borderMuted>",
-    "<borderMuted>│ </borderMuted><muted>单元 </muted><success>▰▰▰▰▰▰▰▰▰▰▰</success><dim>▱▱▱▱▱▱▱▱▱</dim><text>* 20/35*</text><error> ✗1</error><accent>  ▸ </accent><accent>*U21*</accent>",
-    "<borderMuted>│ </borderMuted><muted>预算 </muted><error>▰▰▰▰▰▰▰▰▰▰</error><error> 派发 41/40</error><dim> · 截断线 28</dim><error> · 已越线：停止新切片并合流</error>",
-    "<borderMuted>╰─</borderMuted><dim> /zee-hud off 隐藏 </dim><borderMuted>─────────────────────────────────────────────────────────────────────</borderMuted>"
-   ]
-  },
-  {
-   "name": "allDone",
-   "width": 40,
-   "lines": [
-    "<borderMuted>╭─ </borderMuted><accent>*ZEE HUD*</accent><muted> · auto</muted><borderMuted> ─</borderMuted><text>* demo-run*</text><muted> · completed</muted>",
-    "<borderMuted>│ </borderMuted><muted>单元 </muted><success>■</success><success>■</success><success>■</success><success>■</success><dim>▫</dim><text>* 4/5*</text>",
-    "<borderMuted>│ </borderMuted><muted>预算 </muted><success>▰</success><dim>▱▱▱▱▱▱▱▱▱</dim><success> 派发 5/40</success><dim> · 截断线 28</dim>",
-    "<borderMuted>╰─</borderMuted><dim> /zee-hud off 隐藏 </dim><borderMuted>───────────────────</borderMuted>"
-   ]
-  },
-  {
-   "name": "allDone",
-   "width": 90,
-   "lines": [
-    "<borderMuted>╭─ </borderMuted><accent>*ZEE HUD*</accent><muted> · auto</muted><borderMuted> ─────────────────────────────────────────────────</borderMuted><text>* demo-run*</text><muted> · completed</muted><borderMuted> ─</borderMuted>",
-    "<borderMuted>│ </borderMuted><muted>单元 </muted><success>■</success><success>■</success><success>■</success><success>■</success><dim>▫</dim><text>* 4/5*</text>",
-    "<borderMuted>│ </borderMuted><muted>预算 </muted><success>▰</success><dim>▱▱▱▱▱▱▱▱▱</dim><success> 派发 5/40</success><dim> · 截断线 28</dim>",
-    "<borderMuted>╰─</borderMuted><dim> /zee-hud off 隐藏 </dim><borderMuted>─────────────────────────────────────────────────────────────────────</borderMuted>"
-   ]
-  },
-  {
-   "name": "blocked",
-   "width": 40,
-   "lines": [
-    "<borderMuted>╭─ </borderMuted><accent>*ZEE HUD*</accent><muted> · auto</muted><borderMuted> ─</borderMuted><text>* demo-run*</text><success> · running</success><borderMuted> ─</borderMuted>",
-    "<borderMuted>│ </borderMuted><muted>单元 </muted><success>■</success><error>✗</error><dim>□</dim><text>* 1/3*</text><error> ✗1</error><error>*  ⚠ 剩余单元全部阻塞*</error>",
-    "<borderMuted>│ </borderMuted><muted>预算 </muted><warning>▰▰▰▰▰▰</warning><dim>▱▱▱▱</dim><warning> 派发 25/40</warning><dim> · 截断线 28</dim>",
-    "<borderMuted>╰─</borderMuted><dim> /zee-hud off 隐藏 </dim><borderMuted>───────────────────</borderMuted>"
-   ]
-  },
-  {
-   "name": "blocked",
-   "width": 90,
-   "lines": [
-    "<borderMuted>╭─ </borderMuted><accent>*ZEE HUD*</accent><muted> · auto</muted><borderMuted> ───────────────────────────────────────────────────</borderMuted><text>* demo-run*</text><success> · running</success><borderMuted> ─</borderMuted>",
-    "<borderMuted>│ </borderMuted><muted>单元 </muted><success>■</success><error>✗</error><dim>□</dim><text>* 1/3*</text><error> ✗1</error><error>*  ⚠ 剩余单元全部阻塞*</error>",
-    "<borderMuted>│ </borderMuted><muted>预算 </muted><warning>▰▰▰▰▰▰</warning><dim>▱▱▱▱</dim><warning> 派发 25/40</warning><dim> · 截断线 28</dim>",
-    "<borderMuted>╰─</borderMuted><dim> /zee-hud off 隐藏 </dim><borderMuted>─────────────────────────────────────────────────────────────────────</borderMuted>"
-   ]
-  },
-  {
-   "name": "blockedNoUnits",
-   "width": 40,
-   "lines": [
-    "<borderMuted>╭─ </borderMuted><accent>*ZEE HUD*</accent><muted> · auto</muted><borderMuted> ─</borderMuted><text>* demo-run*</text><success> · running</success><borderMuted> ─</borderMuted>",
-    "<borderMuted>│ </borderMuted><muted>单元 </muted><error>*⚠ 剩余单元全部阻塞*</error>",
-    "<borderMuted>│ </borderMuted><muted>预算 </muted><dim>▱▱▱▱▱▱▱▱▱▱</dim><success> 派发 0/40</success><dim> · 截断线 28</dim>",
-    "<borderMuted>╰─</borderMuted><dim> /zee-hud off 隐藏 </dim><borderMuted>───────────────────</borderMuted>"
-   ]
-  },
-  {
-   "name": "blockedNoUnits",
-   "width": 90,
-   "lines": [
-    "<borderMuted>╭─ </borderMuted><accent>*ZEE HUD*</accent><muted> · auto</muted><borderMuted> ───────────────────────────────────────────────────</borderMuted><text>* demo-run*</text><success> · running</success><borderMuted> ─</borderMuted>",
-    "<borderMuted>│ </borderMuted><muted>单元 </muted><error>*⚠ 剩余单元全部阻塞*</error>",
-    "<borderMuted>│ </borderMuted><muted>预算 </muted><dim>▱▱▱▱▱▱▱▱▱▱</dim><success> 派发 0/40</success><dim> · 截断线 28</dim>",
-    "<borderMuted>╰─</borderMuted><dim> /zee-hud off 隐藏 </dim><borderMuted>─────────────────────────────────────────────────────────────────────</borderMuted>"
-   ]
-  },
-  {
-   "name": "readyNoUnits",
-   "width": 40,
-   "lines": [
-    "<borderMuted>╭─ </borderMuted><accent>*ZEE HUD*</accent><muted> · auto</muted><borderMuted> ─</borderMuted><text>* demo-run*</text><success> · running</success><borderMuted> ─</borderMuted>",
-    "<borderMuted>│ </borderMuted><muted>单元 </muted><accent>⚡可并发[A,B]</accent>",
-    "<borderMuted>│ </borderMuted><muted>预算 </muted><dim>▱▱▱▱▱▱▱▱▱▱</dim><success> 派发 0/40</success><dim> · 截断线 28</dim>",
-    "<borderMuted>╰─</borderMuted><dim> /zee-hud off 隐藏 </dim><borderMuted>───────────────────</borderMuted>"
-   ]
-  },
-  {
-   "name": "readyNoUnits",
-   "width": 90,
-   "lines": [
-    "<borderMuted>╭─ </borderMuted><accent>*ZEE HUD*</accent><muted> · auto</muted><borderMuted> ───────────────────────────────────────────────────</borderMuted><text>* demo-run*</text><success> · running</success><borderMuted> ─</borderMuted>",
-    "<borderMuted>│ </borderMuted><muted>单元 </muted><accent>⚡可并发[A,B]</accent>",
-    "<borderMuted>│ </borderMuted><muted>预算 </muted><dim>▱▱▱▱▱▱▱▱▱▱</dim><success> 派发 0/40</success><dim> · 截断线 28</dim>",
-    "<borderMuted>╰─</borderMuted><dim> /zee-hud off 隐藏 </dim><borderMuted>─────────────────────────────────────────────────────────────────────</borderMuted>"
-   ]
-  },
-  {
-   "name": "subagents",
-   "width": 24,
-   "lines": [
-    "<borderMuted>╭─ </borderMuted><accent>*ZEE HUD*</accent><muted> · auto</muted><borderMuted> ─</borderMuted><dim> 无…</dim>",
-    "<borderMuted>│ </borderMuted><muted>子代理 </muted><accent>*运行 5*</accent><success> · 完成 1</success>",
-    "<borderMuted>│ </borderMuted><accent>●</accent> <accent>*coder·U2        *</accent>  <text>…</text>",
-    "<borderMuted>│ </borderMuted><borderMuted>  └ </borderMuted><muted>claude-x</muted><dim>:high</dim><text> · 1…</text>",
-    "<borderMuted>│ </borderMuted><accent>●</accent> <accent>*scout           *</accent>  <text>…</text>",
-    "<borderMuted>│ </borderMuted><borderMuted>  └ </borderMuted><muted>default</muted><text> · 1m20s</text><dim> ·…</dim>",
-    "<borderMuted>│ </borderMuted><accent>●</accent> <accent>*verifier-with-l…*</accent>  <text>(…</text>",
-    "<borderMuted>│ </borderMuted><borderMuted>  └ </borderMuted><muted>default</muted><text> · 1m10s</text><dim> ·…</dim>",
-    "<borderMuted>│ </borderMuted><accent>●</accent> <accent>*ui              *</accent>  <text>\u001b[…</text>",
-    "<borderMuted>│ </borderMuted><borderMuted>  └ </borderMuted><muted>default</muted><text> · 1m00s</text><dim> ·…</dim>",
-    "<borderMuted>│ </borderMuted><dim>  … 另有 1 个运行中</dim>",
-    "<borderMuted>│ </borderMuted><error>✗</error> <muted>coder           </muted>  <dim>…</dim>",
-    "<borderMuted>│ </borderMuted><warning>⏱</warning> <muted>judge           </muted>  <dim>…</dim>",
-    "<borderMuted>│ </borderMuted><success>✓</success> <muted>reviewer        </muted>  <dim>…</dim>",
-    "<borderMuted>╰─</borderMuted><dim> /zee-hud off 隐藏 </dim><borderMuted>───</borderMuted>"
-   ]
-  },
-  {
-   "name": "subagents",
-   "width": 40,
-   "lines": [
-    "<borderMuted>╭─ </borderMuted><accent>*ZEE HUD*</accent><muted> · auto</muted><borderMuted> ─────────</borderMuted><dim> 无活动运行 ─</dim>",
-    "<borderMuted>│ </borderMuted><muted>子代理 </muted><accent>*运行 5*</accent><success> · 完成 1</success><warning> · 异常 5</warning><dim> · $0.…</dim>",
-    "<borderMuted>│ </borderMuted><accent>●</accent> <accent>*coder·U2        *</accent>  <text>实现 HUD 渲染层与…</text>",
-    "<borderMuted>│ </borderMuted><borderMuted>  └ </borderMuted><muted>claude-x</muted><dim>:high</dim><text> · 1m30s</text><dim> · T3</dim><dim> · $0.1…</dim>",
-    "<borderMuted>│ </borderMuted><accent>●</accent> <accent>*scout           *</accent>  <text>摸底 📦 事件流</text>",
-    "<borderMuted>│ </borderMuted><borderMuted>  └ </borderMuted><muted>default</muted><text> · 1m20s</text><dim> · T1</dim> · <muted>◐ 思考中 5s</muted>",
-    "<borderMuted>│ </borderMuted><accent>●</accent> <accent>*verifier-with-l…*</accent>  <text>(无任务摘要)</text>",
-    "<borderMuted>│ </borderMuted><borderMuted>  └ </borderMuted><muted>default</muted><text> · 1m10s</text><dim> · T1</dim> · <muted>· read src…</muted>",
-    "<borderMuted>│ </borderMuted><accent>●</accent> <accent>*ui              *</accent>  <text>\u001b[31m红色\u001b[0m 文本</text>",
-    "<borderMuted>│ </borderMuted><borderMuted>  └ </borderMuted><muted>default</muted><text> · 1m00s</text><dim> · T1</dim> · <dim>· 启动中</dim>",
-    "<borderMuted>│ </borderMuted><dim>  … 另有 1 个运行中</dim>",
-    "<borderMuted>│ </borderMuted><error>✗</error> <muted>coder           </muted>  <dim>失败</dim><error> · 失败 3m40s</error>",
-    "<borderMuted>│ </borderMuted><warning>⏱</warning> <muted>judge           </muted>  <dim>超时</dim><warning> · 墙钟超时 5…</warning>",
-    "<borderMuted>│ </borderMuted><success>✓</success> <muted>reviewer        </muted>  <dim>审查完成</dim><muted> · 完成 6…</muted>",
-    "<borderMuted>╰─</borderMuted><dim> /zee-hud off 隐藏 </dim><borderMuted>───────────────────</borderMuted>"
-   ]
-  },
-  {
-   "name": "subagents",
-   "width": 90,
-   "lines": [
-    "<borderMuted>╭─ </borderMuted><accent>*ZEE HUD*</accent><muted> · auto</muted><borderMuted> ───────────────────────────────────────────────────────────</borderMuted><dim> 无活动运行 ─</dim>",
-    "<borderMuted>│ </borderMuted><muted>子代理 </muted><accent>*运行 5*</accent><success> · 完成 1</success><warning> · 异常 5</warning><dim> · $0.143</dim>",
-    "<borderMuted>│ </borderMuted><accent>●</accent> <accent>*coder·U2        *</accent>  <text>实现 HUD 渲染层与控制器，附带一段很长很长的中文描述用于截断</text>",
-    "<borderMuted>│ </borderMuted><borderMuted>  └ </borderMuted><muted>claude-x</muted><dim>:high</dim><text> · 1m30s</text><dim> · T3</dim><dim> · $0.123</dim> · <accent>⟳ bash npm test 12s</accent>",
-    "<borderMuted>│ </borderMuted><accent>●</accent> <accent>*scout           *</accent>  <text>摸底 📦 事件流</text>",
-    "<borderMuted>│ </borderMuted><borderMuted>  └ </borderMuted><muted>default</muted><text> · 1m20s</text><dim> · T1</dim> · <muted>◐ 思考中 5s</muted>",
-    "<borderMuted>│ </borderMuted><accent>●</accent> <accent>*verifier-with-l…*</accent>  <text>(无任务摘要)</text>",
-    "<borderMuted>│ </borderMuted><borderMuted>  └ </borderMuted><muted>default</muted><text> · 1m10s</text><dim> · T1</dim> · <muted>· read src/a.ts</muted>",
-    "<borderMuted>│ </borderMuted><accent>●</accent> <accent>*ui              *</accent>  <text>\u001b[31m红色\u001b[0m 文本</text>",
-    "<borderMuted>│ </borderMuted><borderMuted>  └ </borderMuted><muted>default</muted><text> · 1m00s</text><dim> · T1</dim> · <dim>· 启动中</dim>",
-    "<borderMuted>│ </borderMuted><dim>  … 另有 1 个运行中</dim>",
-    "<borderMuted>│ </borderMuted><error>✗</error> <muted>coder           </muted>  <dim>失败</dim><error> · 失败 3m40s</error>",
-    "<borderMuted>│ </borderMuted><warning>⏱</warning> <muted>judge           </muted>  <dim>超时</dim><warning> · 墙钟超时 5m10s</warning>",
-    "<borderMuted>│ </borderMuted><success>✓</success> <muted>reviewer        </muted>  <dim>审查完成</dim><muted> · 完成 6m40s</muted><dim> · $0.020</dim>",
-    "<borderMuted>╰─</borderMuted><dim> /zee-hud off 隐藏 </dim><borderMuted>─────────────────────────────────────────────────────────────────────</borderMuted>"
-   ]
-  },
-  {
-   "name": "subagents",
-   "width": 160,
-   "lines": [
-    "<borderMuted>╭─ </borderMuted><accent>*ZEE HUD*</accent><muted> · auto</muted><borderMuted> ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</borderMuted><dim> 无活动运行 ─</dim>",
-    "<borderMuted>│ </borderMuted><muted>子代理 </muted><accent>*运行 5*</accent><success> · 完成 1</success><warning> · 异常 5</warning><dim> · $0.143</dim>",
-    "<borderMuted>│ </borderMuted><accent>●</accent> <accent>*coder·U2        *</accent>  <text>实现 HUD 渲染层与控制器，附带一段很长很长的中文描述用于截断</text>",
-    "<borderMuted>│ </borderMuted><borderMuted>  └ </borderMuted><muted>claude-x</muted><dim>:high</dim><text> · 1m30s</text><dim> · T3</dim><dim> · $0.123</dim> · <accent>⟳ bash npm test 12s</accent>",
-    "<borderMuted>│ </borderMuted><accent>●</accent> <accent>*scout           *</accent>  <text>摸底 📦 事件流</text>",
-    "<borderMuted>│ </borderMuted><borderMuted>  └ </borderMuted><muted>default</muted><text> · 1m20s</text><dim> · T1</dim> · <muted>◐ 思考中 5s</muted>",
-    "<borderMuted>│ </borderMuted><accent>●</accent> <accent>*verifier-with-l…*</accent>  <text>(无任务摘要)</text>",
-    "<borderMuted>│ </borderMuted><borderMuted>  └ </borderMuted><muted>default</muted><text> · 1m10s</text><dim> · T1</dim> · <muted>· read src/a.ts</muted>",
-    "<borderMuted>│ </borderMuted><accent>●</accent> <accent>*ui              *</accent>  <text>\u001b[31m红色\u001b[0m 文本</text>",
-    "<borderMuted>│ </borderMuted><borderMuted>  └ </borderMuted><muted>default</muted><text> · 1m00s</text><dim> · T1</dim> · <dim>· 启动中</dim>",
-    "<borderMuted>│ </borderMuted><dim>  … 另有 1 个运行中</dim>",
-    "<borderMuted>│ </borderMuted><error>✗</error> <muted>coder           </muted>  <dim>失败</dim><error> · 失败 3m40s</error>",
-    "<borderMuted>│ </borderMuted><warning>⏱</warning> <muted>judge           </muted>  <dim>超时</dim><warning> · 墙钟超时 5m10s</warning>",
-    "<borderMuted>│ </borderMuted><success>✓</success> <muted>reviewer        </muted>  <dim>审查完成</dim><muted> · 完成 6m40s</muted><dim> · $0.020</dim>",
-    "<borderMuted>╰─</borderMuted><dim> /zee-hud off 隐藏 </dim><borderMuted>───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</borderMuted>"
-   ]
-  }
- ],
- "widths": [
-  {
-   "text": "",
-   "width": 0,
-   "clip": [
-    "",
-    "",
-    "",
-    ""
-   ]
-  },
-  {
-   "text": "abc",
-   "width": 3,
-   "clip": [
-    "",
-    "…",
-    "abc",
-    "abc"
-   ]
-  },
-  {
-   "text": "中文",
-   "width": 4,
-   "clip": [
-    "",
-    "…",
-    "中…",
-    "中文"
-   ]
-  },
-  {
-   "text": "a中b",
-   "width": 4,
-   "clip": [
-    "",
-    "…",
-    "a…",
-    "a中b"
-   ]
-  },
-  {
-   "text": "🚀",
-   "width": 1,
-   "clip": [
-    "",
-    "🚀",
-    "🚀",
-    "🚀"
-   ]
-  },
-  {
-   "text": "📦x",
-   "width": 3,
-   "clip": [
-    "",
-    "…",
-    "📦x",
-    "📦x"
-   ]
-  },
-  {
-   "text": "é",
-   "width": 1,
-   "clip": [
-    "",
-    "é",
-    "é",
-    "é"
-   ]
-  },
-  {
-   "text": "​zw",
-   "width": 2,
-   "clip": [
-    "",
-    "​…",
-    "​zw",
-    "​zw"
-   ]
-  },
-  {
-   "text": "️",
-   "width": 0,
-   "clip": [
-    "",
-    "️",
-    "️",
-    "️"
-   ]
-  },
-  {
-   "text": "\u001b[31m红\u001b[0m",
-   "width": 2,
-   "clip": [
-    "",
-    "\u001b…",
-    "\u001b[31m红\u001b[0m",
-    "\u001b[31m红\u001b[0m"
-   ]
-  },
-  {
-   "text": "\u001b]8;;http://x\u0007link\u001b]8;;\u0007",
-   "width": 4,
-   "clip": [
-    "",
-    "\u001b…",
-    "\u001b]8…",
-    "\u001b]8;;http://x\u0007link\u001b]8;;\u0007"
-   ]
-  },
-  {
-   "text": "ｆｕｌｌ",
-   "width": 8,
-   "clip": [
-    "",
-    "…",
-    "ｆ…",
-    "ｆｕ…"
-   ]
-  },
-  {
-   "text": "한글",
-   "width": 4,
-   "clip": [
-    "",
-    "…",
-    "한…",
-    "한글"
-   ]
-  },
-  {
-   "text": "𠀀",
-   "width": 2,
-   "clip": [
-    "",
-    "…",
-    "𠀀",
-    "𠀀"
-   ]
-  },
-  {
-   "text": "　",
-   "width": 2,
-   "clip": [
-    "",
-    "…",
-    "　",
-    "　"
-   ]
-  },
-  {
-   "text": "〿",
-   "width": 1,
-   "clip": [
-    "",
-    "〿",
-    "〿",
-    "〿"
-   ]
-  },
-  {
-   "text": "tab\tx",
-   "width": 4,
-   "clip": [
-    "",
-    "…",
-    "ta…",
-    "tab\tx"
-   ]
-  },
-  {
-   "text": "",
-   "width": 0,
-   "clip": [
-    "",
-    "",
-    "",
-    ""
-   ]
-  },
-  {
-   "text": "╭─ ZEE HUD",
-   "width": 10,
-   "clip": [
-    "",
-    "…",
-    "╭─…",
-    "╭─ Z…"
-   ]
-  },
-  {
-   "text": "▰▱■▣✗▫□",
-   "width": 7,
-   "clip": [
-    "",
-    "…",
-    "▰▱…",
-    "▰▱■▣…"
-   ]
-  },
-  {
-   "text": "⏱↻⊘●✓",
-   "width": 5,
-   "clip": [
-    "",
-    "…",
-    "⏱↻…",
-    "⏱↻⊘●✓"
-   ]
-  }
- ],
- "budgets": [
-  {
-   "input": {},
-   "output": {
-    "maxDelegates": 40,
-    "cutoffAt": 28
-   }
-  },
-  {
-   "input": {
-    "mode": "night"
-   },
-   "output": {
-    "maxDelegates": 12,
-    "cutoffAt": 9
-   }
-  },
-  {
-   "input": {
-    "budget": {
-     "maxDelegates": 10,
-     "cutoffRatio": 0.3
+  ],
+  "budgets": [
+    {
+      "input": {},
+      "output": {
+        "maxDelegates": 40,
+        "cutoffAt": 28
+      }
+    },
+    {
+      "input": {
+        "mode": "night"
+      },
+      "output": {
+        "maxDelegates": 12,
+        "cutoffAt": 9
+      }
+    },
+    {
+      "input": {
+        "budget": {
+          "maxDelegates": 10,
+          "cutoffRatio": 0.3
+        }
+      },
+      "output": {
+        "maxDelegates": 10,
+        "cutoffAt": 5
+      }
+    },
+    {
+      "input": {
+        "budget": {
+          "maxSubagents": 7,
+          "cutoffRatio": 0.99
+        }
+      },
+      "output": {
+        "maxDelegates": 7,
+        "cutoffAt": 7
+      }
+    },
+    {
+      "input": {
+        "budget": {
+          "maxDelegates": 0
+        }
+      },
+      "output": {
+        "maxDelegates": 40,
+        "cutoffAt": 28
+      }
+    },
+    {
+      "input": {
+        "budget": {
+          "maxDelegates": -5
+        }
+      },
+      "output": {
+        "maxDelegates": 1,
+        "cutoffAt": 1
+      }
+    },
+    {
+      "input": {
+        "budget": "x"
+      },
+      "output": {
+        "maxDelegates": 40,
+        "cutoffAt": 28
+      }
+    },
+    {
+      "input": {
+        "mode": "NIGHT",
+        "budget": {
+          "cutoffRatio": "0.8"
+        }
+      },
+      "output": {
+        "maxDelegates": 12,
+        "cutoffAt": 10
+      }
     }
-   },
-   "output": {
-    "maxDelegates": 10,
-    "cutoffAt": 5
-   }
-  },
-  {
-   "input": {
-    "budget": {
-     "maxSubagents": 7,
-     "cutoffRatio": 0.99
-    }
-   },
-   "output": {
-    "maxDelegates": 7,
-    "cutoffAt": 7
-   }
-  },
-  {
-   "input": {
-    "budget": {
-     "maxDelegates": 0
-    }
-   },
-   "output": {
-    "maxDelegates": 40,
-    "cutoffAt": 28
-   }
-  },
-  {
-   "input": {
-    "budget": {
-     "maxDelegates": -5
-    }
-   },
-   "output": {
-    "maxDelegates": 1,
-    "cutoffAt": 1
-   }
-  },
-  {
-   "input": {
-    "budget": "x"
-   },
-   "output": {
-    "maxDelegates": 40,
-    "cutoffAt": 28
-   }
-  },
-  {
-   "input": {
-    "mode": "NIGHT",
-    "budget": {
-     "cutoffRatio": "0.8"
-    }
-   },
-   "output": {
-    "maxDelegates": 12,
-    "cutoffAt": 10
-   }
-  }
- ]
+  ]
 }

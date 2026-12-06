@@ -4,7 +4,7 @@
  * 保留硬核能力并对齐官方指南双端同效升级：
  * 1. 19 个干净命令（/zee、/zee-plan、/zee-help、/zee-restate、/zee-why、/zee-mode、/zee-hud、/zee-catchup、/zee-verify、/zee-review、/zee-interrogate、/zee-arena、/zee-prove、/zee-night、/zee-retro、/zee-automate、/zee-reframe、/zee-unslop、/zee-setup），默认 auto 开箱即用
  * 2. 1 行状态栏徽章（setStatus("zee-mode") 实时展示模式/锁、运行中子代理数 sub:N 与当前单元进度 U?(done/total)，绝不调用 setFooter()，静默支持 Print/JSON/ZEE_WORKER=1；非交互 pi -p 主会话仍注入路由）
- *    + 编辑器上方多行 HUD（setWidget("zee-hud")，渲染见 hud.ts）：单元/并发批次/全阻塞/预算/成本/子代理在途任务与工具/最近决策
+ *    + 编辑器上方 Todo 卡片 HUD（setWidget("zee-hud")，渲染见 hud.ts）：单行圆角 Todo 清单（勾选框 + 在干什么 + 子代理名字 · 模型 · 耗时）
  * 3. 工具级安全守卫与会话生命周期：项目 denyCommands + 跨平台破坏性命令 + plan/review 写路径锁与 agent_before_settle 脏树回查 + /zee-night 自动续命与 sessionId 隔离 + session_compact 紧凑总线胶囊 + 技能去重防遮蔽
  * 4. zee_subagent：严格 Schema + ctx.model 作者家族兜底、自动装配角色契约与回执验真、自动绑总线与 100% 硬预算断路、构建/测试命令连败与 6 步乒乓死循环早停、已提交 worktree 保留保护、写前脱敏与 events.jsonl 遥测
  */
@@ -1395,9 +1395,9 @@ export default function zeeExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	// /zee-hud：多行 HUD 面板（工作流单元/预算/子代理实时任务）
+	// /zee-hud：单行 Todo 卡片面板（勾选框 + 在干什么 + 子代理名字 · 模型 · 耗时）
 	pi.registerCommand("zee-hud", {
-		description: "zee HUD 仪表面板：auto（有运行/子代理时显示，默认） | on | off | status",
+		description: "zee Todo 面板：auto（有任务/子代理时显示，默认） | on | off | status",
 		getArgumentCompletions: (prefix) =>
 			[
 				{ value: "auto", label: "auto — 有活动运行或子代理时自动展开（默认）" },

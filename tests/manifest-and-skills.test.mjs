@@ -9,8 +9,8 @@ import { buildWinCmdInvocation, cleanDups, findDuplicateSkillDirs, isEphemeralSo
 import { commandTrulyExecutes, parseNormalizedTranscript, verifyTranscriptChain } from "./eval/blind-eval.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const EXPECTED_SKILLS = ["zee", "zee-plan", "zee-verify", "zee-review", "zee-night", "zee-retro", "zee-setup", "zee-interrogate", "zee-arena", "zee-prove", "zee-why", "zee-catchup", "zee-reframe", "zee-unslop", "zee-help", "zee-restate"];
-const EXPLICIT_ONLY_SKILLS = ["zee-plan", "zee-verify", "zee-review", "zee-night", "zee-retro", "zee-setup", "zee-interrogate", "zee-arena", "zee-prove", "zee-reframe", "zee-unslop", "zee-help", "zee-restate"];
+const EXPECTED_SKILLS = ["zee", "zee-plan", "zee-help", "zee-restate", "zee-why", "zee-catchup", "zee-verify", "zee-review", "zee-interrogate", "zee-arena", "zee-prove", "zee-night", "zee-retro", "zee-automate", "zee-reframe", "zee-unslop", "zee-setup"];
+const EXPLICIT_ONLY_SKILLS = ["zee-plan", "zee-help", "zee-restate", "zee-verify", "zee-review", "zee-interrogate", "zee-arena", "zee-prove", "zee-night", "zee-retro", "zee-automate", "zee-reframe", "zee-unslop", "zee-setup"];
 // 只读、无副作用的专项允许模型按需自动唤醒
 const AUTO_READONLY_SKILLS = ["zee-why", "zee-catchup"];
 const EXPECTED_PLAYBOOKS = ["understand.md", "plan.md", "feature.md", "design.md", "bug-fix.md", "perf.md", "verify.md", "overnight.md", "ship.md"];
@@ -50,7 +50,7 @@ test("v5.4.0 清单文件、发布白名单、自举验证设施与 AGY 1× 规�
   assert.equal(fs.existsSync(path.join(REPO_ROOT, "AGENTS.md")), false, "AGY 插件根目录严禁放置 AGENTS.md，否则 agy plugin validate --strict 会报错");
 });
 
-test("主技能开放自然语言隐式唤醒，13 把专项单刀保留显式触发隔离、只读专项可自动唤醒，v4 冗余已彻底清理", () => {
+test("主技能开放自然语言隐式唤醒，14 把专项单刀保留显式触发隔离、只读专项可自动唤醒，v4 冗余已彻底清理", () => {
   const removedPaths = [
     "pi-extension/fsm.ts",
     "pi-extension/hub-ui.ts",
@@ -88,7 +88,7 @@ test("主技能开放自然语言隐式唤醒，13 把专项单刀保留显式�
   const mainYaml = fs.readFileSync(path.join(REPO_ROOT, "skills", "zee", "agents", "openai.yaml"), "utf8");
   assert.match(mainYaml, /allow_implicit_invocation:\s*true/, "主入口 skills/zee/agents/openai.yaml 须开启 allow_implicit_invocation: true");
 
-  // 其余 13 把专项单刀保持显式触发，防止劫持普通对话，且 description 严禁包含正向口语“触发词：”
+  // 其余 14 把专项单刀保持显式触发，防止劫持普通对话，且 description 严禁包含正向口语“触发词：”
   for (const name of EXPECTED_SKILLS) {
     const md = fs.readFileSync(path.join(REPO_ROOT, "skills", name, "SKILL.md"), "utf8");
     const fmMatch = md.match(/^---\r?\n([\s\S]*?)\r?\n---/);
@@ -285,6 +285,11 @@ test("R6 技能/剧本/规则契约一致性：渐进加载、预算与外层上
   const restateSkill = read("skills/zee-restate/SKILL.md");
   assert.match(restateSkill, /只复述，不开工/);
   assert.match(restateSkill, /然后停下/);
+  const automateSkill = read("skills/zee-automate/SKILL.md");
+  assert.match(automateSkill, /严禁跨项目扫描/);
+  assert.match(automateSkill, />=\s*2/);
+  assert.match(automateSkill, /<handle>-mode/);
+  assert.doesNotMatch(automateSkill, /zee-unslop\/SKILL\.md/, "zee-automate 应内联去套话规则");
   assert.doesNotMatch(reframeSkill, /playbooks\/plan\.md/, "zee-reframe 应内联 GLOSSARY 示例，不强制加载 plan.md");
   assert.match(reframeSkill, /curl/, "zee-reframe 引用核验须给出跨宿主工具/curl 兜底");
 
@@ -351,8 +356,8 @@ test("R6 技能/剧本/规则契约一致性：渐进加载、预算与外层上
   assert.match(arenaSk, /git diff --stat/);
 
   // 7. 规范计数一致性
-  assert.match(read(".agents/verify-features/install-and-harnesses.md"), /16 项技能/);
-  assert.doesNotMatch(read(".agents/verify-features/install-and-harnesses.md"), /7 项技能/);
+  assert.match(read(".agents/verify-features/install-and-harnesses.md"), /17 项技能/);
+  assert.doesNotMatch(read(".agents/verify-features/install-and-harnesses.md"), /(?<!\d)7 项技能/);
   assert.match(read("skills/zee-retro/agents/openai.yaml"), /4\+1 级/);
 });
 

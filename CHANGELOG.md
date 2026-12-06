@@ -115,6 +115,8 @@
 - 再移植 2 个 pstack 技能（commit `c3fd895`），都只能显式调用，Pi 里走 review 只读锁：
   - `/zee-help`（来自 `poteto-help`）：回答“该用哪个技能、怎么写需求、跑偏了怎么救”，给一条可直接发送的示例话术和出处文件，不开工；需要项目状态时读 `doctor` 的 `configExists`、`repoStatus.verifyCtl`、`formalChecks`、`effectiveTrust`。技能目录由测试强制覆盖全部专项，防止新增技能后漂移。
   - `/zee-restate`（来自 `in-your-own-words`）：用自己的话复述目标、问题、完成检查、边界和不确定项，然后停下等用户纠偏。
+- 新增 `/zee-automate`（来自 `automate-me`）：仅显式调用，不加只读锁；按工作区隔离挖掘最近会话并经跨切片核对与极简补问，生成或更新个人 `<handle>-mode` 技能（不与内置 `/zee-mode` 冲突）。
+- 调整 Pi `/zee` 补全列表的 19 项命令注册顺序：`/zee`、`/zee-plan`、`/zee-help`、`/zee-restate`、`/zee-why`、`/zee-mode`、`/zee-hud` 置顶，其余按日常理解→验证审查→过夜复盘与个人沉淀→改写配置排布，并由单测锁定精确注册顺序。
 - 再借鉴 pstack 三处执行纪律（不新增剧本文件）：
   - 主入口 `skills/zee/SKILL.md`：读完剧本先把步骤逐条抄进宿主待办工具（没有则写 `<busDir>/plan.md` 勾选框），按清单勾完再收口，防止跳过收尾步骤（来自 poteto-mode 的 todolist 规则）。
   - `feature.md` / `bug-fix.md`：返工和重试派全新子代理，附原始 brief、上一轮报告与失败证据，不续用带着错误前提的原子代理。

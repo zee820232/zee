@@ -1,0 +1,5 @@
+interface:
+  display_name: "Zee Automate"
+  short_description: "从本工作区历史会话与极简提问提炼你的习惯，生成或更新个人 <handle>-mode 技能"
+policy:
+  allow_implicit_invocation: false

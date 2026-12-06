@@ -2,7 +2,7 @@
  * zee Pi Extension v5.4.0 — 个人主厨自动驾驶编排器 + zee_subagent 并行引擎
  *
  * 保留硬核能力并对齐官方指南双端同效升级：
- * 1. 18 个干净命令（/zee、/zee-plan、/zee-verify、/zee-review、/zee-interrogate、/zee-arena、/zee-prove、/zee-why、/zee-catchup、/zee-night、/zee-retro、/zee-setup、/zee-reframe、/zee-unslop、/zee-help、/zee-restate、/zee-mode、/zee-hud），默认 auto 开箱即用
+ * 1. 19 个干净命令（/zee、/zee-plan、/zee-help、/zee-restate、/zee-why、/zee-mode、/zee-hud、/zee-catchup、/zee-verify、/zee-review、/zee-interrogate、/zee-arena、/zee-prove、/zee-night、/zee-retro、/zee-automate、/zee-reframe、/zee-unslop、/zee-setup），默认 auto 开箱即用
  * 2. 1 行状态栏徽章（setStatus("zee-mode") 实时展示模式/锁、运行中子代理数 sub:N 与当前单元进度 U?(done/total)，绝不调用 setFooter()，静默支持 Print/JSON/ZEE_WORKER=1；非交互 pi -p 主会话仍注入路由）
  *    + 编辑器上方多行 HUD（setWidget("zee-hud")，渲染见 hud.ts）：单元/并发批次/全阻塞/预算/成本/子代理在途任务与工具/最近决策
  * 3. 工具级安全守卫与会话生命周期：项目 denyCommands + 跨平台破坏性命令 + plan/review 写路径锁与 agent_before_settle 脏树回查 + /zee-night 自动续命与 sessionId 隔离 + session_compact 紧凑总线胶囊 + 技能去重防遮蔽
@@ -120,20 +120,21 @@ const MAX_ARGV_PROMPT_BYTES = 8192;
 const STATIC_ZEE_SKILL_NAMES = [
 	"zee",
 	"zee-plan",
+	"zee-help",
+	"zee-restate",
+	"zee-why",
+	"zee-catchup",
 	"zee-verify",
 	"zee-review",
-	"zee-night",
-	"zee-retro",
-	"zee-setup",
 	"zee-interrogate",
 	"zee-arena",
 	"zee-prove",
-	"zee-why",
-	"zee-catchup",
+	"zee-night",
+	"zee-retro",
+	"zee-automate",
 	"zee-reframe",
 	"zee-unslop",
-	"zee-help",
-	"zee-restate",
+	"zee-setup",
 ];
 const AUTO_WAKE_SKILL_NAMES = ["zee", "zee-why", "zee-catchup"] as const;
 
@@ -1252,7 +1253,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 			} else if (/^\/(?:skill:)?zee-(?:review|interrogate|why|catchup|help|restate)\b/i.test(promptTrimmed) || /^\/(?:skill:)?zee\s+review\b/i.test(promptTrimmed) || /^\/(?:skill:)?zee-verify\s+run\b/i.test(promptTrimmed)) {
 				setGate("review", ctx);
 			} else if (
-				/^\/(?:skill:)?zee(?:-(?:night|retro|verify|setup|reframe|unslop|arena|prove))?\b/i.test(promptTrimmed) ||
+				/^\/(?:skill:)?zee(?:-(?:night|retro|automate|verify|setup|reframe|unslop|arena|prove))?\b/i.test(promptTrimmed) ||
 				(writeGate === "plan" && PLAN_UNLOCK_RE.test(promptTrimmed))
 			) {
 				const subMatch = promptTrimmed.match(/^\/(?:skill:)?zee\s+(.+)$/i);
@@ -1329,7 +1330,43 @@ export default function zeeExtension(pi: ExtensionAPI) {
 		return undefined;
 	});
 
-	// 1. /zee-mode
+	// 1. 19 个极简核心命令（按 /zee 补全列表展示顺序注册）
+	const registerSkillCmd = (
+		name: string,
+		description: string,
+		nextGate: GateMode | ((args: string) => GateMode),
+		completions?: Array<{ value: string; label: string }>,
+	) => {
+		pi.registerCommand(name, {
+			description,
+			...(completions
+				? {
+						getArgumentCompletions: (p: string) =>
+							completions.filter((i) => !p.trim() || i.value.startsWith(p.trim().toLowerCase())),
+					}
+				: {}),
+			handler: async (args, ctx) => {
+				const gate = typeof nextGate === "function" ? nextGate(args) : nextGate;
+				setGate(gate, ctx);
+				const expanded = expandBundledZeeSkill(name, args);
+				const gateTail =
+					gate === "plan"
+						? "\n\n[zee-gate: plan] 写保护锁已激活（禁止写业务源码，仅允许写计划/设计文档、GLOSSARY/ADR、总线或 /tmp/zee-*，由 tool_call 物理强制）。"
+						: gate === "review"
+							? "\n\n[zee-gate: review] 只读审查保护锁已激活（禁止修改仓库文件，由 tool_call 物理强制）。"
+							: "";
+				pi.sendUserMessage(`${expanded}${gateTail}`, { expandPromptTemplates: false, deliverAs: "followUp" });
+			},
+		});
+	};
+
+	registerSkillCmd("zee", "个人主厨全自动研发入口（建项/新需求/改设计/修Bug/性能迭代 + 9 份按需剧本）", (args) => inferGateFromZeeArgs(args));
+	registerSkillCmd("zee-plan", "先查代码与原型探针再极简提问，产出可执行计划与原子 units（带 plan 锁）", "plan");
+	registerSkillCmd("zee-help", "不知道用哪个技能、怎么写需求、跑偏怎么救时问它：只回答并给示例话术，不开工", "review");
+	registerSkillCmd("zee-restate", "用自己的话复述你的目标和要解决的问题，确认理解没错再开工（只复述不执行）", "review");
+	registerSkillCmd("zee-why", "只读溯源：从提交、PR 与决策记录回答“为什么这样写”（带引用，标注推断）", "review");
+
+	// /zee-mode
 	pi.registerCommand("zee-mode", {
 		description: "切换 zee 自动路由模式：auto（默认） | strict | off | status",
 		getArgumentCompletions: (prefix) =>
@@ -1358,7 +1395,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	// 1b. /zee-hud：多行 HUD 面板（工作流单元/预算/子代理实时任务）
+	// /zee-hud：多行 HUD 面板（工作流单元/预算/子代理实时任务）
 	pi.registerCommand("zee-hud", {
 		description: "zee HUD 仪表面板：auto（有运行/子代理时显示，默认） | on | off | status",
 		getArgumentCompletions: (prefix) =>
@@ -1391,38 +1428,9 @@ export default function zeeExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	// 2. 16 个极简核心技能命令
-	const registerSkillCmd = (
-		name: string,
-		description: string,
-		nextGate: GateMode | ((args: string) => GateMode),
-		completions?: Array<{ value: string; label: string }>,
-	) => {
-		pi.registerCommand(name, {
-			description,
-			...(completions
-				? {
-						getArgumentCompletions: (p: string) =>
-							completions.filter((i) => !p.trim() || i.value.startsWith(p.trim().toLowerCase())),
-					}
-				: {}),
-			handler: async (args, ctx) => {
-				const gate = typeof nextGate === "function" ? nextGate(args) : nextGate;
-				setGate(gate, ctx);
-				const expanded = expandBundledZeeSkill(name, args);
-				const gateTail =
-					gate === "plan"
-						? "\n\n[zee-gate: plan] 写保护锁已激活（禁止写业务源码，仅允许写计划/设计文档、GLOSSARY/ADR、总线或 /tmp/zee-*，由 tool_call 物理强制）。"
-						: gate === "review"
-							? "\n\n[zee-gate: review] 只读审查保护锁已激活（禁止修改仓库文件，由 tool_call 物理强制）。"
-							: "";
-				pi.sendUserMessage(`${expanded}${gateTail}`, { expandPromptTemplates: false, deliverAs: "followUp" });
-			},
-		});
-	};
-
-	registerSkillCmd("zee", "个人主厨全自动研发入口（建项/新需求/改设计/修Bug/性能迭代 + 9 份按需剧本）", (args) => inferGateFromZeeArgs(args));
-	registerSkillCmd("zee-plan", "先查代码与原型探针再极简提问，产出可执行计划与原子 units（带 plan 锁）", "plan");
+	registerSkillCmd("zee-catchup", "只读进度速览：大白话讲清做了什么、哪些等你拍板；plain 把上一条回复说成人话", "review", [
+		{ value: "plain", label: "plain — 把上一条回复用大白话重讲" },
+	]);
 	registerSkillCmd("zee-verify", "项目实机验证全生命周期：init / maintain / run（含 --fuzz）", (args) => (/^run\b/i.test(args.trim()) ? "review" : "none"), [
 		{ value: "run", label: "run — 执行实机验证 + gate-tamper-diff（默认）" },
 		{ value: "run --fuzz", label: "run --fuzz — 实机验证 + 限时边界探索压测" },
@@ -1438,17 +1446,12 @@ export default function zeeExtension(pi: ExtensionAPI) {
 	registerSkillCmd("zee-prove", "形式化验证：为关键承诺建可穷举重跑的项目内校验技能，或 maintain 在代码变更后保鲜", "none", [
 		{ value: "maintain", label: "maintain — 复核已有形式化校验是否仍与代码同步" },
 	]);
-	registerSkillCmd("zee-why", "只读溯源：从提交、PR 与决策记录回答“为什么这样写”（带引用，标注推断）", "review");
-	registerSkillCmd("zee-catchup", "只读进度速览：大白话讲清做了什么、哪些等你拍板；plain 把上一条回复说成人话", "review", [
-		{ value: "plain", label: "plain — 把上一条回复用大白话重讲" },
-	]);
 	registerSkillCmd("zee-night", "个人主厨无人值守过夜模式（本地隔离分支 + 3 分钟中文晨报）", "none");
 	registerSkillCmd("zee-retro", "实证复盘 + 4 级环境固化阶梯（架构/Lint/测试/文档 + 园艺队列 + Bite Proof）", "none");
-	registerSkillCmd("zee-setup", "按能力梯队为当前宿主配置 fast / workhorse / adversary 三槽位（单宿主隔离）", "none");
+	registerSkillCmd("zee-automate", "从本工作区历史会话与极简提问提炼你的习惯，生成或更新个人 <handle>-mode 技能", "none");
 	registerSkillCmd("zee-reframe", "教行内专家术语与邻近领域说法，用新术语重写需求并产出 GLOSSARY 片段", "none");
 	registerSkillCmd("zee-unslop", "中英文去 AI 腔改写（稳定编号规则，保留原意与语气）", "none");
-	registerSkillCmd("zee-help", "不知道用哪个技能、怎么写需求、跑偏怎么救时问它：只回答并给示例话术，不开工", "review");
-	registerSkillCmd("zee-restate", "用自己的话复述你的目标和要解决的问题，确认理解没错再开工（只复述不执行）", "review");
+	registerSkillCmd("zee-setup", "按能力梯队为当前宿主配置 fast / workhorse / adversary 三槽位（单宿主隔离）", "none");
 
 	// 3. zee_subagent 工具
 	pi.registerTool({

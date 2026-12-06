@@ -1,6 +1,6 @@
 # 多宿主安装器与清单契约
 
-覆盖 `scripts/install.mjs` 的多宿主自动探测、`--dry-run`、Windows `.cmd` 特殊字符安全传递及全部 16 项技能/9 份剧本/7 份角色卡体积与元数据契约。
+覆盖 `scripts/install.mjs` 的多宿主自动探测、`--dry-run`、Windows `.cmd` 特殊字符安全传递及全部 17 项技能/9 份剧本/7 份角色卡体积与元数据契约。
 
 ## Sub-features
 

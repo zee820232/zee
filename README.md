@@ -35,19 +35,20 @@ npm run typecheck && npm test && npm run verify
 
 - `/zee` — 全场景自动驾驶主入口（9 份按需剧本：`plan` / `feature` / `design` / `bug-fix` / `perf` / `understand` / `verify` / `overnight` / `ship`）
 - `/zee-plan` — 显式纯规划模式（原型探针、2-Shape 对比、落盘 `plan.md` 与 `units` 后停门等确认）
+- `/zee-help` — 不知道用哪个技能、怎么写需求、跑偏了怎么救时问它：只回答并给一条可直接发送的示例话术，不开工
+- `/zee-restate` — 用自己的话复述你的目标和要解决的问题，确认理解没错再开工（只复述不执行）
+- `/zee-why` — 只读溯源：从提交、PR 与决策记录回答“为什么这样写”（**可自动唤醒**）
+- `/zee-mode`（Pi）— 切换 `auto`（默认）| `strict` | `off` | `status`
+- `/zee-hud`（Pi）— 编辑器上方的多行 HUD 仪表：运行总线单元进度、委派预算与 70% 截断线、每个运行中子代理的角色/任务摘要/模型/耗时/成本/在途工具、最近决策；`auto`（默认，有活动运行或子代理时展开）| `on` | `off` | `status`
+- `/zee-catchup` — 只读进度速览：大白话讲清做了什么、哪些等你拍板；`plain` 把上一条回复说成人话（**可自动唤醒**）
 - `/zee-verify` — `init` 自建并双向验真 `.agents/verify-ctl.mjs`、`maintain` 防腐保鲜、`run [--fuzz]` 实机验收与防篡改
 - `/zee-review` — 只读跨家族实证对抗审查与爆炸半径校验（`--strict` / `--quick`）
 - `/zee-interrogate` — 多家族异构 adversary 各自在隔离沙盒里设法打破改动或设计，只保留主会话复跑实证的发现（只报告不修复）
 - `/zee-arena` — 多家族模型各在独立工作树里做一版，跨家族裁判按隐藏评分表盲评，选底子后手工嫁接亮点再实机验证
 - `/zee-prove` — 形式化验证：为“坏了伤用户、测试又难碰到”的承诺（不重复扣款、终态不回退、并发不丢数据）建可穷举重跑的项目内校验技能；`/zee-prove maintain` 在代码变更后复核（`doctor` 发现过期时主流程自动复核）
-- `/zee-why` — 只读溯源：从提交、PR 与决策记录回答“为什么这样写”（**可自动唤醒**）
-- `/zee-catchup` — 只读进度速览：大白话讲清做了什么、哪些等你拍板；`plain` 把上一条回复说成人话（**可自动唤醒**）
 - `/zee-night` — 过夜无人值守循环（两败停损 + `decisions.tsv` + `wip:` 接棒 + 3 分钟中文晨报）
 - `/zee-retro` — 实跑验盘 + 跨 Run 决策与园艺队列聚类 + 4+1 级环境固化（架构/Lint/测试/文档/Skill + Bite Proof）
-- `/zee-setup` — 按能力梯队与预算档位为当前宿主配置 `fast` / `workhorse` / `adversary` 三槽位（单宿主隔离）
+- `/zee-automate` — 从本工作区历史会话与极简提问中提炼你的习惯，生成或更新个人 `<handle>-mode` 技能
 - `/zee-reframe` — 教行内专家术语与邻近领域说法，用新术语重写需求描述并产出 `GLOSSARY.md` 片段（引用逐条打开核实）
 - `/zee-unslop` — 中英文去 AI 腔改写（稳定编号规则，保留代码/命令/路径原样）
-- `/zee-help` — 不知道用哪个技能、怎么写需求、跑偏了怎么救时问它：只回答并给一条可直接发送的示例话术，不开工
-- `/zee-restate` — 用自己的话复述你的目标和要解决的问题，确认理解没错再开工（只复述不执行）
-- `/zee-mode`（Pi）— 切换 `auto`（默认）| `strict` | `off` | `status`
-- `/zee-hud`（Pi）— 编辑器上方的多行 HUD 仪表：运行总线单元进度、委派预算与 70% 截断线、每个运行中子代理的角色/任务摘要/模型/耗时/成本/在途工具、最近决策；`auto`（默认，有活动运行或子代理时展开）| `on` | `off` | `status`
+- `/zee-setup` — 按能力梯队与预算档位为当前宿主配置 `fast` / `workhorse` / `adversary` 三槽位（单宿主隔离）

@@ -46,6 +46,7 @@ disable-model-invocation: true
 | 关键承诺穷举证明（不重复扣款等） | `/zee-prove` |
 | 睡前交一批活 | `/zee-night` |
 | 复盘并把教训固化成 lint/测试/规则 | `/zee-retro` |
+| 从历史会话提炼个人习惯，生成自己的 mode 技能 | `/zee-automate` |
 | 学行内术语、重写需求 | `/zee-reframe` |
 | 去 AI 腔 | `/zee-unslop` |
 
@@ -56,6 +57,7 @@ disable-model-invocation: true
 - `/zee-arena` 比的是实现；方案层面的取舍用 `/zee-plan` 的 2-Shape 对比。
 - `/zee-catchup` 看本次进展；`recall` 查历史决策与旧坑（修 Bug 时自动跑）。
 - `/zee-restate` 只复述不开工；`/zee-plan` 会落盘计划与 units。
+- `/zee-retro` 把项目教训固化到 lint/测试/规则；`/zee-automate` 从历史会话提炼你的个人偏好，生成 `<handle>-mode` 技能。
 
 **剧本没有命令，靠说法触发**：“提交/开 PR/处理评论”走 `ship`，“先摸清这个项目”走 `understand`，“跑个基准优化性能”走 `perf`，“验收一下”走 `verify`。
 
@@ -77,7 +79,7 @@ zee 没有的就直说没有，不硬凑。
 
 ## 5. 改成我的习惯
 
-偏好写进仓库 `.agents/RULES.md` 或全局 `AGENTS.md`；反复出现的教训用 `/zee-retro` 固化成 lint、测试或规则。
+偏好写进仓库 `.agents/RULES.md` 或全局 `AGENTS.md`；想从历史会话自动总结并生成个人 `<handle>-mode` 技能用 `/zee-automate`；反复出现的项目教训用 `/zee-retro` 固化成 lint、测试或规则。
 
 ## 回复格式
 

@@ -196,7 +196,9 @@ test("skills/zee 体积控制在 <= 4KB，9 份剧本/原则/角色卡契约完�
   assert.match(reviewerRole, /VERDICT:\s*APPROVE\s*\|\s*CHANGES_REQUESTED\s*\|\s*NEEDS_HUMAN_REVIEW/, "reviewer.md 须支持三态 VERDICT");
 
   const featurePlaybook = fs.readFileSync(path.join(playbooksDir, "feature.md"), "utf8");
-  assert.match(featurePlaybook, /standalone:\s*true[\s\S]*严禁主会话原地自审/, "feature.md 须明确 standalone 单兵模式下严禁主会话原地自审");
+  assert.match(featurePlaybook, /按风险与争议触发独立盲审/, "feature.md 须按风险与争议触发盲审而非按文件数一刀切");
+  assert.doesNotMatch(featurePlaybook, />\s*3\s*个文件/, "feature.md 不应再按文件数 > 3 机械触发盲审");
+  assert.match(featurePlaybook, /standalone:\s*true[\s\S]*严禁主会话原地自审/, "feature.md 须明确命中触发条件时 standalone 单兵模式下严禁主会话原地自审");
 
   const reviewSkill = fs.readFileSync(path.join(REPO_ROOT, "skills", "zee-review", "SKILL.md"), "utf8");
   assert.match(reviewSkill, /--strict/);

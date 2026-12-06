@@ -20,5 +20,5 @@
 
 ## 3. 防篡改、对抗审查与收口
 - 运行全量测试、`.agents/verify-ctl.mjs`（若无且属 Web/应用型项目按 `verify.md` 自举）及 `<ZEE_TOOL> gate-tamper-diff --repo <repoRoot> --working-tree`；
-- 架构重设计或核心界面改版派跨家族 `reviewer`（`resolve-model --role reviewer --bus <busDir> --unit review --author-family <fam> --allow-standalone`，Pi 侧加 `--dry` 或同 `delegateId`，消费 `briefFile`）核验爆炸半径与“使其安全的唯一关键事实”；外层验证与审查返工硬上限 `maxVerifyRounds = 2`、`maxReviewRounds = 2`（超限停损转交人工）；非阻断坏味道写入 `finding add`；确认无误后落袋交付（附视觉/渲染实测证据与产物路径）。
+- 仅当属架构重设计、触及 `riskPaths`/安全与数据边界，或存在方案争议时，派跨家族 `reviewer`（`resolve-model --role reviewer --bus <busDir> --unit review --author-family <fam> --allow-standalone`，Pi 侧加 `--dry` 或同 `delegateId`，消费 `briefFile`）核验爆炸半径与“使其安全的唯一关键事实”；一般视觉/样式改版跑完真实渲染与单测后由主会话核对 diff 直接收口。外层验证与审查返工硬上限 `maxVerifyRounds = 2`、`maxReviewRounds = 2`（超限停损转交人工）；非阻断坏味道写入 `finding add`；确认无误后落袋交付（附视觉/渲染实测证据与产物路径）。
 - 用户要求“出几版对比/多模型 PK”时按 `../../zee-arena/SKILL.md` 竞速；架构重设计触及 `projectProfile.formalChecks` 覆盖文件时，收口前按 `../../zee-prove/SKILL.md` B 节复核。

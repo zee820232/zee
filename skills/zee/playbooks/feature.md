@@ -11,7 +11,7 @@
 4. **集成验收、外层上限与独立盲审**：
    - 合入变更并补齐外部行为回归单测（拒绝锁死内部实现的同义反复废测）；
    - 若项目已有 `.agents/verify-ctl.mjs` 直接实跑；若缺失，纯库类跑原生 `projectProfile.detectedCmds.test`，Web/CLI/服务类的 0→1 或核心新功能按 `verify.md` (`init`) 自动自举轻量 `.agents/verify-ctl.mjs` 并跑通；
-   - 跨模块或中高风险改动须经 `verifier` 实跑并由跨家族 `reviewer` 抽检（`resolve-model --role reviewer --bus <busDir> --unit review --author-family <fam> --allow-standalone`，Pi 侧加 `--dry` 或透传 `delegateId`）；在 `standalone: true` 单兵模式下，凡改动 `> 3` 个文件、触及 `riskPaths` 或属 0→1/架构改版时必须拉起全新干净上下文子代理（AGY `invoke_subagent(TypeName:"self", Model:"inherit")`、Pi `zee_subagent`、T3 `delegate_task`）首行标 `[单家族降级]` 独立盲审，严禁主会话原地自审；`<= 3` 文件低风险小改允许主会话按 `/zee-review --quick` 核查。外层验证与审查返工硬上限：`maxVerifyRounds = 2`、`maxReviewRounds = 2`，超限立即停损转交人工拍板。
+   - **按风险与争议触发独立盲审**（常规确定性改动跑通实测后由主会话核对 diff 直接收口，**不按文件数一刀切拉盲审**）：仅当命中以下任一条件时，派独立 `reviewer` 实证对抗审查（`resolve-model --role reviewer --bus <busDir> --unit review --author-family <fam> --allow-standalone`，Pi 侧加 `--dry` 或透传 `delegateId`）——① 触及 `riskPaths` 或核心安全/门禁/资金/持久化删除逻辑；② 涉及并发、状态机、架构重设计或存在方案争议（2-Shape 取舍）；③ 多单元并行合流、0→1 建项或过夜无人值守；④ 用户显式要求审查。命中触发条件时，即使处于 `standalone: true` 单兵模式，也必须拉起全新干净上下文子代理（AGY `invoke_subagent(TypeName:"self", Model:"inherit")`、Pi `zee_subagent`、T3 `delegate_task`）首行标 `[单家族降级]` 独立盲审，严禁主会话原地自审。外层验证与审查返工硬上限：`maxVerifyRounds = 2`、`maxReviewRounds = 2`，超限立即停损转交人工拍板。
    - **返工派全新子代理**：验证或审查打回的单元，不续用原施工子代理（它带着上一轮的错误前提）；重新 `resolve-model` 派发全新子代理，任务里附原始 brief、上一轮报告与失败证据（命令、报错原文、审查条目）。
 5. **落袋收口、非 Pi 防失忆检查点与园艺记账**：
    - 跑 `<ZEE_TOOL> gate-tamper-diff --repo <repoRoot> --working-tree`（纯新增测试归 `testFilesAdded` 不误报，若 `requiresCountersign: true` 须核查 `GATE_CHANGE_RATIONALE:`）；

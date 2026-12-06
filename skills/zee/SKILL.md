@@ -11,13 +11,13 @@ description: Zee 自动研发工作流：纯问答直答；0→1 建项、新增
 
 ## 1. 小改直通与五场景路由
 
-- **小改直通快轨**：改动 `<= 2` 文件且不触及 `riskPaths`/公开契约/UI 改版时，跳过 `principles.md`、`init-run` 与重复 `doctor`，直接修改并跑最窄单测与语法检查（严守 4 条不可逆红线）。
+- **小改直通快轨**：需求清晰且无设计争议、不触及 `riskPaths`/公开契约/核心架构（常规 `<= 4` 文件或仅附带测试/文档同步）时，跳过 `principles.md`、`init-run` 与重复 `doctor`，直接修改并跑最窄单测与语法检查（严守 4 条不可逆红线）。
 - **五场景**：首次跑 `<ZEE_TOOL> doctor --repo <repoRoot>` 拿 `projectProfile`（同会话直接复用，禁重复跑），单读匹配剧本：
 
 | 场景 | 默认剧本 | 直通执行规则 |
 | :--- | :--- | :--- |
 | **建项 (0→1)** | `plan.md` → `feature.md` | 无 Git/HEAD 先 `init-run --ensure-git`；可逆选型不停门，施工并自举 `verify-ctl` |
-| **新增需求** | `feature.md` | 单模块直做（0 子代理）；`>=2` 独立单元按 `readyParallelBatch` 并发 + `verifier` + `reviewer` |
+| **新增需求** | `feature.md` | 单模块直做（0 子代理）；`>=2` 独立单元并发；仅高风险/有争议/多单元合流派 `reviewer` |
 | **修改设计** | `design.md` | 锁基线；UI 必跑真实渲染+双视口+`--fuzz`；架构先 2-Shape 再小步迁移 |
 | **Bug 修复** | `bug-fix.md` | `recall --repo` 召回+聚类 → 红灯（偶发连跑）→ 最小修补 → 两败转 `understand` |
 | **性能迭代** | `perf.md` | 冻结基准 7 验 + `--predicate` → 单变量 `hillclimb`（过噪提交，未过噪含 untracked 回滚） |

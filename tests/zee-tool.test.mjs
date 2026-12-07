@@ -1083,7 +1083,7 @@ test("update-state 6 并发无锁冲突、hasChildRefs、过期锁 TTL、T3 跨�
     // --help 正常返回退出码 0
     const helpRes = await runTool(["--help"]);
     assert.equal(helpRes.status, 0);
-    assert.match(helpRes.stdout, /zee-tool\.mjs v5\.4\.0/);
+    assert.match(helpRes.stdout, /zee-tool\.mjs v5\.5\.0/);
   } finally {
     if (busDir) fastRmDir(path.dirname(busDir));
     fastRmDir(tmpDir);
@@ -1233,7 +1233,7 @@ test("v5.4.0 P0-2 / P0-3：严格 SUBCOMMAND_SCHEMAS 防吞参、status 纠偏�
 
     const init = JSON.parse((await runTool(["init-run", repo, "schema-check"])).stdout);
     busDir = init.busDir;
-    assert.equal(init.zeeVersion, "5.4.0");
+    assert.equal(init.zeeVersion, "5.5.0");
     assert.ok(init.runId);
     assert.ok(init.skillsDigest);
 

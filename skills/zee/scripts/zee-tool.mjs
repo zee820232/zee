@@ -17,7 +17,7 @@ const getHealth = async () => (healthMod ??= await import("./lib/provider-health
 const getCfg = async () => (cfgMod ??= await import("./lib/zee-config.mjs"));
 const resolveDefaultMaxDelegates = (m) => (String(m || "").toLowerCase() === "night" ? 12 : 40);
 
-const ZEE_VERSION = "5.4.0";
+const ZEE_VERSION = "5.5.0";
 class CliExit extends Error { constructor(code) { super(`zee-tool exit ${code}`); this.exitCode = code; } }
 
 const PROCESS_IO = Object.freeze({

@@ -1,9 +1,9 @@
 {
   "name": "zee-workflow",
-  "version": "5.4.0",
+  "version": "5.5.0",
   "private": true,
   "type": "module",
-  "description": "zee v5.4.0 零配置全场景自动驾驶工程工作流（Pi Package + Antigravity Plugin + Agent Skills 三形态；双端守夜自绑定与自动续命、riskPaths 硬隔离、跨家族防自审兜底、真机转录 Eval 自校准与硬预算断路器）",
+  "description": "zee v5.5.0 零配置全场景自动驾驶工程工作流（Pi Package + Antigravity Plugin + Agent Skills 三形态；双端守夜自绑定与自动续命、riskPaths 硬隔离、跨家族防自审兜底、真机转录 Eval 自校准与硬预算断路器）",
   "files": [
     ".antigravity-plugin/",
     "assets/",

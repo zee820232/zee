@@ -21,7 +21,7 @@ const EXPECTED_ROLES = ["scout.md", "architect.md", "ui.md", "coder.md", "verifi
 
 test("v5.4.0 清单文件、发布白名单、自举验证设施与 AGY 1× 规则元数据符合规范", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
-  assert.equal(pkg.version, "5.4.0");
+  assert.equal(pkg.version, "5.5.0");
   assert.deepEqual(pkg.pi?.extensions, ["./pi-extension/index.ts"]);
   assert.equal(pkg.pi?.skills, undefined, "package.json 不应声明 pi.skills 以免与 /skill:zee* 冲突");
   assert.equal(pkg.peerDependencies?.["@earendil-works/pi-tui"], undefined, "不应保留 pi-tui 依赖");
@@ -35,7 +35,7 @@ test("v5.4.0 清单文件、发布白名单、自举验证设施与 AGY 1× 规�
 
   const plugin = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, ".antigravity-plugin", "plugin.json"), "utf8"));
   assert.equal(plugin.name, "zee");
-  assert.equal(plugin.version, "5.4.0");
+  assert.equal(plugin.version, "5.5.0");
 
   const hooks = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "hooks.json"), "utf8"));
   const cfg = hooks["zee-lifecycle-guard"];
@@ -459,7 +459,7 @@ test("install.mjs 辅助函数、Windows 安全参数转义、--target auto/all 
 
   try {
     const linkHelp = await linkHelpPromise;
-    assert.match(linkHelp, /zee v5\.4\.0/, "通过软链/Junction 执行 install.mjs --help 必须正常输出帮助");
+    assert.match(linkHelp, /zee v5\.5\.0/, "通过软链/Junction 执行 install.mjs --help 必须正常输出帮助");
   } finally {
     try { fs.unlinkSync(linkRepo); } catch { fs.rmSync(linkRepo, { recursive: true, force: true }); }
     fastRmDir(linkParent);

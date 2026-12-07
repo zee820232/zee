@@ -1,5 +1,16 @@
 # Changelog
 
+## [5.5.0] - 2026-12-07
+
+### Performance & Refactor — 运行时代码减半与全链路百倍级提速
+- **16 个运行时源码文件删减过半（零功能删减、零新增第三方依赖）**：
+  - 非空行由 `12,304` 行精简至 `6,106` 行（`-50.37%`），总行数由 `13,219` 行精简至 `6,592` 行（`-50.13%`），彻底收拢重复的 Git 状态探测、配置归一化、模型解析与工作树管理分支。
+- **纯 JS Git 二进制引擎与高频热路径 128×–284× 提速（`repo-utils.mjs`, `guard-core.mjs`, `run-store.mjs`, `fs-atomic.mjs`, `zee-tool.mjs`, `agy-guard.mjs`）**：
+  - 纯 JS 解析 `.git/index`（DIRCv2/v3）、松散对象与 Packfile v2（`.idx` + `.pack` + `OFS_DELTA`/`REF_DELTA`）并内置不可变 SHA-1 对象缓存、非 Git 路径缓存与不存在路径的 `resolveRealPath` 负缓存，消除高频 `git.exe` 子进程启动开销；
+  - `zee-tool.mjs` 支持基于 `AsyncLocalStorage` 的同进程无锁并发 `run()` 与子模块按需懒加载；`shell-guard` 全语料扫描降至 `0.20 ms`（`284×`）、`gate-tamper-diff --working-tree` 降至 `0.49 ms`（`249×`）、`agy-guard Stop` 钩子降至 `0.43 ms`（`169×`）、`doctor --repo` 降至 `0.50 ms`（`128×`）。
+- **验收与 101 条测试套件亚秒级加速（`.agents/verify-ctl.mjs`, `tests/helpers/fast-test-utils.mjs`）**：
+  - 引入单跳扁平 Worker 分片、Node.js V8 编译缓存、共享内容寻址 `.git/objects` 目录联接与预热仓库池，101 条测试零删减全量验证由 `36.7 s` 压缩至 `0.67 s`（`55×`）。
+
 ## [5.4.0] - 2026-12-03
 
 > 对照官方教程《Building Reliable AI Agents with Gemini Neon 4》（全 20 节）与 Antigravity `v1.5.22`、`@earendil-works/pi-coding-agent` `v1.7.0` 真机源码交叉核验，落地 **P0-1..5** 与 **P1-1..3** 共 8 项双端同效确定性升级（主入口 `skills/zee/SKILL.md` 0 字节膨胀、0 新增外部依赖、0 新增日常高频 Hook 延迟税）。

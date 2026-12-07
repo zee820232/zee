@@ -123,7 +123,7 @@ function installTarget(kind, dryRun, useRemote, cleanShared) {
   return true;
 }
 
-const HELP_TEXT = `zee v5.4.0 个人主厨自动驾驶工作流安装器\n\n用法：\n  node scripts/install.mjs --target <auto|pi|agy|skills|both|all> [--dry-run] [--remote] [--doctor] [--clean-shared-skills]`;
+const HELP_TEXT = `zee v5.5.0 个人主厨自动驾驶工作流安装器\n\n用法：\n  node scripts/install.mjs --target <auto|pi|agy|skills|both|all> [--dry-run] [--remote] [--doctor] [--clean-shared-skills]`;
 const TARGET_LISTS = { pi: ["pi"], agy: ["agy"], skills: ["skills"], both: ["pi", "agy"], all: ["pi", "agy", "skills"] };
 
 export async function runInstall(argv = process.argv.slice(2), io = {}) {

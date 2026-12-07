@@ -1,365 +1,132 @@
 #!/usr/bin/env node
-/**
- * Google Antigravity Lifecycle Hook for zee v5.4.0 (Stop + standalone PreToolUse helper)
- *
- * 1. Antigravity PreToolUse 协议要求 decision ∈ {"allow","deny","ask","force_ask"}，无透传项；
- *    为避免空对象 {} 误拦普通 run_command（或 "allow" 越权绕过用户审批），hooks.json 在 AGY 下仅挂载 Stop。
- * 2. Stop 在存在活跃（24h 内）mode==="night" && status==="running" 且严格匹配当前 conversationId 的运行总线时，
- *    （请求没有 conversationId 时用 ANTIGRAVITY_CONVERSATION_ID 等宿主环境变量补上；仍没有则只匹配未绑定会话的运行）
- *    调用共享 evaluateNightContinuation 阻止静默断尾（达续命上限或全单元阻塞时原子转入 handoff）；
- *    在非续命回查（!continuationActive）下，对当前会话 planned 越权脏文件或未会签门禁/测试作弊做单次收口提醒。
- * 3. handlePreToolUse 仅当 hookEventName === "PreToolUse" 时执行，其余未知事件一律透传 {}。
- */
-
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { checkProjectDenyCommands, evaluateDestructiveCommand, evaluateNightContinuation, isProtectedGateOrRiskPath, isWriteAllowedUnderGate } from "../skills/zee/scripts/lib/guard-core.mjs";
+import { appendBusEvent, detectHostConversationId, diffAddedLinesPure, fastGitStatus, fastReadLooseObject, parseUnifiedDiffHunks, readCachedText, readRepoGitSnapshot, resolveGitRoot } from "../skills/zee/scripts/lib/repo-utils.mjs";
+import { getNightStaleMs, isRunningNightRun, isRunStale, listRunEntries, matchesRunConversation, pickLatestRun, runStatus } from "../skills/zee/scripts/lib/run-store.mjs";
 
-const MAX_STAGNANT_WAKEUPS = 2;
-const DECISIONS_TAIL_BYTES = 8 * 1024;
-const GIT_DIFF_PATH_CHUNK_SIZE = 100;
-const STOP_SESSION_STATUSES = new Set(["planned", "running", "in_progress", "completed"]);
-
-const STOP_GAMING_PATTERNS = [
-  { ruleId: "test-gaming:test.only", re: /\b(?:describe|it|test)\.only\s*\(/ },
-  { ruleId: "test-gaming:test.skip", re: /\b(?:describe|it|test)\.skip\s*\(/ },
-  { ruleId: "test-gaming:xit", re: /\b(?:xit|xdescribe|xtest)\s*\(/ },
-  { ruleId: "suppression:@ts-nocheck", re: /@ts-nocheck\b/ },
-  { ruleId: "suppression:biome-ignore", re: /\bbiome-ignore\b/ },
-  { ruleId: "secret:private_key", re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
-  { ruleId: "secret:api_key", re: /\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})\b/ },
+const STOP_STATUSES = new Set(["planned", "running", "in_progress", "completed"]);
+const GAMING_PATTERNS = [
+  ["test-gaming:test.only", /\b(?:describe|it|test)\.only\s*\(/], ["test-gaming:test.skip", /\b(?:describe|it|test)\.skip\s*\(/], ["test-gaming:xit", /\b(?:xit|xdescribe|xtest)\s*\(/],
+  ["suppression:@ts-nocheck", /@ts-nocheck\b/], ["suppression:biome-ignore", /\bbiome-ignore\b/], ["secret:private_key", /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/],
+  ["secret:api_key", /\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})\b/],
 ];
 
-function respond(obj) {
-  process.stdout.write(JSON.stringify(obj) + "\n");
+function findStopRelevantRuns(cwd, workspacePaths = [], conversationId = "") {
+  const [maxAgeMs, now] = [getNightStaleMs(), Date.now()];
+  const fresh = listRunEntries({ repoPaths: [cwd, ...(Array.isArray(workspacePaths) ? workspacePaths : [])] }).filter((e) => !isRunStale(e, maxAgeMs, now) && matchesRunConversation(e.state, conversationId, "owner"));
+  const [night, session] = [pickLatestRun(fresh, (e) => isRunningNightRun(e.state)), pickLatestRun(fresh, (e) => STOP_STATUSES.has(runStatus(e.state)))];
+  return { activeNight: night ? { state: night.state, busDir: night.runDir } : null, recentSession: session ? { state: session.state, busDir: session.runDir } : null };
 }
 
-/**
- * 与 Pi 端 findActiveNightRunForSession 同一会话规则（owner）：请求没有会话 ID 时，只接管没有绑定会话的运行。
- * activeNight：最新的进行中夜间运行；recentSession：最新的 planned / running / in_progress / completed 运行。
- */
-function findStopRelevantRuns(cwd, workspacePaths = [], conversationId = "", { runStore }) {
-  const repoPaths = [cwd, ...(Array.isArray(workspacePaths) ? workspacePaths : [])];
-  const maxAgeMs = runStore.getNightStaleMs();
-  const now = Date.now();
-  const fresh = runStore
-    .listRunEntries({ repoPaths })
-    .filter((e) => !runStore.isRunStale(e, maxAgeMs, now) && runStore.matchesRunConversation(e.state, conversationId, "owner"));
-  const night = runStore.pickLatestRun(fresh, (e) => runStore.isRunningNightRun(e.state));
-  const session = runStore.pickLatestRun(fresh, (e) => STOP_SESSION_STATUSES.has(runStore.runStatus(e.state)));
-  return {
-    activeNight: night ? { state: night.state, busDir: night.runDir } : null,
-    recentSession: session ? { state: session.state, busDir: session.runDir } : null,
-  };
-}
-
-function isHeadless(cwd, workspacePaths, cid, deps) {
-  if (process.env.CI === "true" || process.env.CI === "1" || process.env.NON_INTERACTIVE === "1" || process.env.HEADLESS === "1") {
-    return true;
-  }
-  return Boolean(findStopRelevantRuns(cwd, workspacePaths, cid, deps).activeNight);
-}
-
-function readGitDirtyFiles(repoRoot) {
-  if (!repoRoot || !fs.existsSync(repoRoot)) return null;
-  try {
-    execFileSync("git", ["-C", repoRoot, "rev-parse", "--git-dir"], { stdio: ["ignore", "pipe", "ignore"] });
-  } catch {
-    return null;
-  }
-  try {
-    const raw = execFileSync("git", ["-C", repoRoot, "-c", "core.quotepath=false", "status", "--porcelain"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    return raw
-      .split(/\r?\n/)
-      .filter((l) => l.trim())
-      .map((l) => {
-        const statusCode = l.slice(0, 2);
-        let rel = l.slice(3).trim();
-        const arrowIdx = rel.indexOf(" -> ");
-        if (arrowIdx >= 0) rel = rel.slice(arrowIdx + 4);
-        return { statusCode, file: rel.replace(/^"|"$/g, "").replace(/\\/g, "/") };
-      });
-  } catch {
-    return null;
-  }
-}
-
-function readTailUtf8(filePath, maxBytes = DECISIONS_TAIL_BYTES) {
-  const fd = fs.openSync(filePath, "r");
-  try {
-    const st = fs.fstatSync(fd);
-    if (!st.isFile() || st.size === 0) return "";
-    const length = Math.min(st.size, maxBytes);
-    const position = st.size - length;
-    const buf = Buffer.allocUnsafe(length);
-    let totalRead = 0;
-    while (totalRead < length) {
-      const n = fs.readSync(fd, buf, totalRead, length - totalRead, position + totalRead);
-      if (n <= 0) break;
-      totalRead += n;
-    }
-    return buf.subarray(0, totalRead).toString("utf8");
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
-function hasGateCountersignRationale(busDir) {
-  try {
-    const tsvPath = path.join(busDir, "decisions.tsv");
-    if (!fs.existsSync(tsvPath)) return false;
-    return /GATE_CHANGE_RATIONALE/i.test(readTailUtf8(tsvPath, DECISIONS_TAIL_BYTES));
-  } catch {}
-  return false;
-}
-
-function shouldSendOneShotGateReminder(busDir, kind, items, fsAtomic) {
-  const markerPath = path.join(busDir, ".stop-gate-reminded.json");
-  const digest = crypto.createHash("sha256").update(JSON.stringify({ kind, items })).digest("hex").slice(0, 16);
-  try {
-    if (fs.existsSync(markerPath)) {
-      const prev = JSON.parse(fs.readFileSync(markerPath, "utf8"));
-      if (prev?.digest === digest) return false;
-    }
-  } catch {}
-  try {
-    fsAtomic.atomicWriteJson(markerPath, { kind, digest, remindedAt: new Date().toISOString() });
-  } catch {}
+function oneShotReminder(busDir, kind, items) {
+  const [markerPath, digest] = [path.join(busDir, ".stop-gate-reminded.json"), crypto.createHash("sha256").update(JSON.stringify({ kind, items })).digest("hex").slice(0, 16)];
+  try { if (JSON.parse(fs.readFileSync(markerPath, "utf8"))?.digest === digest) return false; } catch {}
+  try { fs.mkdirSync(busDir, { recursive: true }); fs.writeFileSync(markerPath, `${JSON.stringify({ kind, digest, remindedAt: new Date().toISOString() })}\n`, "utf8"); } catch {}
   return true;
 }
 
-function scanDiffTextForGaming(diffText, findings) {
-  let curFile = "";
-  let lineNum = 1;
-  let inHunk = false;
-  for (const line of diffText.split(/\r?\n/)) {
-    if (line.startsWith("+++ ")) {
-      inHunk = false;
-      const raw = line.slice(4).trim().replace(/^"|"$/g, "");
-      curFile = raw === "/dev/null" ? "" : raw.replace(/^b\//, "");
-      continue;
-    }
-    if (line.startsWith("@@ ")) {
-      inHunk = true;
-      const m = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
-      lineNum = m ? Number(m[1]) || 1 : 1;
-      continue;
-    }
-    if (!inHunk || !curFile || /\.md$/i.test(curFile)) continue;
-    if (line.startsWith("+") && !line.startsWith("+++")) {
-      const added = line.slice(1);
-      for (const pat of STOP_GAMING_PATTERNS) {
-        if (pat.re.test(added) && !/\[REDACTED\]|<REDACTED>/.test(added)) {
-          findings.push(`${pat.ruleId} @ ${curFile}:${lineNum}`);
-        }
-      }
-      lineNum += 1;
-    } else if (line.startsWith(" ")) {
-      lineNum += 1;
-    }
-  }
-}
+const scanAddedLine = (file, line, lineNum, findings) => {
+  if (!/\[REDACTED\]|<REDACTED>/.test(line)) for (const [ruleId, re] of GAMING_PATTERNS) if (re.test(line)) findings.push(`${ruleId} @ ${file}:${lineNum}`);
+};
 
-function inspectStopGateViolations(sessionRun, cwd, { guardCore, fsAtomic, repoUtils }) {
-  const { state, busDir } = sessionRun;
-  const repoRoot = String(state?.repoRoot || "").trim() || repoUtils.resolveGitRoot(cwd) || cwd;
-  const dirtyEntries = readGitDirtyFiles(repoRoot);
-  if (!dirtyEntries || dirtyEntries.length === 0) return null;
+function inspectStopGateViolations({ state, busDir }, cwd) {
+  const repoRoot = String(state?.repoRoot || "").trim() || resolveGitRoot(cwd) || cwd;
+  if (!repoRoot || !fs.existsSync(repoRoot)) return null;
+  const fast = fastGitStatus(repoRoot);
+  const dirtyEntries = fast ? (fast.isGitRepo ? fast.entries : null) : (() => { const s = readRepoGitSnapshot(repoRoot); return s.isGit ? s.entries : null; })();
+  if (!dirtyEntries?.length) return null;
 
-  const baselineSet = new Set(Array.isArray(state?.baselineDirtyFiles) ? state.baselineDirtyFiles : []);
-  const newDirty = dirtyEntries.filter((e) => e.file && !baselineSet.has(e.file));
-  if (newDirty.length === 0) return null;
+  const baseSet = new Set(Array.isArray(state?.baselineDirtyFiles) ? state.baselineDirtyFiles : []);
+  const newDirty = dirtyEntries.filter((e) => e.file && !baseSet.has(e.file));
+  if (!newDirty.length) return null;
 
-  const statusLow = String(state?.status || "").toLowerCase();
-  if (statusLow === "planned") {
-    const unauthorized = newDirty
-      .map((e) => e.file)
-      .filter((rel) => !guardCore.isWriteAllowedUnderGate(rel, repoRoot, "plan", [busDir]));
-    if (unauthorized.length > 0 && shouldSendOneShotGateReminder(busDir, "planned_dirty", unauthorized, fsAtomic)) {
-      repoUtils.appendBusEvent(busDir, { type: "stop_planned_dirty_warning", files: unauthorized });
-      return `[zee 规划写锁回查] 当前任务 (${state.slug}) 仍处于 planned 只读规划态，检测到非规划白名单越权改动：${unauthorized.slice(0, 5).join(", ")}。请立即回滚越权改动，或在方案获批后先运行 update-state --status running 再修改业务代码。`;
+  if (String(state?.status || "").toLowerCase() === "planned") {
+    const unauth = newDirty.map((e) => e.file).filter((rel) => !isWriteAllowedUnderGate(rel, repoRoot, "plan", [busDir]));
+    if (unauth.length && oneShotReminder(busDir, "planned_dirty", unauth)) {
+      appendBusEvent(busDir, { type: "stop_planned_dirty_warning", files: unauth });
+      return `[zee 规划写锁回查] 当前任务 (${state.slug}) 仍处于 planned 只读规划态，检测到非规划白名单越权改动：${unauth.slice(0, 5).join(", ")}。请立即回滚越权改动，或在方案获批后先运行 update-state --status running 再修改业务代码。`;
     }
     return null;
   }
 
   const findings = [];
-  const countersigned = hasGateCountersignRationale(busDir);
-  if (!countersigned) {
-    for (const entry of newDirty) {
-      const prot = guardCore.isProtectedGateOrRiskPath(entry.file, repoRoot);
-      if (prot?.protected) {
-        findings.push(`${prot.ruleId} @ ${prot.relPath}`);
-      }
-    }
+  if (!/GATE_CHANGE_RATIONALE/i.test((readCachedText(path.join(busDir, "decisions.tsv")) || "").slice(-8192))) {
+    for (const e of newDirty) { const prot = isProtectedGateOrRiskPath(e.file, repoRoot); if (prot?.protected) findings.push(`${prot.ruleId} @ ${prot.relPath}`); }
   }
-
-  // 扫描工作区新增行中的测试作弊与硬编码密钥（严格限定于非基线已跟踪 newDirty 路径，避免基线脏文件误报）
-  try {
-    const trackedNewDirtyPaths = [
-      ...new Set(
-        newDirty
-          .filter((e) => e.statusCode !== "??" && !/\.md$/i.test(e.file))
-          .map((e) => e.file),
-      ),
-    ];
-    if (trackedNewDirtyPaths.length > 0) {
-      let hasHead = false;
+  const trackedPaths = [...new Set(newDirty.filter((e) => e.statusCode !== "??" && !/\.md$/i.test(e.file)).map((e) => e.file))];
+  let needGitDiff = [];
+  if (trackedPaths.length && fast?.hasHeadCommit && fast.headTree) {
+    for (const rel of trackedPaths) {
+      const abs = path.join(repoRoot, rel);
+      if (!fs.existsSync(abs)) continue;
       try {
-        execFileSync("git", ["-C", repoRoot, "rev-parse", "--verify", "--quiet", "HEAD"], { stdio: ["ignore", "pipe", "ignore"] });
-        hasHead = true;
-      } catch {}
-      if (hasHead) {
-        for (let offset = 0; offset < trackedNewDirtyPaths.length; offset += GIT_DIFF_PATH_CHUNK_SIZE) {
-          const chunk = trackedNewDirtyPaths.slice(offset, offset + GIT_DIFF_PATH_CHUNK_SIZE);
-          const diffText = execFileSync(
-            "git",
-            ["-C", repoRoot, "-c", "core.quotepath=false", "diff", "-U0", "HEAD", "--", ...chunk],
-            {
-              encoding: "utf8",
-              maxBuffer: 5 * 1024 * 1024,
-              stdio: ["ignore", "pipe", "ignore"],
-            },
-          );
-          scanDiffTextForGaming(diffText, findings);
-        }
-      }
+        const h = fast.headTree.get(rel);
+        const oldObj = h ? fastReadLooseObject(fast.commonDir, h.sha) : null;
+        const added = (!h || oldObj) ? diffAddedLinesPure(oldObj ? oldObj.body.toString("utf8") : "", fs.readFileSync(abs, "utf8")) : null;
+        if (!added) needGitDiff.push(rel); else for (const a of added) scanAddedLine(rel, a.line, a.lineNumber, findings);
+      } catch { needGitDiff.push(rel); }
     }
-    for (const entry of newDirty) {
-      if (entry.statusCode !== "??" || /\.md$/i.test(entry.file)) continue;
-      const absFile = path.join(repoRoot, entry.file);
-      const st = fs.statSync(absFile);
-      if (!st.isFile() || st.size > 256 * 1024) continue;
-      const lines = fs.readFileSync(absFile, "utf8").split(/\r?\n/);
-      lines.forEach((l, idx) => {
-        for (const pat of STOP_GAMING_PATTERNS) {
-          if (pat.re.test(l) && !/\[REDACTED\]|<REDACTED>/.test(l)) {
-            findings.push(`${pat.ruleId} @ ${entry.file}:${idx + 1}`);
-          }
-        }
-      });
-    }
-  } catch {}
+  } else needGitDiff = trackedPaths;
 
-  if (findings.length > 0 && shouldSendOneShotGateReminder(busDir, "gate_tamper", findings, fsAtomic)) {
-    repoUtils.appendBusEvent(busDir, { type: "stop_gate_tamper_warning", findings: findings.slice(0, 10) });
+  if (needGitDiff.length) {
+    try {
+      execFileSync("git", ["-C", repoRoot, "rev-parse", "--verify", "--quiet", "HEAD"], { stdio: ["ignore", "pipe", "ignore"] });
+      for (let off = 0; off < needGitDiff.length; off += 100) {
+        const diffText = execFileSync("git", ["-C", repoRoot, "-c", "core.quotepath=false", "diff", "-U0", "HEAD", "--", ...needGitDiff.slice(off, off + 100)], { encoding: "utf8", maxBuffer: 5 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] });
+        parseUnifiedDiffHunks(diffText, (f, line, ln) => { if (!/\.md$/i.test(f)) scanAddedLine(f, line, ln, findings); });
+      }
+    } catch {}
+  }
+  for (const e of newDirty) if (e.statusCode === "??" && !/\.md$/i.test(e.file)) {
+    try { const abs = path.join(repoRoot, e.file); const st = fs.statSync(abs); if (st.isFile() && st.size <= 256 * 1024) fs.readFileSync(abs, "utf8").split(/\r?\n/).forEach((l, i) => scanAddedLine(e.file, l, i + 1, findings)); } catch {}
+  }
+  if (findings.length && oneShotReminder(busDir, "gate_tamper", findings)) {
+    appendBusEvent(busDir, { type: "stop_gate_tamper_warning", findings: findings.slice(0, 10) });
     return `[zee 门禁防篡改回查] 检测到未会签门禁/高敏路径改动或测试作弊标记（${findings.slice(0, 5).join("; ")}）。请回滚违规修改，或若确属合法门禁演进请在 decisions.tsv 补记 GATE_CHANGE_RATIONALE 并完成跨家族会签。`;
   }
   return null;
 }
 
-function handlePreToolUse(payload, cwd, cmd, deps) {
-  const { guardCore } = deps;
-  const denyReason = guardCore.checkProjectDenyCommands(cmd, cwd);
-  if (denyReason) {
-    respond({ decision: "deny", reason: denyReason });
-    return;
+export function evaluateAgyHook(payload) {
+  if (!payload || typeof payload !== "object") return {};
+  const eventName = String(payload.hookEventName || "");
+  const cwd = payload.cwd || (Array.isArray(payload.workspacePaths) ? payload.workspacePaths[0] : "") || process.cwd();
+  const cid = String(payload.conversationId || "").trim() || detectHostConversationId() || "";
+
+  if (eventName === "PreToolUse") {
+    if (String(payload.toolCall?.name || "") !== "run_command") return {};
+    const a = payload.toolCall?.args || {};
+    const cmd = a.CommandLine || a.commandLine || a.command || a.Command || "";
+    if (!cmd) return {};
+    const deny = checkProjectDenyCommands(cmd, cwd);
+    if (deny) return { decision: "deny", reason: deny };
+    const dest = evaluateDestructiveCommand(cmd, cwd);
+    if (!dest) return {};
+    const headless = process.env.CI === "true" || process.env.CI === "1" || process.env.NON_INTERACTIVE === "1" || process.env.HEADLESS === "1" || Boolean(findStopRelevantRuns(cwd, payload.workspacePaths, cid).activeNight);
+    return { decision: headless ? "deny" : "force_ask", reason: `[zee 安全护栏] ${dest.reason}。请人工确认后方可继续。` };
   }
-  const destructive = guardCore.evaluateDestructiveCommand(cmd, cwd);
-  if (destructive) {
-    const decision = isHeadless(cwd, payload?.workspacePaths, resolveRequestConversationId(payload, deps), deps) ? "deny" : "force_ask";
-    respond({ decision, reason: `[zee 安全护栏] ${destructive.reason}。请人工确认后方可继续。` });
-    return;
-  }
-  respond({});
-}
-
-/** 请求里没有会话 ID 时，用宿主环境变量（ANTIGRAVITY_CONVERSATION_ID 等）补上 */
-function resolveRequestConversationId(payload, { repoUtils }) {
-  return String(payload?.conversationId || "").trim() || repoUtils.detectHostConversationId() || "";
-}
-
-function handleStop(payload, cwd, deps) {
-  const { guardCore } = deps;
-  const executionNum = Number(payload?.executionNum) || 0;
-  const { activeNight, recentSession } = findStopRelevantRuns(
-    cwd,
-    payload?.workspacePaths,
-    resolveRequestConversationId(payload, deps),
-    deps,
-  );
-  if (activeNight) {
-    const cont = guardCore.evaluateNightContinuation({
-      busDir: activeNight.busDir,
-      state: activeNight.state,
-      cwd,
-      executionNum,
-      maxStagnant: MAX_STAGNANT_WAKEUPS,
-    });
-    if (cont.shouldContinue) {
-      respond({ decision: "continue", reason: cont.reason });
-    } else {
-      respond({});
-    }
-    return;
-  }
-
-  if (!payload?.continuationActive && recentSession) {
-    const violationReason = inspectStopGateViolations(recentSession, cwd, deps);
-    if (violationReason) {
-      respond({ decision: "continue", reason: violationReason });
-      return;
-    }
-  }
-
-  respond({});
-}
-
-async function main() {
-  let raw = "";
-  try { raw = fs.readFileSync(0, "utf8"); } catch { respond({}); return; }
-  if (!raw.trim()) { respond({}); return; }
-  let payload;
-  try { payload = JSON.parse(raw); } catch { respond({}); return; }
-
-  const eventName = String(payload?.hookEventName || "");
   if (eventName === "Stop") {
-    if (
-      payload?.fullyIdle !== true ||
-      (payload?.terminationReason && payload.terminationReason !== "NO_TOOL_CALL")
-    ) {
-      respond({});
-      return;
+    if (payload.fullyIdle !== true || (payload.terminationReason && payload.terminationReason !== "NO_TOOL_CALL")) return {};
+    const { activeNight, recentSession } = findStopRelevantRuns(cwd, payload.workspacePaths, cid);
+    if (activeNight) {
+      const cont = evaluateNightContinuation({ busDir: activeNight.busDir, state: activeNight.state, cwd, executionNum: Number(payload.executionNum) || 0, maxStagnant: 2 });
+      return cont.shouldContinue ? { decision: "continue", reason: cont.reason } : {};
     }
-  } else if (eventName === "PreToolUse") {
-    if (String(payload?.toolCall?.name || "") !== "run_command") {
-      respond({});
-      return;
+    if (!payload.continuationActive && recentSession) {
+      const reason = inspectStopGateViolations(recentSession, cwd);
+      if (reason) return { decision: "continue", reason };
     }
-    const args = payload?.toolCall?.args || {};
-    const cmd = args.CommandLine || args.commandLine || args.command || args.Command || "";
-    if (!cmd) {
-      respond({});
-      return;
-    }
-  } else {
-    respond({});
-    return;
   }
-
-  const [guardCore, fsAtomic, repoUtils, runStore] = await Promise.all([
-    import("../skills/zee/scripts/lib/guard-core.mjs"),
-    import("../skills/zee/scripts/lib/fs-atomic.mjs"),
-    import("../skills/zee/scripts/lib/repo-utils.mjs"),
-    import("../skills/zee/scripts/lib/run-store.mjs"),
-  ]);
-
-  const cwd = payload?.cwd || (Array.isArray(payload?.workspacePaths) ? payload.workspacePaths[0] : "") || process.cwd();
-  const deps = { guardCore, fsAtomic, repoUtils, runStore };
-
-  if (eventName === "Stop") {
-    handleStop(payload, cwd, deps);
-  } else {
-    const args = payload?.toolCall?.args || {};
-    const cmd = args.CommandLine || args.commandLine || args.command || args.Command || "";
-    handlePreToolUse(payload, cwd, cmd, deps);
-  }
+  return {};
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+const isEntry = process.argv[1] && (() => { try { return fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(path.resolve(process.argv[1])); } catch { return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url); } })();
+if (isEntry) {
+  let out = {};
+  try { const raw = fs.readFileSync(0, "utf8").trim(); if (raw) out = evaluateAgyHook(JSON.parse(raw)); } catch {}
+  process.stdout.write(`${JSON.stringify(out)}\n`);
+}

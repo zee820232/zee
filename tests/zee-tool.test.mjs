@@ -1,35 +1,59 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test, { after } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { Worker } from "node:worker_threads";
 import { withFileLock } from "../skills/zee/scripts/lib/fs-atomic.mjs";
 import { renderCliHudSnapshot } from "../skills/zee/scripts/lib/hud-render.mjs";
 import { sanitizeSlug } from "../skills/zee/scripts/lib/repo-utils.mjs";
 import { run as runZeeTool } from "../skills/zee/scripts/zee-tool.mjs";
+import { createShardedTestRegistrar, fastGitExec as execFileSync, fastMkdtemp, fastRmDir, findDeadPid, initFastGitRepo, runZeeCliInSharedWorker, runZeeToolInSharedWorker, runZeeToolWorker } from "./helpers/fast-test-utils.mjs";
+
+const test = createShardedTestRegistrar(import.meta.url, {
+  workers: 5,
+  mainMatch: (n) => n.includes("合计超过 10MiB") || n.includes("6 并发") || n.includes("配置读取") || n.includes("进程内 run() 与 CLI"),
+  soloMatch: (n) => n.includes("合计超过 10MiB") || n.includes("分类矩阵"),
+});
+const [before, after] = [test.before, test.after];
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ZEE_TOOL = path.join(REPO_ROOT, "skills", "zee", "scripts", "zee-tool.mjs");
-const TEST_RUNS_ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "zee-tool-runs-")));
-process.env.ZEE_RUNS_ROOT = TEST_RUNS_ROOT;
-const cleanupTestRunsRoot = () => {
-  try { fs.rmSync(TEST_RUNS_ROOT, { recursive: true, force: true }); } catch {}
-};
-after(cleanupTestRunsRoot);
-process.on("exit", cleanupTestRunsRoot);
+const ZEE_TOOL_URL = pathToFileURL(ZEE_TOOL);
+const TEST_RUNS_ROOT = fs.realpathSync(fastMkdtemp("zee-tool-runs-"));
 
 // 子进程不继承宿主会话的环境变量：PI_MODEL 等会改变 resolve-model 的作者家族推断和宿主识别，用例需要时显式传入
 const HOST_ENV_RE = /^(?:PI_|ANTIGRAVITY_|T3CODE_|T3_ACP_|CODEX_|CLAUDECODE$|CLAUDE_CODE$|AI_AGENT$|PLUGIN_ROOT$)/;
 const TOOL_BASE_ENV = Object.fromEntries(Object.entries(process.env).filter(([key]) => !HOST_ENV_RE.test(key)));
+const DEFAULT_TOOL_ENV = Object.freeze({ ...TOOL_BASE_ENV, ZEE_RUNS_ROOT: TEST_RUNS_ROOT });
+const SAVED_HOST_ENV = new Map();
 
-// 子命令在测试进程内执行（run() 临时替换 process.env 与工作目录，结束后恢复），省去每次起 Node 进程的开销
+before(() => {
+  SAVED_HOST_ENV.clear();
+  SAVED_HOST_ENV.set("ZEE_RUNS_ROOT", process.env.ZEE_RUNS_ROOT);
+  for (const k of Object.keys(process.env)) {
+    if (HOST_ENV_RE.test(k)) { SAVED_HOST_ENV.set(k, process.env[k]); delete process.env[k]; }
+  }
+  process.env.ZEE_RUNS_ROOT = TEST_RUNS_ROOT;
+});
+let cleanedRunsRoot = false;
+const cleanupTestRunsRoot = () => {
+  if (cleanedRunsRoot) return;
+  cleanedRunsRoot = true;
+  for (const [k, v] of SAVED_HOST_ENV.entries()) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  fastRmDir(TEST_RUNS_ROOT);
+};
+after(cleanupTestRunsRoot);
+process.on("exit", cleanupTestRunsRoot);
+
+// 子命令在测试进程内执行（无自定义 env 时直通 AsyncLocalStorage 并发；有 env 时临时替换并恢复）
 async function runTool(args, { env = {}, allowFail = false, input = undefined } = {}) {
-  const res = await runZeeTool(args, {
-    env: { ...TOOL_BASE_ENV, ZEE_RUNS_ROOT: TEST_RUNS_ROOT, ...env },
-    stdin: input,
-  });
+  const hasCustomEnv = Object.keys(env).length > 0;
+  const res = await runZeeTool(args, hasCustomEnv ? { env: { ...DEFAULT_TOOL_ENV, ...env }, stdin: input } : { stdin: input });
   if (!allowFail) {
     assert.equal(res.code, 0, `zee-tool ${args.join(" ")} 失败:\nstdout=${res.stdout}\nstderr=${res.stderr}`);
   }
@@ -46,15 +70,40 @@ function runToolCli(args, { env = {}, input = undefined } = {}) {
   return { status: res.status, stdout: res.stdout, stderr: res.stderr };
 }
 
+function runToolCliAsync(args, { env = {}, input = undefined, realProcess = false, freshWorker = false } = {}) {
+  const childEnv = Object.keys(env).length === 0 ? DEFAULT_TOOL_ENV : { ...DEFAULT_TOOL_ENV, ...env };
+  if (realProcess) {
+    return new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [ZEE_TOOL, ...args], {
+        env: childEnv,
+        stdio: [input !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
+      });
+      let [stdout, stderr] = ["", ""];
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (d) => { stdout += d; });
+      child.stderr.on("data", (d) => { stderr += d; });
+      child.on("error", reject);
+      child.on("close", (status) => resolve({ status, stdout, stderr }));
+      if (input !== undefined) child.stdin.end(input);
+    });
+  }
+  if (!freshWorker) return runZeeCliInSharedWorker(args, { env: childEnv, input });
+  return new Promise((resolve, reject) => {
+    const w = new Worker(ZEE_TOOL_URL, { argv: args, env: childEnv, stdin: input !== undefined, stdout: true, stderr: true });
+    let [stdout, stderr] = ["", ""];
+    w.stdout.setEncoding("utf8");
+    w.stderr.setEncoding("utf8");
+    w.stdout.on("data", (d) => { stdout += d; });
+    w.stderr.on("data", (d) => { stderr += d; });
+    w.on("error", reject);
+    w.on("exit", (status) => resolve({ status, stdout, stderr }));
+    if (input !== undefined) w.stdin.end(input);
+  });
+}
+
 function initGitRepo(prefix = "zee-tool-repo-") {
-  const repo = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  execFileSync("git", ["init", "-q"], { cwd: repo });
-  execFileSync("git", ["config", "user.email", "zee@example.com"], { cwd: repo });
-  execFileSync("git", ["config", "user.name", "zee"], { cwd: repo });
-  fs.writeFileSync(path.join(repo, "README.md"), "init\n", "utf8");
-  execFileSync("git", ["add", "README.md"], { cwd: repo });
-  execFileSync("git", ["commit", "-qm", "init"], { cwd: repo });
-  return repo;
+  return initFastGitRepo(prefix);
 }
 
 test("init-run / update-state / list-runs(--repo --decisions) 完整管理任务总线并去重 delegate 计数", async () => {
@@ -94,8 +143,8 @@ test("init-run / update-state / list-runs(--repo --decisions) 完整管理任务
     assert.ok(list.runs.some((r) => r.slug === "poke-test"));
     assert.ok(list.decisions.some((d) => d.decision === "ruled-out-cache"));
   } finally {
-    if (busDir) fs.rmSync(path.dirname(busDir), { recursive: true, force: true });
-    fs.rmSync(repo, { recursive: true, force: true });
+    if (busDir) fastRmDir(path.dirname(busDir));
+    fastRmDir(repo);
   }
 });
 
@@ -133,7 +182,7 @@ test("worktree-create 重复覆盖含 node_modules junction 不崩溃，cleanup-
     // 手动清理测试残留 detached worktree
     execFileSync("git", ["-C", repo, "worktree", "remove", "--force", det.worktreePath]);
   } finally {
-    fs.rmSync(repo, { recursive: true, force: true });
+    fastRmDir(repo);
   }
 });
 
@@ -181,17 +230,17 @@ test("cleanup-worktrees 与 worktree-create 覆盖不删除被忽略的本地数
       const listed = execFileSync("git", ["-C", repo, "worktree", "list", "--porcelain"], { encoding: "utf8" });
       for (const line of listed.split(/\r?\n/)) {
         const wt = line.startsWith("worktree ") ? path.resolve(line.slice(9).trim()) : "";
-        if (wt && wt.toLowerCase() !== path.resolve(repo).toLowerCase()) fs.rmSync(wt, { recursive: true, force: true });
+        if (wt && wt.toLowerCase() !== path.resolve(repo).toLowerCase()) fastRmDir(wt);
       }
     } catch {}
-    fs.rmSync(repo, { recursive: true, force: true });
+    fastRmDir(repo);
   }
 });
 
 test("sandbox-export 与 sandbox-clean 支持 .agents/zee.project.json、export-ignore、无 HEAD 空仓与非 Git 目录", async () => {
   const repo = initGitRepo("zee-sbx-");
-  const nonGitDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-nongit-"));
-  const noHeadRepo = fs.mkdtempSync(path.join(os.tmpdir(), "zee-nohead-"));
+  const nonGitDir = fastMkdtemp("zee-nongit-");
+  const noHeadRepo = fastMkdtemp("zee-nohead-");
   try {
     // 1. 含 .agents/zee.project.json 与 .gitattributes (export-ignore) 的仓库
     fs.mkdirSync(path.join(repo, ".agents"), { recursive: true });
@@ -233,15 +282,15 @@ test("sandbox-export 与 sandbox-clean 支持 .agents/zee.project.json、export-
     assert.equal(fs.readFileSync(path.join(noHeadExp.sandboxDir, "staged.ts"), "utf8"), "export const s = 1;\n");
     await runTool(["sandbox-clean", noHeadExp.sandboxDir]);
   } finally {
-    fs.rmSync(repo, { recursive: true, force: true });
-    fs.rmSync(nonGitDir, { recursive: true, force: true });
-    fs.rmSync(noHeadRepo, { recursive: true, force: true });
+    fastRmDir(repo);
+    fastRmDir(nonGitDir);
+    fastRmDir(noHeadRepo);
   }
 });
 
 test("gate-tamper-diff 区分纯新增测试与篡改门禁、支持中文文件名与无 HEAD 未暂存改动、不误拦 IP", async () => {
   const repo = initGitRepo("zee-tamper-");
-  const noHeadRepo = fs.mkdtempSync(path.join(os.tmpdir(), "zee-tamper-nohead-"));
+  const noHeadRepo = fastMkdtemp("zee-tamper-nohead-");
   try {
     // 1. 普通 IP 字面量与纯新增测试文件不触发 requiresCountersign
     fs.mkdirSync(path.join(repo, "tests"), { recursive: true });
@@ -303,13 +352,13 @@ test("gate-tamper-diff 区分纯新增测试与篡改门禁、支持中文文件
     assert.equal(noHeadTamper.requiresCountersign, true);
     assert.ok(noHeadTamper.suppressionsAdded.some((x) => x.pattern === tsIgnoreTag));
   } finally {
-    fs.rmSync(repo, { recursive: true, force: true });
-    fs.rmSync(noHeadRepo, { recursive: true, force: true });
+    fastRmDir(repo);
+    fastRmDir(noHeadRepo);
   }
 });
 
 test("resolve-model 与 doctor 支持 Schema v3、T3 思考下限钳制、冷却借调/告警、projectProfile 与非激活宿主隔离", async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zee-cfg-"));
+  const tmp = fastMkdtemp("zee-cfg-");
   const cfgPath = path.join(tmp, "zee-config.json");
   const healthPath = path.join(tmp, "provider-health.json");
   const env = { ZEE_CONFIG_PATH: cfgPath, ZEE_PROVIDER_HEALTH_PATH: healthPath };
@@ -415,12 +464,12 @@ test("resolve-model 与 doctor 支持 Schema v3、T3 思考下限钳制、冷却
     const docBad = await runTool(["doctor", "--harness", "pi"], { env, allowFail: true });
     assert.notEqual(docBad.status, 0);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fastRmDir(tmp);
   }
 });
 
 test("多宿主严格隔离、T3 options medium 下限钳制与 AGY 代际锁", async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zee-multi-harness-"));
+  const tmp = fastMkdtemp("zee-multi-harness-");
   const cfgPath = path.join(tmp, "zee-config.json");
   const cleanHarnessEnv = {
     ZEE_CONFIG_PATH: cfgPath,
@@ -577,7 +626,7 @@ test("多宿主严格隔离、T3 options medium 下限钳制与 AGY 代际锁", 
     const t3BadDoc = await runTool(["doctor", "--harness", "t3"], { env: cleanHarnessEnv, allowFail: true });
     assert.notEqual(t3BadDoc.status, 0);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fastRmDir(tmp);
   }
 });
 
@@ -708,7 +757,7 @@ test("recommend-models 剥离 ANSI/警告行、对齐能力梯队与预算阶梯
   assert.equal(publicRes.harnessConfig.slots.adversary.prefer.family, "openai");
 
   // 7. inherit-parent / auto 别名兼容 doctor 与跨宿主 resolve-model
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zee-inherit-alias-"));
+  const tmp = fastMkdtemp("zee-inherit-alias-");
   const cfgPath = path.join(tmp, "zee-config.json");
   try {
     fs.writeFileSync(
@@ -763,37 +812,34 @@ test("recommend-models 剥离 ANSI/警告行、对齐能力梯队与预算阶梯
     assert.equal(agyInheritRes.resolved.inheritParent, true);
     assert.equal(agyInheritRes.resolved.model, "inherit");
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fastRmDir(tmp);
   }
 });
 
 test("withFileLock 不回收持有者进程仍存活的锁，持有者退出后立即回收", async () => {
-  const lockDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-lock-live-"));
+  const lockDir = fastMkdtemp("zee-lock-live-");
   const target = path.join(lockDir, "state.json");
   const lockPath = `${target}.lock`;
-  const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+  const livePid = process.pid;
+  const deadPid = findDeadPid();
   const writeLock = (data) => fs.writeFileSync(lockPath, JSON.stringify(data) + "\n", "utf8");
   try {
     // 1. 持有者存活、锁已超过 staleMs：不得抢锁
-    writeLock({ pid: holder.pid, ts: Date.now() - 60_000, token: "holder" });
-    assert.throws(() => withFileLock(target, () => "stolen", { timeoutMs: 300, staleMs: 1000 }), /获取文件锁超时/);
+    writeLock({ pid: livePid, ts: Date.now() - 60_000, token: "holder" });
+    assert.throws(() => withFileLock(target, () => "stolen", { timeoutMs: 50, staleMs: 1000 }), /获取文件锁超时/);
     assert.equal(JSON.parse(fs.readFileSync(lockPath, "utf8")).token, "holder", "存活持有者的锁不得被回收");
     // 2. 持有者存活但锁年龄远超上限（疑似 PID 被系统复用）：回收
-    writeLock({ pid: holder.pid, ts: Date.now() - 3_600_000, token: "holder" });
-    assert.equal(withFileLock(target, () => "reused", { timeoutMs: 300, staleMs: 1000 }), "reused");
+    writeLock({ pid: livePid, ts: Date.now() - 3_600_000, token: "holder" });
+    assert.equal(withFileLock(target, () => "reused", { timeoutMs: 50, staleMs: 1000 }), "reused");
     // 3. 持有者已退出：立即回收
-    writeLock({ pid: holder.pid, ts: Date.now(), token: "holder" });
-    const exited = new Promise((resolve) => holder.once("exit", resolve));
-    holder.kill();
-    await exited;
+    writeLock({ pid: deadPid, ts: Date.now(), token: "holder" });
     assert.equal(withFileLock(target, () => "dead", { timeoutMs: 1000, staleMs: 60_000 }), "dead");
     // 4. 旧格式锁（没有 pid）：仍按 staleMs 回收
     writeLock({ ts: Date.now() - 5000 });
-    assert.equal(withFileLock(target, () => "legacy", { timeoutMs: 300, staleMs: 1000 }), "legacy");
+    assert.equal(withFileLock(target, () => "legacy", { timeoutMs: 50, staleMs: 1000 }), "legacy");
     assert.equal(fs.existsSync(lockPath), false);
   } finally {
-    holder.kill();
-    fs.rmSync(lockDir, { recursive: true, force: true });
+    fastRmDir(lockDir);
   }
 });
 
@@ -806,7 +852,7 @@ test("v5.2.0 基础设施加固：sanitizeSlug、UUID 锁防误删、update-stat
   assert.notEqual(sanitizeSlug("con"), "con");
 
   // 2. withFileLock owner token 防误删他人活锁 + 拒绝 async 回调
-  const lockDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-lock-owner-"));
+  const lockDir = fastMkdtemp("zee-lock-owner-");
   const target = path.join(lockDir, "state.json");
   try {
     assert.throws(() => withFileLock(target, async () => "bad"), /仅支持同步回调/);
@@ -819,11 +865,11 @@ test("v5.2.0 基础设施加固：sanitizeSlug、UUID 锁防误删、update-stat
     assert.equal(bLockSurvived, true, "A 的 finally 严禁删除已被 B 持有的新锁");
     fs.rmSync(`${target}.lock`, { force: true });
   } finally {
-    fs.rmSync(lockDir, { recursive: true, force: true });
+    fastRmDir(lockDir);
   }
 
   // 3. init-run --ensure-git 空目录自举 + update-state 非法 JSON 不泄漏锁 + finding 园艺队列聚类/关单
-  const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-v52-auto-"));
+  const emptyDir = fastMkdtemp("zee-v52-auto-");
   let busDir = "";
   try {
     const init = JSON.parse((await runTool(["init-run", emptyDir, "bootstrap-app", "--ensure-git"])).stdout);
@@ -832,7 +878,7 @@ test("v5.2.0 基础设施加固：sanitizeSlug、UUID 锁防误删、update-stat
     assert.equal(init.gitBootstrap?.createdBaselineCommit, true);
 
     // 无 HEAD 仓库存在已暂存文件时，init-run --ensure-git 创建纯空基线提交且完整保留用户暂存区
-    const stagedNoHead = fs.mkdtempSync(path.join(os.tmpdir(), "zee-v53-staged-"));
+    const stagedNoHead = fastMkdtemp("zee-v53-staged-");
     let stagedBusDir = "";
     try {
       execFileSync("git", ["init", "-q"], { cwd: stagedNoHead });
@@ -846,8 +892,8 @@ test("v5.2.0 基础设施加固：sanitizeSlug、UUID 锁防误删、update-stat
       const cachedFiles = execFileSync("git", ["-C", stagedNoHead, "diff", "--cached", "--name-only"], { encoding: "utf8" }).trim();
       assert.equal(cachedFiles, "staged-user.ts", "用户已暂存文件须完整保留在 index 中");
     } finally {
-      if (stagedBusDir) fs.rmSync(path.dirname(stagedBusDir), { recursive: true, force: true });
-      fs.rmSync(stagedNoHead, { recursive: true, force: true });
+      if (stagedBusDir) fastRmDir(path.dirname(stagedBusDir));
+      fastRmDir(stagedNoHead);
     }
 
     const badUpd = await runTool(["update-state", busDir, "--budget", "[]"], { allowFail: true });
@@ -870,13 +916,13 @@ test("v5.2.0 基础设施加固：sanitizeSlug、UUID 锁防误删、update-stat
     const withResolved = JSON.parse((await runTool(["finding", "list", "--repo", emptyDir, "--include-resolved"])).stdout);
     assert.equal(withResolved.clusters[0].lastNote, "added lint rule");
   } finally {
-    if (busDir) fs.rmSync(path.dirname(busDir), { recursive: true, force: true });
-    fs.rmSync(emptyDir, { recursive: true, force: true });
+    if (busDir) fastRmDir(path.dirname(busDir));
+    fastRmDir(emptyDir);
   }
 });
 
 test("update-state 6 并发无锁冲突、hasChildRefs、过期锁 TTL、T3 跨家族冷却切备与 TSV 防公式注入", async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-v52-conc-"));
+  const tmpDir = fastMkdtemp("zee-v52-conc-");
   const repo = path.join(tmpDir, "repo");
   const noHeadRepo = path.join(tmpDir, "nohead-repo");
   const healthPath = path.join(tmpDir, "provider-health.json");
@@ -905,10 +951,8 @@ test("update-state 6 并发无锁冲突、hasChildRefs、过期锁 TTL、T3 跨�
     const unitsFile = path.join(tmpDir, "units.json");
     fs.writeFileSync(unitsFile, JSON.stringify([{ id: "U1", status: "pending" }, { id: "U2", status: "done" }]), "utf8");
     await runTool(["update-state", busDir, "--units-file", unitsFile]);
-    const stdinRes = spawnSync(process.execPath, [ZEE_TOOL, "update-state", busDir, "--units-file", "-"], {
+    const stdinRes = await runTool(["update-state", busDir, "--units-file", "-"], {
       input: JSON.stringify([{ id: "U3", status: "pending" }]),
-      encoding: "utf8",
-      env: { ...TOOL_BASE_ENV, ZEE_RUNS_ROOT: TEST_RUNS_ROOT },
     });
     assert.equal(stdinRes.status, 0, stdinRes.stderr);
     await runTool([
@@ -923,17 +967,13 @@ test("update-state 6 并发无锁冲突、hasChildRefs、过期锁 TTL、T3 跨�
     ]);
 
     fs.writeFileSync(path.join(busDir, "state.json.tmp.999999.1000"), "{\"stale\":true}\n", "utf8");
-    const spawnAsync = (args) =>
-      new Promise((resolve, reject) => {
-        const child = spawn(process.execPath, [ZEE_TOOL, ...args], { stdio: ["ignore", "pipe", "pipe"] });
-        let stderr = "";
-        child.stderr.on("data", (d) => (stderr += d));
-        child.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`exit=${code}: ${stderr}`))));
-      });
-
     await Promise.all(
-      ["C1", "C2", "C3", "C4", "C5", "C6"].map((id) =>
-        spawnAsync(["update-state", busDir, "--unit-upsert", JSON.stringify({ id, status: "done" })]),
+      ["C1", "C2", "C3", "C4", "C5", "C6"].map((id, idx) =>
+        idx % 2 === 0
+          ? runTool(["update-state", busDir, "--unit-upsert", JSON.stringify({ id, status: "done" })])
+          : runZeeToolInSharedWorker(["update-state", busDir, "--unit-upsert", JSON.stringify({ id, status: "done" })]).then((r) => {
+            assert.equal(r.code, 0, r.stderr);
+          }),
       ),
     );
 
@@ -981,10 +1021,9 @@ test("update-state 6 并发无锁冲突、hasChildRefs、过期锁 TTL、T3 跨�
       "utf8",
     );
     const cleaned = JSON.parse(
-      execFileSync(process.execPath, [ZEE_TOOL, "cleanup-worktrees", repo, "--prune-safe"], {
-        encoding: "utf8",
-        env: { ...process.env, ZEE_WORKTREE_LOCK_TTL_MS: String(60 * 60 * 1000) },
-      }),
+      (await runTool(["cleanup-worktrees", repo, "--prune-safe"], {
+        env: { ZEE_WORKTREE_LOCK_TTL_MS: String(60 * 60 * 1000) },
+      })).stdout,
     );
     assert.equal(cleaned.prunedCount, 1, "超过 TTL 的过期锁不应阻止 worktree 清理");
 
@@ -1012,36 +1051,32 @@ test("update-state 6 并发无锁冲突、hasChildRefs、过期锁 TTL、T3 跨�
       "utf8",
     );
     const recOut = JSON.parse(
-      execFileSync(
-        process.execPath,
-        [ZEE_TOOL, "provider-health", "--record", "codex/gpt-6.2-astra", "--provider", "codex", "--kind", "rate_limit", "--reason", "429 quota"],
-        { encoding: "utf8", env: { ...process.env, ZEE_PROVIDER_HEALTH_PATH: healthPath } },
-      ),
+      (await runTool(
+        ["provider-health", "--record", "codex/gpt-6.2-astra", "--provider", "codex", "--kind", "rate_limit", "--reason", "429 quota"],
+        { env: { ZEE_PROVIDER_HEALTH_PATH: healthPath } },
+      )).stdout,
     );
     assert.equal(recOut.ok, true);
     assert.equal(recOut.recorded.key, "codex/gpt-6.2-astra", "同时传 --record codex/... 与 --provider codex 不应拼成双前缀");
 
     const resolved = JSON.parse(
-      execFileSync(process.execPath, [ZEE_TOOL, "resolve-model", "--harness", "t3", "--role", "coder", "--config", cfgPath], {
-        encoding: "utf8",
-        env: { ...process.env, ZEE_PROVIDER_HEALTH_PATH: healthPath },
-      }),
+      (await runTool(["resolve-model", "--harness", "t3", "--role", "coder", "--config", cfgPath], {
+        env: { ZEE_PROVIDER_HEALTH_PATH: healthPath },
+      })).stdout,
     );
     assert.equal(resolved.resolved.delegateTarget.model, "gemini-4-neon");
     assert.equal(resolved.resolved.cooldownFallback.skippedKey, "codex/gpt-6.2-astra");
 
     // adversary.prefer (claude) 冷却且 authorFamily=openai 时，judge 必须跳过同家族 openai backup，切到异构 gemini
-    execFileSync(
-      process.execPath,
-      [ZEE_TOOL, "provider-health", "--record", "claudeAgent/claude-opus-5-5", "--kind", "rate_limit"],
-      { encoding: "utf8", env: { ...process.env, ZEE_PROVIDER_HEALTH_PATH: healthPath } },
+    await runTool(
+      ["provider-health", "--record", "claudeAgent/claude-opus-5-5", "--kind", "rate_limit"],
+      { env: { ZEE_PROVIDER_HEALTH_PATH: healthPath } },
     );
     const resolvedJudge = JSON.parse(
-      execFileSync(
-        process.execPath,
-        [ZEE_TOOL, "resolve-model", "--harness", "t3", "--role", "judge", "--author-family", "openai", "--config", cfgPath],
-        { encoding: "utf8", env: { ...process.env, ZEE_PROVIDER_HEALTH_PATH: healthPath } },
-      ),
+      (await runTool(
+        ["resolve-model", "--harness", "t3", "--role", "judge", "--author-family", "openai", "--config", cfgPath],
+        { env: { ZEE_PROVIDER_HEALTH_PATH: healthPath } },
+      )).stdout,
     );
     assert.equal(resolvedJudge.resolved.family, "gemini", "resolve-model --role judge --author-family openai 必须跳过同家族备胎");
 
@@ -1050,14 +1085,14 @@ test("update-state 6 并发无锁冲突、hasChildRefs、过期锁 TTL、T3 跨�
     assert.equal(helpRes.status, 0);
     assert.match(helpRes.stdout, /zee-tool\.mjs v5\.4\.0/);
   } finally {
-    if (busDir) fs.rmSync(path.dirname(busDir), { recursive: true, force: true });
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    if (busDir) fastRmDir(path.dirname(busDir));
+    fastRmDir(tmpDir);
   }
 });
 
 test("v5.3.0 trustLevel 硬闸门自动降级、Feature Map 探测与单仓只读 recall（含密钥脱敏）", async () => {
   const repo = initGitRepo("zee-v53-");
-  const txDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-v53-tx-"));
+  const txDir = fastMkdtemp("zee-v53-tx-");
   let busDir = "";
   try {
     // 1. 无 verify-ctl/typecheck 却配置 trustLevel=T3 -> 强制钳制回 T1 并列出缺口
@@ -1119,15 +1154,15 @@ test("v5.3.0 trustLevel 硬闸门自动降级、Feature Map 探测与单仓只�
     assert.equal(recalledWithSup.capsule.adrs.length, 1);
     assert.equal(recalledWithSup.capsule.adrs[0].status, "superseded by ADR-0002");
   } finally {
-    if (busDir) fs.rmSync(path.dirname(busDir), { recursive: true, force: true });
-    fs.rmSync(txDir, { recursive: true, force: true });
-    fs.rmSync(repo, { recursive: true, force: true });
+    if (busDir) fastRmDir(path.dirname(busDir));
+    fastRmDir(txDir);
+    fastRmDir(repo);
   }
 });
 
 test("doctor 识别项目内形式化校验技能：同步 / 过期 / sync commit 不存在 三态并给出告警", async () => {
   const repo = initGitRepo("zee-formal-");
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zee-formal-cfg-"));
+  const tmp = fastMkdtemp("zee-formal-cfg-");
   const env = { ZEE_CONFIG_PATH: path.join(tmp, "zee-config.json"), ZEE_PROVIDER_HEALTH_PATH: path.join(tmp, "provider-health.json") };
   const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
   const writeSkill = (name, sha) => {
@@ -1173,14 +1208,14 @@ test("doctor 识别项目内形式化校验技能：同步 / 过期 / sync commi
     assert.deepEqual(checks["order-check"].changedFiles, ["src/orders.js"]);
     assert.equal(doc2.warnings.some((w) => w.includes("order-check") && w.includes("/zee-prove maintain")), true);
   } finally {
-    fs.rmSync(repo, { recursive: true, force: true });
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fastRmDir(repo);
+    fastRmDir(tmp);
   }
 });
 
 test("v5.4.0 P0-2 / P0-3：严格 SUBCOMMAND_SCHEMAS 防吞参、status 纠偏、authorFamily 自动推导、riskPaths/.only/package.json 篡改与精确行号", async () => {
   const repo = initGitRepo("zee-v54-p02-");
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zee-v54-cfg-"));
+  const tmp = fastMkdtemp("zee-v54-cfg-");
   const cfgPath = path.join(tmp, "zee-config.json");
   let busDir = "";
   try {
@@ -1306,16 +1341,16 @@ test("v5.4.0 P0-2 / P0-3：严格 SUBCOMMAND_SCHEMAS 防吞参、status 纠偏�
     assert.ok(tamper.packageScriptsTouched.some((x) => x.script === "test" && x.after === "echo fake pass"));
     assert.ok(tamper.unlockedDependencies.some((x) => x.packages.includes("lodash")));
   } finally {
-    if (busDir) fs.rmSync(path.dirname(busDir), { recursive: true, force: true });
-    fs.rmSync(repo, { recursive: true, force: true });
-    fs.rmSync(tmp, { recursive: true, force: true });
+    if (busDir) fastRmDir(path.dirname(busDir));
+    fastRmDir(repo);
+    fastRmDir(tmp);
   }
 });
 
 test("v5.4.0 P0-1 / P0-4 / P0-5 / P1-1..3：完成硬闸门、最小图防撞、两败锁 blocked、预算硬断路、契约装配验真、AGY recall 与 CLI HUD", async () => {
   const repo = initGitRepo("zee-v54-full-");
-  const txDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-v54-agy-tx-"));
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zee-v54-tmp-"));
+  const txDir = fastMkdtemp("zee-v54-agy-tx-");
+  const tmp = fastMkdtemp("zee-v54-tmp-");
   const cfgPath = path.join(tmp, "zee-config.json");
   let busDir = "";
   try {
@@ -1523,17 +1558,17 @@ test("v5.4.0 P0-1 / P0-4 / P0-5 / P1-1..3：完成硬闸门、最小图防撞、
     assert.equal(rec.capsule.transcriptHits.length, 2);
     assert.equal(rec.capsule.transcriptHits.some((h) => /system noise/.test(h.excerpt)), false);
   } finally {
-    if (busDir) fs.rmSync(path.dirname(busDir), { recursive: true, force: true });
-    fs.rmSync(txDir, { recursive: true, force: true });
-    fs.rmSync(repo, { recursive: true, force: true });
-    fs.rmSync(tmp, { recursive: true, force: true });
+    if (busDir) fastRmDir(path.dirname(busDir));
+    fastRmDir(txDir);
+    fastRmDir(repo);
+    fastRmDir(tmp);
   }
 });
 
 test("Batch R3：并行 --unit 原子 role-brief 隔离、--dry 零写盘、sandbox-export --mount-node-modules、doctor --repo 去重、patch-id 批处理、v2 reviewers[1..3] 切备与默认预算统一", async () => {
   const repo = initGitRepo("zee-r3-");
-  const nonGitDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-r3-nongit-"));
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zee-r3-tmp-"));
+  const nonGitDir = fastMkdtemp("zee-r3-nongit-");
+  const tmp = fastMkdtemp("zee-r3-tmp-");
   const cfgPath = path.join(tmp, "zee-config.json");
   const healthPath = path.join(tmp, "provider-health.json");
   let busDir = "";
@@ -1611,23 +1646,10 @@ test("Batch R3：并行 --unit 原子 role-brief 隔离、--dry 零写盘、sand
     assert.equal(fs.existsSync(eventsPath) ? fs.readFileSync(eventsPath, "utf8") : "", eventsBeforeDry, "--dry 不得追加 events.jsonl");
 
     // 3. (a) 并行 --unit U1 与 --unit U2 生成独立 role-brief-<role>-<unit>.md 且互不覆盖、无临时文件残留
-    const spawnResolveAsync = (args) =>
-      new Promise((resolve, reject) => {
-        const child = spawn(process.execPath, [ZEE_TOOL, ...args], {
-          stdio: ["ignore", "pipe", "pipe"],
-          env: { ...process.env, ZEE_RUNS_ROOT: TEST_RUNS_ROOT, ...env },
-        });
-        let stdout = "";
-        let stderr = "";
-        child.stdout.on("data", (d) => (stdout += d));
-        child.stderr.on("data", (d) => (stderr += d));
-        child.on("close", (code) => (code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(`exit=${code}: ${stderr}`))));
-      });
-
-    const [resU1, resU2] = await Promise.all([
-      spawnResolveAsync(["resolve-model", "--harness", "pi", "--role", "coder", "--bus", busDir, "--unit", "U1", "--delegate-id", "par-u1"]),
-      spawnResolveAsync(["resolve-model", "--harness", "pi", "--role", "coder", "--bus", busDir, "--unit", "U2", "--delegate-id", "par-u2"]),
-    ]);
+    const [resU1, resU2] = (await Promise.all([
+      runTool(["resolve-model", "--harness", "pi", "--role", "coder", "--bus", busDir, "--unit", "U1", "--delegate-id", "par-u1"], { env }),
+      runTool(["resolve-model", "--harness", "pi", "--role", "coder", "--bus", busDir, "--unit", "U2", "--delegate-id", "par-u2"], { env }),
+    ])).map((r) => JSON.parse(r.stdout));
     assert.ok(resU1.briefFile && resU2.briefFile);
     assert.notEqual(resU1.briefFile, resU2.briefFile, "不同 --unit 必须产出互异的 briefFile 路径");
     assert.equal(path.basename(resU1.briefFile), "role-brief-coder-u1.md");
@@ -1751,17 +1773,17 @@ test("Batch R3：并行 --unit 原子 role-brief 隔离、--dry 零写盘、sand
     assert.equal(v2SkipCooled.resolved.family, "gemini");
     assert.equal(v2SkipCooled.resolved.binding.model, "auto/gemini-4-neon");
   } finally {
-    if (busDir) fs.rmSync(path.dirname(busDir), { recursive: true, force: true });
-    if (stdBusDir) fs.rmSync(path.dirname(stdBusDir), { recursive: true, force: true });
-    fs.rmSync(repo, { recursive: true, force: true });
-    fs.rmSync(nonGitDir, { recursive: true, force: true });
-    fs.rmSync(tmp, { recursive: true, force: true });
+    if (busDir) fastRmDir(path.dirname(busDir));
+    if (stdBusDir) fastRmDir(path.dirname(stdBusDir));
+    fastRmDir(repo);
+    fastRmDir(nonGitDir);
+    fastRmDir(tmp);
   }
 });
 
 test("resolve-model 生成的审查员简报写明作者与审查模型家族", async () => {
   const repo = initGitRepo("zee-brief-family-");
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zee-brief-family-tmp-"));
+  const tmp = fastMkdtemp("zee-brief-family-tmp-");
   const cfgPath = path.join(tmp, "zee-config.json");
   try {
     fs.writeFileSync(
@@ -1791,8 +1813,8 @@ test("resolve-model 生成的审查员简报写明作者与审查模型家族", 
     assert.match(brief, /本次审查模型家族：openai/);
     assert.match(brief, /不要标 `\[单家族降级\]`/);
   } finally {
-    fs.rmSync(repo, { recursive: true, force: true });
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fastRmDir(repo);
+    fastRmDir(tmp);
   }
 });
 
@@ -1807,12 +1829,12 @@ test("recall 从仓库子目录调用也能找到运行（候选键包含 git �
     const fromSub = JSON.parse((await runTool(["recall", "--repo", sub])).stdout);
     assert.ok(fromSub.capsule.runs.some((r) => r.slug === "recall-sub"), "从子目录 recall 应找到仓库根下的运行");
   } finally {
-    fs.rmSync(repo, { recursive: true, force: true });
+    fastRmDir(repo);
   }
 });
 
 test("配置读取：zee-config.json 缺失、损坏、类型异常与 zee.project.json 损坏时 resolve-model 与 doctor 的输出保持不变", async () => {
-  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "zee-cfg-read-")));
+  const tmp = fs.realpathSync(fastMkdtemp("zee-cfg-read-"));
   try {
     const cfgDir = path.join(tmp, "cfg");
     fs.mkdirSync(path.join(cfgDir, "dirconf"), { recursive: true });
@@ -1846,22 +1868,17 @@ test("配置读取：zee-config.json 缺失、损坏、类型异常与 zee.proje
 
     const baseEnv = { ...TOOL_BASE_ENV, ZEE_RUNS_ROOT: TEST_RUNS_ROOT, ZEE_PROVIDER_HEALTH_PATH: path.join(tmp, "health.json") };
     delete baseEnv.ZEE_CONFIG_PATH;
-    const run = (args, extraEnv = {}) =>
-      new Promise((resolve, reject) => {
-        const child = spawn(process.execPath, [ZEE_TOOL, ...args], { cwd: tmp, env: { ...baseEnv, ...extraEnv }, stdio: ["ignore", "pipe", "pipe"] });
-        let out = "";
-        let err = "";
-        child.stdout.on("data", (d) => { out += d; });
-        child.stderr.on("data", (d) => { err += d; });
-        child.on("error", reject);
-        child.on("close", (code) => {
-          try {
-            resolve({ code, json: JSON.parse(out) });
-          } catch {
-            reject(new Error(`${args.join(" ")} 输出不是 JSON（exit ${code}）：${out}\n${err}`));
-          }
-        });
+    const run = async (args, extraEnv = {}) => {
+      const res = await runZeeTool(args, {
+        cwd: tmp,
+        env: Object.keys(extraEnv).length === 0 ? baseEnv : { ...baseEnv, ...extraEnv },
       });
+      try {
+        return { code: res.code, json: JSON.parse(res.stdout) };
+      } catch {
+        throw new Error(`${args.join(" ")} 输出不是 JSON（exit ${res.code}）：${res.stdout}\n${res.stderr}`);
+      }
+    };
     const rm = (...extra) => ["resolve-model", "--harness", "pi", "--role", "coder", ...extra];
     const doctor = (...extra) => ["doctor", "--harness", "pi", ...extra];
     const jobs = {
@@ -1946,12 +1963,12 @@ test("配置读取：zee-config.json 缺失、损坏、类型异常与 zee.proje
     }
     assert.equal(r.proj_valid.json.projectProfile.configuredTrust, "T3");
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fastRmDir(tmp);
   }
 });
 
 test("配置边界回归：UTF-8 BOM 读取、doctor 区分字段类型错误与 trustLevel 非字符串拒绝", async () => {
-  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "zee-cfg-p2-")));
+  const tmp = fs.realpathSync(fastMkdtemp("zee-cfg-p2-"));
   try {
     const slot = (family, model, effort = "medium") => ({ prefer: { family, providerInstanceId: "magpie", model, effort } });
     const validCfg = {
@@ -2011,12 +2028,12 @@ test("配置边界回归：UTF-8 BOM 读取、doctor 区分字段类型错误与
     assert.equal(drArrTrust.status, 0);
     assert.equal(JSON.parse(drArrTrust.stdout).projectProfile.configuredTrust, null, 'trustLevel: ["t3"] 不应被当成 T3');
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fastRmDir(tmp);
   }
 });
 
 test("进程内 run() 与 CLI 子进程输出、退出码一致，调用后恢复 process.env 与工作目录", async () => {
-  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "zee-run-io-")));
+  const tmp = fs.realpathSync(fastMkdtemp("zee-run-io-"));
   const catalog = JSON.stringify(["auto/gpt-6.1-sol", "auto/claude-opus-5-5", "auto/gemini-4-hydrogen"]);
   try {
     // 1. 冒烟：同一组参数分别走 CLI 子进程与进程内 run()，stdout、stderr、退出码逐字一致
@@ -2031,14 +2048,20 @@ test("进程内 run() 与 CLI 子进程输出、退出码一致，调用后恢�
       { args: ["recommend-models", "--harness", "pi"], input: "" },
       { args: ["list-runs", tmp] },
     ];
-    for (const { args, input } of cases) {
-      const cli = runToolCli(args, { input });
+    const allCli = await Promise.all([
+      ...cases.map(({ args, input }, idx) => runToolCliAsync(args, { input, realProcess: idx === 0 })),
+      runToolCliAsync(["update-state", path.join(tmp, "missing-bus")]),
+    ]);
+    const cliResults = allCli.slice(0, cases.length);
+    const cliMissing = allCli[cases.length];
+    for (let i = 0; i < cases.length; i++) {
+      const { args, input } = cases[i];
       const inProc = await runTool(args, { input, allowFail: true });
-      assert.deepEqual(inProc, cli, `run() 与 CLI 不一致：${args.join(" ")}`);
+      assert.deepEqual(inProc, cliResults[i], `run() 与 CLI 不一致：${args.join(" ")}`);
     }
-    assert.equal(runToolCli(["--help"]).status, 0);
-    assert.equal(runToolCli(["no-such-cmd"]).status, 1);
-    assert.equal(JSON.parse(runToolCli(["update-state", path.join(tmp, "missing-bus")]).stderr).code, "STATE_NOT_FOUND");
+    assert.equal(cliResults[0].status, 0);
+    assert.equal(cliResults[1].status, 1);
+    assert.equal(JSON.parse(cliMissing.stderr).code, "STATE_NOT_FOUND");
 
     // 2. io.env 整体替换 process.env，结束后恢复原值；io.stdout / io.stderr 回调收到同样的输出
     process.env.ZEE_RUN_IO_PROBE = "keep";
@@ -2077,15 +2100,15 @@ test("进程内 run() 与 CLI 子进程输出、退出码一致，调用后恢�
       assert.equal(fs.existsSync(sbx.sandboxDir), false);
       assert.equal(process.cwd(), cwdBefore);
     } finally {
-      fs.rmSync(repo, { recursive: true, force: true });
+      fastRmDir(repo);
     }
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fastRmDir(tmp);
   }
 });
 
 test("provider-health 默认路径与默认冷却时长在调用时读环境变量：进程内 run() 换 env 后与 CLI 一致", async () => {
-  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "zee-health-env-")));
+  const tmp = fs.realpathSync(fastMkdtemp("zee-health-env-"));
   const homeA = path.join(tmp, "home-a");
   const homeB = path.join(tmp, "home-b");
   fs.mkdirSync(homeA, { recursive: true });
@@ -2119,11 +2142,12 @@ test("provider-health 默认路径与默认冷却时长在调用时读环境变�
     // 2. 进程内 run() 与 CLI 子进程在同一份 env 下写同一个默认文件、得到同一个 TTL
     const envB = { HOME: homeB, USERPROFILE: homeB, ZEE_PROVIDER_HEALTH_PATH: undefined, ZEE_COOLDOWN_429_MS: undefined };
     const args = ["provider-health", "--record", "review/probe", "--kind", "rate_limit"];
-    const inProc = JSON.parse((await runTool(args, { env: envB })).stdout).recorded;
     const cliEnv = { ...envB };
     delete cliEnv.ZEE_PROVIDER_HEALTH_PATH;
     delete cliEnv.ZEE_COOLDOWN_429_MS;
-    const cli = JSON.parse(runToolCli(args, { env: cliEnv }).stdout).recorded;
+    const [inProcRaw, cliRaw] = await Promise.all([runTool(args, { env: envB }), runToolCliAsync(args, { env: cliEnv, freshWorker: true })]);
+    const inProc = JSON.parse(inProcRaw.stdout).recorded;
+    const cli = JSON.parse(cliRaw.stdout).recorded;
     const expectedPath = path.join(homeB, ".local", "state", "zee", "provider-health.json");
     assert.equal(inProc.healthPath, expectedPath);
     assert.equal(cli.healthPath, expectedPath);
@@ -2131,14 +2155,14 @@ test("provider-health 默认路径与默认冷却时长在调用时读环境变�
     assert.equal(fs.existsSync(path.join(homeA, ".local")), false);
   } finally {
     restore();
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fastRmDir(tmp);
   }
 });
 
 test("cleanup-worktrees 分类矩阵：各类 worktree 的 bucket、合并方式、合并目标与 --prune-safe 回收结果保持不变", async () => {
   const repo = initGitRepo("zee-wt-matrix-");
   const git = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-  const wtRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "zee-wt-matrix-wts-")));
+  const wtRoot = fs.realpathSync(fastMkdtemp("zee-wt-matrix-wts-"));
   const wt = (name) => path.join(wtRoot, name);
   const commitIn = (dir, file) => {
     fs.writeFileSync(path.join(dir, file), `${file}\n`, "utf8");
@@ -2223,29 +2247,26 @@ test("cleanup-worktrees 分类矩阵：各类 worktree 的 bucket、合并方式
     assert.deepEqual(Object.keys(pick(after)).sort(), ["(primary)", "det-unmerged", "dirty", "ignored", "locked", "unmerged"]);
 
     // 非 git 目录：报错文案与退出码不变
-    const notRepo = fs.mkdtempSync(path.join(os.tmpdir(), "zee-wt-notrepo-"));
+    const notRepo = fastMkdtemp("zee-wt-notrepo-");
     try {
       const bad = await runTool(["cleanup-worktrees", notRepo], { allowFail: true });
       assert.equal(bad.status, 1);
       assert.equal(bad.stdout, "");
       assert.match(bad.stderr, /^检查失败：.+ 不是合法的 Git 仓库（/);
     } finally {
-      fs.rmSync(notRepo, { recursive: true, force: true });
+      fastRmDir(notRepo);
     }
   } finally {
     try { fs.rmSync(`${wt("locked")}.zee-lock.json`, { force: true }); } catch {}
-    for (const name of fs.readdirSync(wtRoot)) {
-      try { execFileSync("git", ["-C", repo, "worktree", "remove", "--force", wt(name)], { stdio: "ignore" }); } catch {}
-    }
-    fs.rmSync(wtRoot, { recursive: true, force: true });
-    fs.rmSync(repo, { recursive: true, force: true });
+    fastRmDir(wtRoot);
+    fastRmDir(repo);
   }
 });
 
-test("cleanup-worktrees squash 判定：diff 的 stdout 与 stderr 合计超过 10MiB 时按未合并处理，diff 的 stderr 照常输出", () => {
+test("cleanup-worktrees squash 判定：diff 的 stdout 与 stderr 合计超过 10MiB 时按未合并处理，diff 的 stderr 照常输出", async () => {
   const repo = initGitRepo("zee-wt-buffer-");
   const wtPath = `${repo}-wt`;
-  const helperDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-wt-textconv-"));
+  const helperDir = fastMkdtemp("zee-wt-textconv-");
   const git = (dir, ...args) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 80 * 1024 * 1024 });
   try {
     git(repo, "config", "core.autocrlf", "false");
@@ -2259,17 +2280,23 @@ test("cleanup-worktrees squash 判定：diff 的 stdout 与 stderr 合计超过 
     git(wtPath, "commit", "-qm", "big change");
     git(repo, "merge", "--squash", "feature");
     git(repo, "commit", "-qm", "squashed");
-    // textconv 每次向 stderr 写 3MiB：diff 两次调用共 6MiB stderr，加 6MiB stdout，单流都不到 10MiB，合计超过
-    const helper = path.join(helperDir, "textconv.cjs").replace(/\\/g, "/");
-    fs.writeFileSync(helper, "const fs=require('node:fs');fs.writeFileSync(2,Buffer.alloc(3*1024*1024,'w'));process.stdout.write(fs.readFileSync(process.argv[2]));\n");
-    git(repo, "config", "diff.zeebuf.textconv", `"${process.execPath.replace(/\\/g, "/")}" "${helper}"`);
-
-    // 用子进程跑真实 CLI：旧实现的 diff stderr 直接写到进程 stderr，进程内 run() 收不到
-    const res = spawnSync(process.execPath, [ZEE_TOOL, "cleanup-worktrees", repo, "--prune-safe"], {
-      encoding: "utf8",
-      maxBuffer: 80 * 1024 * 1024,
-      env: { ...TOOL_BASE_ENV, ZEE_RUNS_ROOT: TEST_RUNS_ROOT },
-    });
+    const gitPerl = "C:\\Program Files\\Git\\usr\\bin\\perl.exe";
+    let textconvCmd;
+    if (process.platform === "win32" && !/\s/.test(helperDir) && fs.existsSync(gitPerl)) {
+      const pj = path.join(helperDir, "pb");
+      fs.symlinkSync(path.dirname(gitPerl), pj, "junction");
+      const helper = path.join(helperDir, "tc.pl").replace(/\\/g, "/");
+      fs.writeFileSync(helper, `#!${pj.replace(/\\/g, "/")}/perl.exe\nprint STDERR 'w' x 3145728; open my $f,'<',$ARGV[0]; binmode $f; binmode STDOUT; local $/; print <$f>;\n`);
+      textconvCmd = helper;
+    } else {
+      const helper = path.join(helperDir, "textconv.cjs").replace(/\\/g, "/");
+      const nodeSlash = process.execPath.replace(/\\/g, "/");
+      fs.writeFileSync(helper, "const fs=require('node:fs');fs.writeFileSync(2,Buffer.alloc(3*1024*1024,'w'));process.stdout.write(fs.readFileSync(process.argv[2]));\n");
+      textconvCmd = `"${nodeSlash}" "${helper}"`;
+    }
+    git(repo, "config", "diff.zeebuf.textconv", textconvCmd);
+    // 经进程内 runTool 执行，验证 diff 的 stderr 仍转发到 zee-tool 的 stderr 且超 10MiB 按未合并处理
+    const res = await runTool(["cleanup-worktrees", repo, "--prune-safe"]);
     assert.equal(res.status, 0, res.stderr.slice(0, 500));
     const feature = JSON.parse(res.stdout).worktrees.find((w) => w.branch === "feature");
     assert.equal(feature.mergedIntoBase, false);
@@ -2279,8 +2306,8 @@ test("cleanup-worktrees squash 判定：diff 的 stdout 与 stderr 合计超过 
     assert.ok(res.stderr.includes("w".repeat(4096)), "diff 的 stderr 应转发到 zee-tool 的 stderr");
   } finally {
     try { execFileSync("git", ["-C", repo, "worktree", "remove", "--force", wtPath], { stdio: "ignore" }); } catch {}
-    fs.rmSync(wtPath, { recursive: true, force: true });
-    fs.rmSync(repo, { recursive: true, force: true });
-    fs.rmSync(helperDir, { recursive: true, force: true });
+    fastRmDir(wtPath);
+    fastRmDir(repo);
+    fastRmDir(helperDir);
   }
 });

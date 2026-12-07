@@ -1,39 +1,30 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { evaluateAgyHook } from "../scripts/agy-guard.mjs";
 import { repoKeyFor } from "../skills/zee/scripts/lib/repo-utils.mjs";
+import { run as runZeeToolInProc } from "../skills/zee/scripts/zee-tool.mjs";
+import { createShardedTestRegistrar, fastGitExec as execFileSync, fastMkdtemp, fastRmDir, withTempEnv } from "./helpers/fast-test-utils.mjs";
 
-const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const AGY_GUARD = path.join(REPO_ROOT, "scripts", "agy-guard.mjs");
-const ZEE_TOOL = path.join(REPO_ROOT, "skills", "zee", "scripts", "zee-tool.mjs");
+const test = createShardedTestRegistrar(import.meta.url, { workers: 0 });
 
 function makeTempRunsRoot() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "zee-agy-runs-"));
+  return fastMkdtemp("zee-agy-runs-");
 }
 
 function runHook(payload, { env = {} } = {}) {
-  const res = spawnSync(process.execPath, [AGY_GUARD], {
-    input: JSON.stringify(payload),
-    encoding: "utf8",
-    env: { ...process.env, ...env },
-  });
-  assert.equal(res.status, 0, `agy-guard 非法退出: ${res.stderr}`);
-  return JSON.parse(res.stdout.trim() || "{}");
+  return withTempEnv(env, () => evaluateAgyHook(payload));
 }
 
-function runZeeTool(args, { env = {} } = {}) {
-  return execFileSync(process.execPath, [ZEE_TOOL, ...args], {
-    encoding: "utf8",
-    env: { ...process.env, ...env },
-  });
+async function runZeeTool(args, { env = {} } = {}) {
+  const res = await withTempEnv(env, () => runZeeToolInProc(args));
+  assert.equal(res.code, 0, `zee-tool 失败: ${res.stderr || res.stdout}`);
+  return res.stdout;
 }
 
 test("PreToolUse 安全命令返回空对象 {}，非 run_command 与未知事件直接透传", () => {
-  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "zee-agy-safe-"));
+  const repo = fastMkdtemp("zee-agy-safe-");
   try {
     assert.deepEqual(
       runHook({ hookEventName: "PreToolUse", cwd: repo, toolCall: { name: "read_file", args: { Path: "a.txt" } } }),
@@ -49,12 +40,12 @@ test("PreToolUse 安全命令返回空对象 {}，非 run_command 与未知事�
       {},
     );
   } finally {
-    fs.rmSync(repo, { recursive: true, force: true });
+    fastRmDir(repo);
   }
 });
 
 test("PreToolUse 拦截破坏性命令（交互态 force_ask，无头/过夜态 deny）与 denyCommands", () => {
-  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "zee-agy-guard-"));
+  const repo = fastMkdtemp("zee-agy-guard-");
   const runsRoot = makeTempRunsRoot();
   try {
     fs.mkdirSync(path.join(repo, ".agents"), { recursive: true });
@@ -90,23 +81,23 @@ test("PreToolUse 拦截破坏性命令（交互态 force_ask，无头/过夜态 
     );
     assert.equal(headlessRes.decision, "deny");
   } finally {
-    fs.rmSync(runsRoot, { recursive: true, force: true });
-    fs.rmSync(repo, { recursive: true, force: true });
+    fastRmDir(runsRoot);
+    fastRmDir(repo);
   }
 });
 
-test("Stop Hook 在 night running 且完全空闲时阻止静默断尾，非同会话或完成后放行", () => {
-  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "zee-agy-stop-"));
+test("Stop Hook 在 night running 且完全空闲时阻止静默断尾，非同会话或完成后放行", async () => {
+  const repo = fastMkdtemp("zee-agy-stop-");
   const runsRoot = makeTempRunsRoot();
   const isoEnv = { ZEE_RUNS_ROOT: runsRoot };
   const cid = `cid-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   let busDir = "";
   try {
     const init = JSON.parse(
-      runZeeTool(["init-run", repo, "night-eval", "--mode", "night", "--conversation-id", cid], { env: isoEnv }),
+      await runZeeTool(["init-run", repo, "night-eval", "--mode", "night", "--conversation-id", cid], { env: isoEnv }),
     );
     busDir = init.busDir;
-    runZeeTool(["update-state", busDir, "--status", "running", "--mode", "night"], { env: isoEnv });
+    await runZeeTool(["update-state", busDir, "--status", "running", "--mode", "night"], { env: isoEnv });
 
     const blocked = runHook(
       {
@@ -136,7 +127,7 @@ test("Stop Hook 在 night running 且完全空闲时阻止静默断尾，非同�
       {},
     );
 
-    runZeeTool(["update-state", busDir, "--status", "completed"], { env: isoEnv });
+    await runZeeTool(["update-state", busDir, "--status", "completed"], { env: isoEnv });
     assert.deepEqual(
       runHook(
         {
@@ -171,13 +162,13 @@ test("Stop Hook 在 night running 且完全空闲时阻止静默断尾，非同�
       {},
     );
   } finally {
-    fs.rmSync(runsRoot, { recursive: true, force: true });
-    fs.rmSync(repo, { recursive: true, force: true });
+    fastRmDir(runsRoot);
+    fastRmDir(repo);
   }
 });
 
-test("v5.2.0 Stop Hook 四大边界：严防 null 跨会话劫持、多轮续命与无进展止损、子目录溯源与不被 completed 遮蔽", () => {
-  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "zee-agy-stop-v52-"));
+test("v5.2.0 Stop Hook 四大边界：严防 null 跨会话劫持、多轮续命与无进展止损、子目录溯源与不被 completed 遮蔽", async () => {
+  const repo = fastMkdtemp("zee-agy-stop-v52-");
   const runsRoot = makeTempRunsRoot();
   const isoEnv = { ZEE_RUNS_ROOT: runsRoot };
   const subDir = path.join(repo, "packages", "web");
@@ -187,9 +178,9 @@ test("v5.2.0 Stop Hook 四大边界：严防 null 跨会话劫持、多轮续命
   try {
     // 1. conversationId=null 的夜跑记录，绝不能跨会话劫持带 conversationId 的无关窗口
     const noCid = JSON.parse(
-      runZeeTool(["init-run", repo, "night-no-cid", "--mode", "night", "--conversation-id", "none"], { env: isoEnv }),
+      await runZeeTool(["init-run", repo, "night-no-cid", "--mode", "night", "--conversation-id", "none"], { env: isoEnv }),
     );
-    runZeeTool(["update-state", noCid.busDir, "--status", "running", "--mode", "night"], { env: isoEnv });
+    await runZeeTool(["update-state", noCid.busDir, "--status", "running", "--mode", "night"], { env: isoEnv });
 
     assert.deepEqual(
       runHook(
@@ -209,16 +200,16 @@ test("v5.2.0 Stop Hook 四大边界：严防 null 跨会话劫持、多轮续命
 
     // 2. 子目录 cwd 溯源仓根 + 存在更新的 completed 总线不遮蔽活跃 running 总线
     const activeRun = JSON.parse(
-      runZeeTool(["init-run", repo, "night-active", "--mode", "night", "--conversation-id", cid], { env: isoEnv }),
+      await runZeeTool(["init-run", repo, "night-active", "--mode", "night", "--conversation-id", cid], { env: isoEnv }),
     );
-    runZeeTool(
+    await runZeeTool(
       ["update-state", activeRun.busDir, "--status", "running", "--mode", "night", "--unit-upsert", JSON.stringify({ id: "U1", status: "pending" })],
       { env: isoEnv },
     );
     const doneRun = JSON.parse(
-      runZeeTool(["init-run", repo, "night-newer-done", "--mode", "night", "--conversation-id", cid], { env: isoEnv }),
+      await runZeeTool(["init-run", repo, "night-newer-done", "--mode", "night", "--conversation-id", cid], { env: isoEnv }),
     );
-    runZeeTool(["update-state", doneRun.busDir, "--status", "completed", "--mode", "night"], { env: isoEnv });
+    await runZeeTool(["update-state", doneRun.busDir, "--status", "completed", "--mode", "night"], { env: isoEnv });
 
     // continuationActive=true 且位于子目录 packages/web，依然正确续命并提示待完成单元 U1
     const cont1 = runHook(
@@ -239,7 +230,7 @@ test("v5.2.0 Stop Hook 四大边界：严防 null 跨会话劫持、多轮续命
     assert.match(cont1.reason, /U1/);
 
     // 3. 连续无进展熔断（外部副作用指纹）：即使空刷 update-state 改变 updatedAt，无真实副作用变化连续 2 次也必须放行止损
-    runZeeTool(["update-state", activeRun.busDir, "--status", "running"], { env: isoEnv });
+    await runZeeTool(["update-state", activeRun.busDir, "--status", "running"], { env: isoEnv });
     const cont2 = runHook(
       {
         hookEventName: "Stop",
@@ -253,7 +244,7 @@ test("v5.2.0 Stop Hook 四大边界：严防 null 跨会话劫持、多轮续命
       { env: isoEnv },
     );
     assert.equal(cont2.decision, "continue");
-    runZeeTool(["update-state", activeRun.busDir, "--status", "running"], { env: isoEnv });
+    await runZeeTool(["update-state", activeRun.busDir, "--status", "running"], { env: isoEnv });
     const stagnantStop = runHook(
       {
         hookEventName: "Stop",
@@ -269,7 +260,7 @@ test("v5.2.0 Stop Hook 四大边界：严防 null 跨会话劫持、多轮续命
     assert.deepEqual(stagnantStop, {}, "空刷 updatedAt 但无外部副作用推进连续 2 次唤醒必须放行止损");
 
     // 4. 发生真实副作用（写入决策行）后重置停滞计数，恢复续命
-    runZeeTool(
+    await runZeeTool(
       ["log-decision", activeRun.busDir, "--unit", "U1", "--phase", "exec", "--decision", "progress", "--why", "real", "--result", "pass"],
       { env: isoEnv },
     );
@@ -288,7 +279,7 @@ test("v5.2.0 Stop Hook 四大边界：严防 null 跨会话劫持、多轮续命
     assert.equal(resumed.decision, "continue", "真实副作用产出后应重置停滞计数并继续守夜");
 
     // 超过最大续命次数直接放行
-    runZeeTool(["update-state", activeRun.busDir, "--status", "running"], { env: isoEnv });
+    await runZeeTool(["update-state", activeRun.busDir, "--status", "running"], { env: isoEnv });
     assert.deepEqual(
       runHook(
         {
@@ -305,13 +296,13 @@ test("v5.2.0 Stop Hook 四大边界：严防 null 跨会话劫持、多轮续命
       {},
     );
   } finally {
-    fs.rmSync(runsRoot, { recursive: true, force: true });
-    fs.rmSync(repo, { recursive: true, force: true });
+    fastRmDir(runsRoot);
+    fastRmDir(repo);
   }
 });
 
-test("v5.4.0 Stop Hook：ANTIGRAVITY_CONVERSATION_ID 自动绑定、纯日志单次豁免、上限/全阻塞转 handoff 与 planned/门禁单次收口提醒", () => {
-  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "zee-agy-v54-"));
+test("v5.4.0 Stop Hook：ANTIGRAVITY_CONVERSATION_ID 自动绑定、纯日志单次豁免、上限/全阻塞转 handoff 与 planned/门禁单次收口提醒", async () => {
+  const repo = fastMkdtemp("zee-agy-v54-");
   const runsRoot = makeTempRunsRoot();
   const isoEnv = { ZEE_RUNS_ROOT: runsRoot };
   execFileSync("git", ["init", "-q"], { cwd: repo });
@@ -332,13 +323,13 @@ test("v5.4.0 Stop Hook：ANTIGRAVITY_CONVERSATION_ID 自动绑定、纯日志单
   try {
     // 1. 未显式传 --conversation-id 时，优先按 ANTIGRAVITY_CONVERSATION_ID（高于 T3CODE_THREAD_ID）自动绑定并唤醒 Stop
     const initNight = JSON.parse(
-      runZeeTool(["init-run", repo, "night-auto-cid", "--mode", "night"], {
+      await runZeeTool(["init-run", repo, "night-auto-cid", "--mode", "night"], {
         env: { ...isoEnv, ANTIGRAVITY_CONVERSATION_ID: autoCid, T3CODE_THREAD_ID: "t3-other-thread" },
       }),
     );
     assert.equal(initNight.conversationId, autoCid);
 
-    runZeeTool(
+    await runZeeTool(
       ["update-state", initNight.busDir, "--status", "running", "--unit-upsert", JSON.stringify({ id: "U1", status: "pending" })],
       { env: { ...isoEnv, ANTIGRAVITY_CONVERSATION_ID: autoCid } },
     );
@@ -393,9 +384,9 @@ test("v5.4.0 Stop Hook：ANTIGRAVITY_CONVERSATION_ID 自动绑定、纯日志单
     // 3. planned 只读态出现越权脏文件时单次提醒（!continuationActive），同一脏集第二次不再死循环
     const planCid = `agy-plan-${Date.now()}`;
     const planInit = JSON.parse(
-      runZeeTool(["init-run", repo, "plan-guard", "--conversation-id", planCid], { env: isoEnv }),
+      await runZeeTool(["init-run", repo, "plan-guard", "--conversation-id", planCid], { env: isoEnv }),
     );
-    runZeeTool(["update-state", planInit.busDir, "--status", "planned"], { env: isoEnv });
+    await runZeeTool(["update-state", planInit.busDir, "--status", "planned"], { env: isoEnv });
     fs.writeFileSync(path.join(repo, "src", "illegal-in-plan.js"), "export const bad = true;\n", "utf8");
 
     const planWarn1 = runHook(
@@ -427,7 +418,7 @@ test("v5.4.0 Stop Hook：ANTIGRAVITY_CONVERSATION_ID 自动绑定、纯日志单
     fs.rmSync(path.join(repo, "src", "illegal-in-plan.js"), { force: true });
 
     // 4. running/completed 收口时检出未会签 riskPaths 或测试聚焦标记单次提醒
-    runZeeTool(["update-state", planInit.busDir, "--status", "running"], { env: isoEnv });
+    await runZeeTool(["update-state", planInit.busDir, "--status", "running"], { env: isoEnv });
     fs.writeFileSync(path.join(repo, "src", "core-risk.js"), "export const v = 2;\n", "utf8");
     const riskWarn = runHook(
       {
@@ -443,13 +434,13 @@ test("v5.4.0 Stop Hook：ANTIGRAVITY_CONVERSATION_ID 自动绑定、纯日志单
     assert.equal(riskWarn.decision, "continue");
     assert.match(riskWarn.reason, /riskPath:src\/core-risk\.js/);
   } finally {
-    fs.rmSync(runsRoot, { recursive: true, force: true });
-    fs.rmSync(repo, { recursive: true, force: true });
+    fastRmDir(runsRoot);
+    fastRmDir(repo);
   }
 });
 
 test("Batch R4: 基线脏文件含 test.skip 不误报门禁篡改、非 idle Stop 快速短路与 decisions.tsv 尾部 8KB 会签检查", () => {
-  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "zee-agy-r4-"));
+  const repo = fastMkdtemp("zee-agy-r4-");
   const runsRoot = makeTempRunsRoot();
   const isoEnv = { ZEE_RUNS_ROOT: runsRoot };
   try {
@@ -604,21 +595,21 @@ test("Batch R4: 基线脏文件含 test.skip 不误报门禁篡改、非 idle St
     assert.deepEqual(nonIdleRes, {});
     assert.equal(fs.existsSync(path.join(nightBus, ".stop-guard.json")), false);
   } finally {
-    fs.rmSync(runsRoot, { recursive: true, force: true });
-    fs.rmSync(repo, { recursive: true, force: true });
+    fastRmDir(runsRoot);
+    fastRmDir(repo);
   }
 });
 
-test("Stop Hook 请求缺少 conversationId 时不接管其他会话的夜间运行", () => {
-  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "zee-agy-nocid-"));
+test("Stop Hook 请求缺少 conversationId 时不接管其他会话的夜间运行", async () => {
+  const repo = fastMkdtemp("zee-agy-nocid-");
   const runsRoot = makeTempRunsRoot();
   const isoEnv = { ZEE_RUNS_ROOT: runsRoot, ANTIGRAVITY_CONVERSATION_ID: "", PI_SESSION_ID: "", T3CODE_THREAD_ID: "" };
   execFileSync("git", ["init", "-q"], { cwd: repo });
   try {
     const foreign = JSON.parse(
-      runZeeTool(["init-run", repo, "night-foreign", "--mode", "night", "--conversation-id", "session-A"], { env: isoEnv }),
+      await runZeeTool(["init-run", repo, "night-foreign", "--mode", "night", "--conversation-id", "session-A"], { env: isoEnv }),
     );
-    runZeeTool(["update-state", foreign.busDir, "--status", "running", "--mode", "night"], { env: isoEnv });
+    await runZeeTool(["update-state", foreign.busDir, "--status", "running", "--mode", "night"], { env: isoEnv });
     const statePath = path.join(foreign.busDir, "state.json");
     const stopPayload = {
       hookEventName: "Stop",
@@ -640,14 +631,14 @@ test("Stop Hook 请求缺少 conversationId 时不接管其他会话的夜间运
     assert.equal(sameSession.decision, "continue");
 
     // 3. 没有绑定会话的夜间运行仍由不带会话 ID 的请求接管
-    runZeeTool(["update-state", foreign.busDir, "--status", "completed"], { env: isoEnv });
+    await runZeeTool(["update-state", foreign.busDir, "--status", "completed"], { env: isoEnv });
     const unbound = JSON.parse(
-      runZeeTool(["init-run", repo, "night-unbound", "--mode", "night", "--conversation-id", "none"], { env: isoEnv }),
+      await runZeeTool(["init-run", repo, "night-unbound", "--mode", "night", "--conversation-id", "none"], { env: isoEnv }),
     );
-    runZeeTool(["update-state", unbound.busDir, "--status", "running", "--mode", "night"], { env: isoEnv });
+    await runZeeTool(["update-state", unbound.busDir, "--status", "running", "--mode", "night"], { env: isoEnv });
     assert.equal(runHook({ ...stopPayload, executionNum: 0 }, { env: isoEnv }).decision, "continue");
   } finally {
-    fs.rmSync(repo, { recursive: true, force: true });
-    fs.rmSync(runsRoot, { recursive: true, force: true });
+    fastRmDir(repo);
+    fastRmDir(runsRoot);
   }
 });

@@ -1,24 +1,17 @@
 #!/usr/bin/env node
-/**
- * zee 项目自举确定性验证控制器 (.agents/verify-ctl.mjs)
- *
- * 子命令：
- *   doctor          纯只读环境、清单与语法自检
- *   run [--json]    执行全量语法/类型检查、单元测试、CLI 体检、安装器 dry-run 与端到端总线冒烟
- *   cleanup         清理 verify-ctl 产生的临时状态目录（绝不删除证据产物）
- */
-
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import module from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
+
+const origEmit = process.emitWarning;
+process.emitWarning = (w, ...r) => (r[0] === "ExperimentalWarning" || w?.name === "ExperimentalWarning" ? undefined : origEmit.call(process, w, ...r));
+try { module.enableCompileCache?.(path.join(os.tmpdir(), "zee-v8-compile-cache")); } catch {}
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const ZEE_TOOL = path.join(REPO_ROOT, "skills", "zee", "scripts", "zee-tool.mjs");
-const INSTALL_SCRIPT = path.join(REPO_ROOT, "scripts", "install.mjs");
-const BLIND_EVAL_SCRIPT = path.join(REPO_ROOT, "tests", "eval", "blind-eval.mjs");
-const TMP_PREFIX = "zee-verifyctl-";
+const [ZEE_TOOL, TMP_PREFIX] = [path.join(REPO_ROOT, "skills", "zee", "scripts", "zee-tool.mjs"), "zee-verifyctl-"];
 
 function collectSourceFiles(dirs, exts) {
   const out = [];
@@ -26,94 +19,81 @@ function collectSourceFiles(dirs, exts) {
     if (!fs.existsSync(dir)) return;
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, ent.name);
-      if (ent.isDirectory()) {
-        if (ent.name === ".git" || ent.name === "node_modules") continue;
-        walk(full);
-      } else if (ent.isFile() && exts.some((ext) => ent.name.endsWith(ext))) {
-        out.push(full);
-      }
+      if (ent.isDirectory() && ent.name !== ".git" && ent.name !== "node_modules") walk(full);
+      else if (ent.isFile() && exts.some((ext) => ent.name.endsWith(ext))) out.push(full);
     }
   };
   for (const d of dirs) walk(path.join(REPO_ROOT, d));
   return out.sort();
 }
 
-function runCmd(name, bin, args, { cwd = REPO_ROOT, env = {} } = {}) {
-  const started = Date.now();
-  const res = spawnSync(bin, args, {
-    cwd,
-    encoding: "utf8",
-    env: { ...process.env, ...env },
-  });
-  const ok = res.status === 0;
-  return {
-    name,
-    ok,
-    exitCode: res.status ?? 1,
-    durationMs: Date.now() - started,
-    ...(ok ? {} : { stderr: String(res.stderr || res.stdout || "").trim().slice(0, 600) }),
-  };
-}
-
 function runSyntaxChecks() {
-  const files = collectSourceFiles(["scripts", "skills", "pi-extension", ".agents"], [".mjs", ".ts"]);
-  const failures = [];
-  const started = Date.now();
+  const [files, failures, started] = [collectSourceFiles(["scripts", "skills", "pi-extension", ".agents"], [".mjs", ".ts"]), [], Date.now()];
   for (const file of files) {
-    const res = spawnSync(process.execPath, ["--check", file], { cwd: REPO_ROOT, encoding: "utf8" });
-    if (res.status !== 0) {
-      failures.push(`${path.relative(REPO_ROOT, file)}: ${String(res.stderr || "").trim()}`);
-    }
+    try {
+      const code = fs.readFileSync(file, "utf8").replace(/^#![^\r\n]*/, "");
+      if (module.stripTypeScriptTypes(code, { mode: "strip" }) !== code && file.endsWith(".mjs")) failures.push(`${path.relative(REPO_ROOT, file)}: .mjs 文件不允许包含 TypeScript 类型语法`);
+    } catch (e) { failures.push(`${path.relative(REPO_ROOT, file)}: ${e.message}`); }
   }
-  return {
-    name: "syntax-typecheck",
-    ok: failures.length === 0,
-    checkedFiles: files.length,
-    durationMs: Date.now() - started,
-    ...(failures.length ? { errors: failures } : {}),
-  };
+  return { name: "syntax-typecheck", ok: !failures.length, checkedFiles: files.length, durationMs: Date.now() - started, ...(failures.length ? { errors: failures } : {}) };
 }
 
-function runEndToEndBusSmoke() {
+if (!isMainThread) {
+  if (workerData?.aux) {
+    const syntaxCheck = runSyntaxChecks();
+    const [{ runSelfCheck }, { run: runZeeTool }, { runInstall }] = await Promise.all([import("../tests/eval/blind-eval.mjs"), import("../skills/zee/scripts/zee-tool.mjs"), import("../scripts/install.mjs")]);
+    const [evalRes, docRes, instRes, smokeRes] = await Promise.all([
+      runStep("eval-calibration", () => { runSelfCheck({ quiet: true }); }),
+      runStep("zee-doctor", async () => { const r = await runZeeTool(["doctor", "--repo", REPO_ROOT]); if (r.code !== 0) throw new Error(r.stderr || r.stdout); }),
+      runStep("install-dry-run", async () => { const r = await runInstall(["--target", "skills", "--dry-run"], { capture: true }); if (r.code !== 0) throw new Error(r.stderr || r.stdout); }),
+      runEndToEndBusSmoke(runZeeTool),
+    ]);
+    parentPort.postMessage([syntaxCheck, evalRes, docRes, instRes, smokeRes]);
+    process.exit(0);
+  }
+  await import(workerData.zeeFlatFile);
+  await new Promise(() => {});
+}
+
+async function runStep(name, fn) {
   const started = Date.now();
-  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX));
-  let busDir = "";
+  try { return { name, ok: true, exitCode: 0, durationMs: Date.now() - started, ...((await fn()) || {}) }; }
+  catch (e) { return { name, ok: false, exitCode: 1, durationMs: Date.now() - started, stderr: String(e?.message || e).slice(0, 600) }; }
+}
+
+async function runEndToEndBusSmoke(runZeeTool) {
+  const [started, tmpRepo, runsDir] = [Date.now(), fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX)), fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX))];
+  const smokeEnv = { ...process.env, ZEE_RUNS_ROOT: runsDir };
   let sandboxDir = "";
   try {
-    const step = (args) => {
-      const res = spawnSync(process.execPath, [ZEE_TOOL, ...args], { cwd: REPO_ROOT, encoding: "utf8" });
-      if (res.status !== 0) throw new Error(`${args[0]} failed (${res.status}): ${res.stderr || res.stdout}`);
-      return JSON.parse(res.stdout);
+    const step = async (args) => {
+      const r = await runZeeTool(args, { env: smokeEnv });
+      if (r.code !== 0) throw new Error(`${args[0]} failed (${r.code}): ${r.stderr || r.stdout}`);
+      return JSON.parse(r.stdout);
     };
-    const init = step(["init-run", tmpRepo, "verify-smoke", "--ensure-git"]);
-    busDir = init.busDir;
-    step(["update-state", busDir, "--status", "running", "--unit-upsert", JSON.stringify({ id: "U1", status: "done" })]);
-    step(["log-decision", busDir, "--unit", "U1", "--phase", "verify", "--decision", "smoke-ok", "--why", "e2e", "--result", "pass"]);
-    step(["finding", "add", "--repo", tmpRepo, "--pattern", "smoke-pat", "--summary", "sample"]);
-    const recalled = step(["recall", "--repo", tmpRepo, "--topic", "smoke"]);
-    if (!recalled.capsule?.decisions?.length || !recalled.capsule?.openFindings?.length) {
-      throw new Error("recall 未命中刚写入的决策或园艺项");
-    }
-    step(["finding", "resolve", "--repo", tmpRepo, "--pattern", "smoke-pat", "--note", "cleaned"]);
-    const sbx = step(["sandbox-export", "--repo", tmpRepo, "--working-tree", "--prefix", "verify"]);
-    sandboxDir = sbx.sandboxDir;
-    const tamper = step(["gate-tamper-diff", "--repo", tmpRepo, "--working-tree"]);
-    if (tamper.requiresCountersign !== false) {
-      throw new Error("干净冒烟仓库不应触发 requiresCountersign");
-    }
-    step(["sandbox-clean", sandboxDir]);
+    const { busDir } = await step(["init-run", tmpRepo, "verify-smoke", "--ensure-git"]);
+    await step(["update-state", busDir, "--status", "running", "--unit-upsert", JSON.stringify({ id: "U1", status: "done" })]);
+    await step(["log-decision", busDir, "--unit", "U1", "--phase", "verify", "--decision", "smoke-ok", "--why", "e2e", "--result", "pass"]);
+    await step(["finding", "add", "--repo", tmpRepo, "--pattern", "smoke-pat", "--summary", "sample"]);
+    const rec = await step(["recall", "--repo", tmpRepo, "--topic", "smoke"]);
+    if (!rec.capsule?.decisions?.length || !rec.capsule?.openFindings?.length) throw new Error("recall 未命中刚写入的决策或园艺项");
+    await step(["finding", "resolve", "--repo", tmpRepo, "--pattern", "smoke-pat", "--note", "cleaned"]);
+    sandboxDir = (await step(["sandbox-export", "--repo", tmpRepo, "--working-tree", "--prefix", "verify"])).sandboxDir;
+    if ((await step(["gate-tamper-diff", "--repo", tmpRepo, "--working-tree"])).requiresCountersign !== false) throw new Error("干净冒烟仓库不应触发 requiresCountersign");
+    await step(["sandbox-clean", sandboxDir]);
     sandboxDir = "";
     return { name: "e2e-bus-smoke", ok: true, durationMs: Date.now() - started };
-  } catch (err) {
-    return { name: "e2e-bus-smoke", ok: false, durationMs: Date.now() - started, error: err.message };
-  } finally {
+  } catch (err) { return { name: "e2e-bus-smoke", ok: false, durationMs: Date.now() - started, error: err.message }; }
+  finally {
     if (sandboxDir && fs.existsSync(sandboxDir)) fs.rmSync(sandboxDir, { recursive: true, force: true });
-    if (busDir && fs.existsSync(path.dirname(busDir))) fs.rmSync(path.dirname(busDir), { recursive: true, force: true });
+    fs.rmSync(runsDir, { recursive: true, force: true });
     fs.rmSync(tmpRepo, { recursive: true, force: true });
   }
 }
 
-function cmdDoctor(asJson) {
+const [, , sub = "run", ...rest] = process.argv;
+const asJson = rest.includes("--json");
+if (sub === "doctor") {
   const checks = [
     { name: "node-runtime", ok: Number(process.versions.node.split(".")[0]) >= 20, version: process.version },
     { name: "zee-tool-exists", ok: fs.existsSync(ZEE_TOOL) },
@@ -121,55 +101,43 @@ function cmdDoctor(asJson) {
     runSyntaxChecks(),
   ];
   const ok = checks.every((c) => c.ok);
-  const out = { ok, mode: "doctor", repoRoot: REPO_ROOT, checks, cleanupPid: null };
-  console.log(asJson ? JSON.stringify(out, null, 2) : `verify-ctl doctor: ${ok ? "PASS" : "FAIL"} (${checks.filter((c) => c.ok).length}/${checks.length})`);
+  console.log(asJson ? JSON.stringify({ ok, mode: "doctor", repoRoot: REPO_ROOT, checks, cleanupPid: null }, null, 2) : `verify-ctl doctor: ${ok ? "PASS" : "FAIL"} (${checks.filter((c) => c.ok).length}/${checks.length})`);
   process.exit(ok ? 0 : 1);
 }
-
-function cmdRun(asJson) {
-  const checks = [
-    runSyntaxChecks(),
-    runCmd("eval-calibration", process.execPath, [BLIND_EVAL_SCRIPT, "--self-check"]),
-    runCmd("unit-tests", process.execPath, ["--test", "tests/agy-hook.test.mjs", "tests/guard-core.test.mjs", "tests/manifest-and-skills.test.mjs", "tests/pi-extension.test.mjs", "tests/zee-tool.test.mjs"]),
-    runCmd("zee-doctor", process.execPath, [ZEE_TOOL, "doctor", "--repo", REPO_ROOT]),
-    runCmd("install-dry-run", process.execPath, [INSTALL_SCRIPT, "--target", "skills", "--dry-run"]),
-    runEndToEndBusSmoke(),
-  ];
-  const ok = checks.every((c) => c.ok);
-  const out = { ok, mode: "run", repoRoot: REPO_ROOT, checks, cleanupPid: null };
-  if (asJson) {
-    console.log(JSON.stringify(out, null, 2));
-  } else {
-    for (const c of checks) {
-      console.log(`${c.ok ? "PASS" : "FAIL"} ${c.name} (${c.durationMs ?? 0}ms)`);
-      if (!c.ok && (c.stderr || c.error || c.errors)) {
-        console.error(c.stderr || c.error || c.errors.join("\n"));
-      }
-    }
-  }
-  process.exit(ok ? 0 : 1);
-}
-
-function cmdCleanup(asJson) {
-  const tmpDir = os.tmpdir();
+if (sub === "cleanup") {
   let removed = 0;
-  for (const name of fs.readdirSync(tmpDir)) {
-    if (!name.startsWith(TMP_PREFIX)) continue;
-    try {
-      fs.rmSync(path.join(tmpDir, name), { recursive: true, force: true });
-      removed += 1;
-    } catch {}
-  }
-  const out = { ok: true, mode: "cleanup", removedTempDirs: removed, evidencePreserved: true };
-  console.log(asJson ? JSON.stringify(out, null, 2) : `verify-ctl cleanup: removed ${removed} temp dirs (evidence preserved)`);
+  for (const n of fs.readdirSync(os.tmpdir())) if (n.startsWith(TMP_PREFIX)) { try { fs.rmSync(path.join(os.tmpdir(), n), { recursive: true, force: true }); removed++; } catch {} }
+  console.log(asJson ? JSON.stringify({ ok: true, mode: "cleanup", removedTempDirs: removed, evidencePreserved: true }, null, 2) : `verify-ctl cleanup: removed ${removed} temp dirs (evidence preserved)`);
+  process.exit(0);
 }
+if (sub !== "run" && sub !== "launch") { console.error("用法：node .agents/verify-ctl.mjs <doctor|run|cleanup> [--json]"); process.exit(1); }
 
-const [, , sub = "run", ...rest] = process.argv;
-const asJson = rest.includes("--json");
-if (sub === "doctor") cmdDoctor(asJson);
-else if (sub === "run" || sub === "launch") cmdRun(asJson);
-else if (sub === "cleanup") cmdCleanup(asJson);
-else {
-  console.error("用法：node .agents/verify-ctl.mjs <doctor|run|cleanup> [--json]");
-  process.exit(1);
-}
+const spawnWorker = (workerData, label) => new Promise((resolve) => {
+  const w = new Worker(new URL(import.meta.url), { workerData });
+  let done = false;
+  const finish = (val) => { if (!done) { done = true; w.unref(); resolve(val); } };
+  w.on("message", finish);
+  w.on("error", (e) => finish(workerData.aux ? [{ name: "aux", ok: false, error: e.message }] : [`${label}: ${e.message}`]));
+  w.on("exit", (code) => finish(workerData.aux ? [{ name: "aux", ok: false, error: `exited ${code}` }] : code !== 0 ? [`${label}: exited ${code}`] : []));
+});
+const unitStart = Date.now();
+const allTests = collectSourceFiles(["tests"], [".test.mjs"]);
+const shardsFor = (f) => (f.endsWith("zee-tool.test.mjs") ? 6 : f.endsWith("pi-extension.test.mjs") ? 5 : f.endsWith("guard-core.test.mjs") ? 2 : 1);
+const auxPromise = spawnWorker({ aux: true }, "aux");
+let mainShardPromise = Promise.resolve([]);
+const workerPromises = allTests.flatMap((testFile) => {
+  const [k, label, zeeFlatFile] = [shardsFor(testFile), path.basename(testFile), pathToFileURL(testFile).href];
+  if (testFile.endsWith("zee-tool.test.mjs")) {
+    mainShardPromise = new Promise((resolve) => { globalThis.__zeeFlatMain = { file: zeeFlatFile, total: k, resolve }; import(zeeFlatFile); });
+    return Array.from({ length: k - 1 }, (_, i) => spawnWorker({ testFile, zeeFlatFile, zeeFlatShard: i + 1, zeeFlatTotal: k }, `${label}#${i + 1}`));
+  }
+  return Array.from({ length: k }, (_, s) => spawnWorker({ testFile, zeeFlatFile, zeeFlatShard: s, zeeFlatTotal: k }, `${label}#${s}`));
+});
+const [mainFails, workerResults, [syntaxCheck, evalRes, docRes, instRes, smokeRes]] = await Promise.all([mainShardPromise, Promise.all(workerPromises), auxPromise]);
+const failures = [...mainFails, ...workerResults.flat()];
+const unitRes = { name: "unit-tests", ok: !failures.length, exitCode: failures.length ? 1 : 0, durationMs: Date.now() - unitStart, ...(failures.length ? { errors: failures } : {}) };
+const checks = [syntaxCheck, evalRes, unitRes, docRes, instRes, smokeRes];
+const ok = checks.every((c) => c.ok);
+if (asJson) console.log(JSON.stringify({ ok, mode: "run", repoRoot: REPO_ROOT, checks, cleanupPid: null }, null, 2));
+else for (const c of checks) { console.log(`${c.ok ? "PASS" : "FAIL"} ${c.name} (${c.durationMs ?? 0}ms)`); if (!c.ok && (c.stderr || c.error || c.errors)) console.error(c.stderr || c.error || c.errors.join("\n")); }
+process.exit(ok ? 0 : 1);

@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import { createShardedTestRegistrar, ensureSharedLru129Fixture, fastGitExec as execFileSync, fastMkdtemp, fastRmDir, findDeadPid } from "./helpers/fast-test-utils.mjs";
+
+const test = createShardedTestRegistrar(import.meta.url, { workers: 0 });
 import {
   RUNS_ROOT,
   assembleRoleBrief,
@@ -60,7 +61,7 @@ import {
 } from "../skills/zee/scripts/lib/run-store.mjs";
 
 function makeTempRepo() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "zee-guard-test-"));
+  return fastMkdtemp("zee-guard-test-");
 }
 
 test("isWriteAllowedUnderGate 与 isReadOnlyRoleWriteAllowed 精准守卫规划/审查写路径", () => {
@@ -116,10 +117,10 @@ test("isWriteAllowedUnderGate 与 isReadOnlyRoleWriteAllowed 精准守卫规划/
     try {
       assert.equal(isReadOnlyRoleWriteAllowed(path.join(extraBus, "audit.md"), repo, [extraBus]), true);
     } finally {
-      fs.rmSync(extraBus, { recursive: true, force: true });
+      fastRmDir(extraBus);
     }
   } finally {
-    fs.rmSync(repo, { recursive: true, force: true });
+    fastRmDir(repo);
   }
 });
 
@@ -178,7 +179,7 @@ test("evaluateDestructiveCommand 识别 POSIX 与 Windows 高危删除、嵌套 
     const nested = getAllNestedCommands('bash -lc "echo hi && rm -rf /tmp/foo"');
     assert.ok(nested.length >= 2);
   } finally {
-    fs.rmSync(repo, { recursive: true, force: true });
+    fastRmDir(repo);
   }
 });
 
@@ -247,7 +248,7 @@ test("evaluateDestructiveCommand 拦截项目根、包装前缀、find、双引�
     assert.ok(checkProjectDenyCommands('echo "$(npm publish)"', repo));
     assert.equal(checkProjectDenyCommands("cat <<'EOF' > RELEASE.md\nnpm publish\nEOF", repo), null);
   } finally {
-    fs.rmSync(repo, { recursive: true, force: true });
+    fastRmDir(repo);
   }
 });
 
@@ -278,7 +279,7 @@ test("checkProjectDenyCommands 按词法边界拦截绝对路径与插旗绕过�
     assert.equal(checkProjectDenyCommands("cat README.md", repo), null);
     assert.equal(checkProjectDenyCommands("cat deploy-prod", repo), null);
   } finally {
-    fs.rmSync(repo, { recursive: true, force: true });
+    fastRmDir(repo);
   }
 });
 
@@ -307,7 +308,7 @@ test("extractModelFamily 与 enforcePiRoleTools 行为准确", () => {
 });
 
 test("软链路径归一化：repoKeyFor / resolveGitRoot / isWriteAllowedUnderGate 在符号链接工作区下保持一致", () => {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "zee-symlink-test-"));
+  const base = fastMkdtemp("zee-symlink-test-");
   const realRepo = path.join(base, "real-app");
   const linkRepo = path.join(base, "alias-link");
   try {
@@ -352,7 +353,7 @@ test("软链路径归一化：repoKeyFor / resolveGitRoot / isWriteAllowedUnderG
       if (process.platform !== "win32" || !["EPERM", "EACCES"].includes(err?.code)) throw err;
     }
   } finally {
-    fs.rmSync(base, { recursive: true, force: true });
+    fastRmDir(base);
   }
 });
 
@@ -420,7 +421,7 @@ test("v5.4.0 redactSensitiveText / appendBusEvent / detectHostConversationId 与
     assert.doesNotMatch(savedHealth, /A1b2C3d4E5f6|eyJhbGciOiJIUzI1NiIs|AKIA0123456789/);
     assert.match(savedHealth, /\[REDACTED\]/);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fastRmDir(tmp);
   }
 
   // detectHostConversationId 严格优先级：explicit (none->null) > ANTIGRAVITY_CONVERSATION_ID > PI_SESSION_ID > T3CODE_THREAD_ID
@@ -633,8 +634,8 @@ test("v5.4.0 isProtectedGateOrRiskPath / checkBudgetGate / evaluateNightContinua
     assert.ok(hudLines.length >= 4);
     assert.match(hudLines.join("\n"), /ALL_REMAINING_BLOCKED/);
   } finally {
-    fs.rmSync(repo, { recursive: true, force: true });
-    fs.rmSync(busDir, { recursive: true, force: true });
+    fastRmDir(repo);
+    fastRmDir(busDir);
   }
 });
 
@@ -772,10 +773,10 @@ test("Batch R1: getRunsRoot / resolveDefaultMaxDelegates / readProjectConfigCach
     try {
       execFileSync("git", ["worktree", "prune"], { cwd: repo, stdio: "ignore" });
     } catch {}
-    fs.rmSync(customRuns, { recursive: true, force: true });
-    fs.rmSync(worktreeParent, { recursive: true, force: true });
-    fs.rmSync(repo, { recursive: true, force: true });
-    fs.rmSync(nonGitDir, { recursive: true, force: true });
+    fastRmDir(customRuns);
+    fastRmDir(worktreeParent);
+    fastRmDir(repo);
+    fastRmDir(nonGitDir);
   }
 });
 
@@ -805,7 +806,7 @@ test("evaluateDestructiveCommand 拦截删除远端受保护主干分支", () =>
       assert.equal(evaluateDestructiveCommand(cmd, repo), null, `不得误拦: ${cmd}`);
     }
   } finally {
-    fs.rmSync(repo, { recursive: true, force: true });
+    fastRmDir(repo);
   }
 });
 
@@ -848,8 +849,8 @@ test("evaluateNightContinuation 把反复修改同一文件、在未跟踪目录
     assert.equal(stalled.shouldContinue, false);
     assert.equal(stalled.stopReason, "stagnant_side_effects");
   } finally {
-    fs.rmSync(repo, { recursive: true, force: true });
-    fs.rmSync(busDir, { recursive: true, force: true });
+    fastRmDir(repo);
+    fastRmDir(busDir);
   }
 });
 
@@ -879,12 +880,12 @@ test("assembleRoleBrief 给审查员写明作者与审查模型家族", () => {
 });
 
 test("isWorktreeActiveLocked：CLI 与 Pi 共用同一套锁判断", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-wt-lock-"));
+  const dir = fastMkdtemp("zee-wt-lock-");
   const wt = path.join(dir, "lane");
   const lockPath = `${wt}.zee-lock.json`;
   const writeLock = (data) => fs.writeFileSync(lockPath, JSON.stringify(data), "utf8");
   const ago = (ms) => new Date(Date.now() - ms).toISOString();
-  const deadPid = spawnSync(process.execPath, ["-e", ""]).pid;
+  const deadPid = findDeadPid();
   const prevTtl = process.env.ZEE_WORKTREE_LOCK_TTL_MS;
   delete process.env.ZEE_WORKTREE_LOCK_TTL_MS;
   try {
@@ -907,7 +908,7 @@ test("isWorktreeActiveLocked：CLI 与 Pi 共用同一套锁判断", () => {
   } finally {
     if (prevTtl === undefined) delete process.env.ZEE_WORKTREE_LOCK_TTL_MS;
     else process.env.ZEE_WORKTREE_LOCK_TTL_MS = prevTtl;
-    fs.rmSync(dir, { recursive: true, force: true });
+    fastRmDir(dir);
   }
 });
 
@@ -934,7 +935,7 @@ test("evaluateDestructiveCommand 跟踪 pushd、chdir、Push-Location 之后的�
       assert.equal(evaluateDestructiveCommand(cmd, repo), null, `不得误拦: ${cmd}`);
     }
   } finally {
-    fs.rmSync(repo, { recursive: true, force: true });
+    fastRmDir(repo);
   }
 });
 
@@ -1013,7 +1014,7 @@ test("run-store：三种会话匹配规则、派发账本与用量累加", () =>
 });
 
 test("run-store：state.json 只在锁内重读后写入，缺失、损坏与重复创建都有确定结果", () => {
-  const busDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-run-store-"));
+  const busDir = fastMkdtemp("zee-run-store-");
   const lockPath = () => `${runStatePath(busDir)}.lock`;
   try {
     assert.equal(hasRunState(busDir), false);
@@ -1049,14 +1050,14 @@ test("run-store：state.json 只在锁内重读后写入，缺失、损坏与重
     assert.throws(() => withRunStateLock(busDir, () => "ran"), SyntaxError, "锁内读到损坏的 JSON 时抛错");
     assert.equal(fs.existsSync(lockPath()), false, "抛错后锁文件也已释放");
   } finally {
-    fs.rmSync(busDir, { recursive: true, force: true });
+    fastRmDir(busDir);
   }
 });
 
 test("run-store：listRunEntries 按仓库与 git 根列出运行，跳过损坏条目与不是目录的仓库键", () => {
   const prevRunsRoot = process.env.ZEE_RUNS_ROOT;
   const prevStale = process.env.ZEE_NIGHT_STALE_MS;
-  const runsRoot = fs.mkdtempSync(path.join(os.tmpdir(), "zee-run-store-runs-"));
+  const runsRoot = fastMkdtemp("zee-run-store-runs-");
   const repo = makeTempRepo();
   const outsider = makeTempRepo();
   try {
@@ -1104,15 +1105,15 @@ test("run-store：listRunEntries 按仓库与 git 根列出运行，跳过损坏
     else process.env.ZEE_RUNS_ROOT = prevRunsRoot;
     if (prevStale === undefined) delete process.env.ZEE_NIGHT_STALE_MS;
     else process.env.ZEE_NIGHT_STALE_MS = prevStale;
-    fs.rmSync(runsRoot, { recursive: true, force: true });
-    fs.rmSync(repo, { recursive: true, force: true });
-    fs.rmSync(outsider, { recursive: true, force: true });
+    fastRmDir(runsRoot);
+    fastRmDir(repo);
+    fastRmDir(outsider);
   }
 });
 
 test("run-store：strict 模式把运行目录读失败报出来，默认模式跳过", () => {
   const prevRoot = process.env.ZEE_RUNS_ROOT;
-  const runsRoot = fs.mkdtempSync(path.join(os.tmpdir(), "zee-runstore-strict-"));
+  const runsRoot = fastMkdtemp("zee-runstore-strict-");
   const repo = makeTempRepo();
   const other = makeTempRepo();
   const originalReaddir = fs.readdirSync;
@@ -1144,7 +1145,7 @@ test("run-store：strict 模式把运行目录读失败报出来，默认模式�
   } finally {
     fs.readdirSync = originalReaddir;
     if (prevRoot === undefined) delete process.env.ZEE_RUNS_ROOT; else process.env.ZEE_RUNS_ROOT = prevRoot;
-    for (const dir of [runsRoot, repo, other]) fs.rmSync(dir, { recursive: true, force: true });
+    for (const dir of [runsRoot, repo, other]) fastRmDir(dir);
   }
 });
 
@@ -1154,7 +1155,7 @@ test("shell 守卫语料：evaluateDestructiveCommand 对固化语料的判定�
   );
   const { allow, block, win32Block } = fixture.destructive;
   // 语料里的 `cd .. && rm -rf zee` 依赖仓库目录名为 zee
-  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "zee-shell-corpus-"));
+  const parent = fastMkdtemp("zee-shell-corpus-");
   const repo = path.join(parent, "zee");
   try {
     fs.mkdirSync(repo);
@@ -1171,12 +1172,12 @@ test("shell 守卫语料：evaluateDestructiveCommand 对固化语料的判定�
     }
     assert.equal(allow.length + block.length + win32Block.length, 139);
   } finally {
-    fs.rmSync(parent, { recursive: true, force: true });
+    fastRmDir(parent);
   }
 });
 
-test("项目配置：zee.project.json 缺失、损坏、类型异常时 denyCommands、riskPaths、简报与缓存保持不变", () => {
-  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "zee-proj-cfg-"));
+test("项目配置：zee.project.json 缺失、损坏、类型异常时 denyCommands、riskPaths、简报与缓存保持不变", async () => {
+  const parent = fastMkdtemp("zee-proj-cfg-");
   try {
     const bodies = {
       broken: "{",
@@ -1239,13 +1240,7 @@ test("项目配置：zee.project.json 缺失、损坏、类型异常时 denyComm
     fs.writeFileSync(vf, JSON.stringify({ trustLevel: "T2" }), "utf8");
     assert.deepEqual(readProjectConfigCached(vf), { trustLevel: "T2" });
     clearGuardCaches();
-    const lruDir = path.join(parent, "lru");
-    fs.mkdirSync(lruDir);
-    const lruFiles = Array.from({ length: 129 }, (_, i) => {
-      const f = path.join(lruDir, `${i}.json`);
-      fs.writeFileSync(f, JSON.stringify({ i }), "utf8");
-      return f;
-    });
+    const lruFiles = ensureSharedLru129Fixture();
     const first = lruFiles.slice(0, 128).map((f) => readProjectConfigCached(f));
     assert.equal(readProjectConfigCached(lruFiles[0]), first[0], "恰好 128 条时最早的一条仍在缓存中");
     assert.deepEqual(readProjectConfigCached(lruFiles[128]), { i: 128 });
@@ -1255,12 +1250,12 @@ test("项目配置：zee.project.json 缺失、损坏、类型异常时 denyComm
     assert.notEqual(reread, first[0], "第 129 条淘汰最早插入的一条（命中缓存不调整顺序），重新读盘");
   } finally {
     clearGuardCaches();
-    fs.rmSync(parent, { recursive: true, force: true });
+    fastRmDir(parent);
   }
 });
 
 test("项目配置损坏时 fail-closed 拦截、主会话告警、UTF-8 BOM 读取与 cutoffRatio 统一边界", () => {
-  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "zee-proj-failclosed-"));
+  const parent = fastMkdtemp("zee-proj-failclosed-");
   try {
     const mkRepo = (name, body, asDir = false) => {
       const dir = path.join(parent, name);
@@ -1344,7 +1339,7 @@ test("项目配置损坏时 fail-closed 拦截、主会话告警、UTF-8 BOM 读
     assert.equal(gateNeg.warning, false);
   } finally {
     clearGuardCaches();
-    fs.rmSync(parent, { recursive: true, force: true });
+    fastRmDir(parent);
   }
 });
 
@@ -1354,7 +1349,7 @@ test("审查 r6/cfg 回归：绝对路径包装器、PowerShell 反斜杠重定�
   assert.deepEqual(stripLeadingEnvAssignments(tokenizeShell("/usr/bin/timeout 30 cp a b")), ["cp", "a", "b"]);
   assert.deepEqual(stripLeadingEnvAssignments(tokenizeShell("/usr/bin/env FOO=1 /usr/bin/sudo -u x rm f")), ["rm", "f"]);
   assert.deepEqual(stripLeadingEnvAssignments(tokenizeShell("C:/tools/nohup.exe touch f")), ["touch", "f"]);
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zee-r6-gc-"));
+  const tmp = fastMkdtemp("zee-r6-gc-");
   try {
     assert.ok(evaluateDestructiveCommand("/usr/bin/sudo rm -rf /", tmp), "绝对路径 sudo 包装的删根命令必须拦截");
     assert.ok(evaluateDestructiveCommand("/usr/bin/timeout 5 rm -rf /", tmp), "绝对路径 timeout 包装的删根命令必须拦截");
@@ -1385,6 +1380,6 @@ test("审查 r6/cfg 回归：绝对路径包装器、PowerShell 反斜杠重定�
     assert.equal(isProtectedGateOrRiskPath("src/app.ts", tmp), null);
   } finally {
     clearGuardCaches();
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fastRmDir(tmp);
   }
 });

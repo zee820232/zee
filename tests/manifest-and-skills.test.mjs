@@ -3,10 +3,13 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
-import { fileURLToPath } from "node:url";
-import { buildWinCmdInvocation, cleanDups, findDuplicateSkillDirs, isEphemeralSource } from "../scripts/install.mjs";
-import { commandTrulyExecutes, parseNormalizedTranscript, verifyTranscriptChain } from "./eval/blind-eval.mjs";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { Worker } from "node:worker_threads";
+import { buildWinCmdInvocation, cleanDups, findDuplicateSkillDirs, isEphemeralSource, runInstall } from "../scripts/install.mjs";
+import { commandTrulyExecutes, parseNormalizedTranscript, runSelfCheck, verifyTranscriptChain } from "./eval/blind-eval.mjs";
+import { createShardedTestRegistrar, fastMkdtemp, fastRmDir } from "./helpers/fast-test-utils.mjs";
+
+const test = createShardedTestRegistrar(import.meta.url, { workers: 0, soloMatch: (n) => n.includes("install.mjs 辅助函数") });
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const EXPECTED_SKILLS = ["zee", "zee-plan", "zee-help", "zee-restate", "zee-why", "zee-catchup", "zee-verify", "zee-review", "zee-interrogate", "zee-arena", "zee-prove", "zee-night", "zee-retro", "zee-automate", "zee-reframe", "zee-unslop", "zee-setup"];
@@ -363,7 +366,7 @@ test("R6 技能/剧本/规则契约一致性：渐进加载、预算与外层上
   assert.match(read("skills/zee-retro/agents/openai.yaml"), /4\+1 级/);
 });
 
-test("install.mjs 辅助函数、Windows 安全参数转义、--target auto/all 与 strict 参数拦截正确工作", () => {
+test("install.mjs 辅助函数、Windows 安全参数转义、--target auto/all 与 strict 参数拦截正确工作", async () => {
   assert.equal(isEphemeralSource(true, REPO_ROOT), true);
   assert.equal(isEphemeralSource(false, REPO_ROOT), false);
   assert.equal(isEphemeralSource(false, path.join(os.tmpdir(), "_npx", "zee")), true);
@@ -375,13 +378,26 @@ test("install.mjs 辅助函数、Windows 安全参数转义、--target auto/all 
   assert.equal(winInv.extraEnv.ZEE_CMD_ARG_1, "C:\\Users\\John Doe (2026)\\R&D\\100%safe\\env%OS%leak");
   assert.ok(winInv.cmdArgs.includes("/v:on"));
 
+  // 提前并发启动软链/Junction 下的 install.mjs --help Worker，与后续 cmd.exe / dry-run 重叠执行
+  const linkParent = fastMkdtemp("zee-inst-link-");
+  const linkRepo = path.join(linkParent, "zee-link");
+  fs.symlinkSync(REPO_ROOT, linkRepo, process.platform === "win32" ? "junction" : "dir");
+  const linkHelpPromise = new Promise((resolve, reject) => {
+    const w = new Worker(pathToFileURL(path.join(linkRepo, "scripts", "install.mjs")), { argv: ["--help"], stdout: true });
+    let out = "";
+    w.stdout.setEncoding("utf8");
+    w.stdout.on("data", (d) => { out += d; });
+    w.on("error", reject);
+    w.on("exit", (code) => (code === 0 ? resolve(out) : reject(new Error(`install.mjs --help exited ${code}`))));
+  });
+
   if (process.platform === "win32") {
-    const cmdDir = fs.mkdtempSync(path.join(os.tmpdir(), "zee-wincmd-"));
+    const cmdDir = fastMkdtemp("zee-wincmd-");
     try {
       const shimPath = path.join(cmdDir, "echo args (test).cmd");
       fs.writeFileSync(
         shimPath,
-        `@echo off\r\n"${process.execPath}" -e "process.stdout.write(JSON.stringify(process.argv.slice(1)))" %*\r\n`,
+        `@echo off\r\nset "A1=%~1"\r\nset "A2=%~2"\r\nset "A3=%~3"\r\nset "A4=%~4"\r\necho !A1!^|!A2!^|!A3!^|!A4!\r\n`,
         "utf8",
       );
       const trickyArgs = [
@@ -397,13 +413,13 @@ test("install.mjs 辅助函数、Windows 安全参数转义、--target auto/all 
         env: { ...process.env, ...inv.extraEnv },
       });
       assert.equal(out.status, 0, `Windows .cmd shim 执行失败: ${out.stderr}`);
-      assert.deepEqual(JSON.parse(out.stdout), trickyArgs, "含空格/括号/&/%/%OS% 的参数必须原样透传零展开");
+      assert.deepEqual(out.stdout.trim().split("|"), trickyArgs, "含空格/括号/&/%/%OS% 的参数必须原样透传零展开");
     } finally {
-      fs.rmSync(cmdDir, { recursive: true, force: true });
+      fastRmDir(cmdDir);
     }
   }
 
-  const tmpSkillsRoot = fs.mkdtempSync(path.join(os.tmpdir(), "zee-inst-dups-"));
+  const tmpSkillsRoot = fastMkdtemp("zee-inst-dups-");
   try {
     const dupZee = path.join(tmpSkillsRoot, "zee");
     const dupPlan = path.join(tmpSkillsRoot, "zee-plan");
@@ -423,54 +439,34 @@ test("install.mjs 辅助函数、Windows 安全参数转义、--target auto/all 
     assert.equal(fs.existsSync(dupPlan), false);
     assert.equal(fs.existsSync(unrelated), true, "不应误删非 zee 技能目录");
   } finally {
-    fs.rmSync(tmpSkillsRoot, { recursive: true, force: true });
+    fastRmDir(tmpSkillsRoot);
   }
 
   for (const target of ["auto", "pi", "agy", "skills", "both", "all"]) {
-    const res = spawnSync(process.execPath, [path.join(REPO_ROOT, "scripts", "install.mjs"), "--target", target, "--dry-run"], {
-      cwd: REPO_ROOT,
-      encoding: "utf8",
-    });
+    const res = await runInstall(["--target", target, "--dry-run"], { capture: true });
     // 若某机器没装 pi，exitCode=1 但不应抛未捕获异常；有装时输出 [dry-run]
     assert.ok(res.stdout.includes("安装目标") || res.stdout.includes("自动探测") || res.stderr.includes("未检测到"), `target=${target} 输出异常`);
   }
 
   // 支持 --target=skills 语法且包含 -g -s * -y
-  const skillsOut = execFileSync(process.execPath, [path.join(REPO_ROOT, "scripts", "install.mjs"), "--target=skills", "--dry-run"], {
-    cwd: REPO_ROOT,
-    encoding: "utf8",
-  });
+  const skillsOut = (await runInstall(["--target=skills", "--dry-run"], { capture: true })).stdout;
   assert.match(skillsOut, /-g -s \* -y/);
 
   // 拼错 flag（如 --dryrun）必须严格报错退出，绝不静默真删
-  const badFlag = spawnSync(process.execPath, [path.join(REPO_ROOT, "scripts", "install.mjs"), "--target", "pi", "--dryrun"], {
-    cwd: REPO_ROOT,
-    encoding: "utf8",
-  });
-  assert.notEqual(badFlag.status, 0);
+  const badFlag = await runInstall(["--target", "pi", "--dryrun"], { capture: true });
+  assert.notEqual(badFlag.code, 0);
   assert.match(badFlag.stderr, /参数错误/);
 
-  // 经符号链接/Windows Junction 启动时（npx / 全局 bin 场景）isEntryPoint 必须仍触发 main()
-  const linkParent = fs.mkdtempSync(path.join(os.tmpdir(), "zee-inst-link-"));
-  const linkRepo = path.join(linkParent, "zee-link");
   try {
-    fs.symlinkSync(REPO_ROOT, linkRepo, process.platform === "win32" ? "junction" : "dir");
-    const linkHelp = execFileSync(process.execPath, [path.join(linkRepo, "scripts", "install.mjs"), "--help"], {
-      cwd: linkParent,
-      encoding: "utf8",
-    });
+    const linkHelp = await linkHelpPromise;
     assert.match(linkHelp, /zee v5\.4\.0/, "通过软链/Junction 执行 install.mjs --help 必须正常输出帮助");
   } finally {
     try { fs.unlinkSync(linkRepo); } catch { fs.rmSync(linkRepo, { recursive: true, force: true }); }
-    fs.rmSync(linkParent, { recursive: true, force: true });
+    fastRmDir(linkParent);
   }
 
   // 验证盲测 Eval 工具自检通过
-  const evalSelf = execFileSync(process.execPath, [path.join(REPO_ROOT, "tests", "eval", "blind-eval.mjs"), "--self-check"], {
-    cwd: REPO_ROOT,
-    encoding: "utf8",
-  });
-  const evalSummary = JSON.parse(evalSelf);
+  const evalSummary = runSelfCheck({ quiet: true });
   assert.equal(evalSummary.ok, true);
   assert.ok(evalSummary.positiveCases >= 3 && evalSummary.negativeCases >= 6);
 });

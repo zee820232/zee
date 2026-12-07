@@ -1,216 +1,107 @@
-/**
- * Windows-safe 共享文件锁与原子 JSON 写入工具（zee v5.2.0）
- *
- * 1. withFileLock：基于 O_EXCL 独占锁 + UUID owner token 校验 + renameSync 原子回收陈旧锁
- *    + Windows EPERM/EACCES/EBUSY 退避重试，杜绝并发 RMW 丢更新与跨进程误删活锁
- * 2. atomicWriteJson：独立临时文件 + EPERM/EBUSY/EACCES 退避重命名 + finally 强制清理孤儿临时文件
- */
-
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
 const SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
-const RETRYABLE_LOCK_CODES = new Set(["EEXIST", "EPERM", "EACCES", "EBUSY"]);
+const RETRY_CODES = new Set(["EEXIST", "EPERM", "EACCES", "EBUSY"]);
+const RENAME_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+const appendPool = new Map();
+let [tmpSeq, closeScheduled] = [0, false];
 
-function sleepSync(ms) {
-  const safeMs = Math.max(1, Math.min(2000, Math.round(ms)));
-  Atomics.wait(SLEEP_ARRAY, 0, 0, safeMs);
+export const sleepSync = (ms) => Atomics.wait(SLEEP_ARRAY, 0, 0, Math.max(1, Math.min(2000, Math.round(ms))));
+export const flushAppendPool = () => { for (const fd of appendPool.values()) try { fs.closeSync(fd); } catch {} appendPool.clear(); };
+process.on("exit", flushAppendPool);
+
+export function fastAppendFile(filePath, text) {
+  const resolved = path.resolve(filePath);
+  let fd = appendPool.get(resolved);
+  if (fd !== undefined) {
+    try { fs.writeSync(fd, text); return; } catch { try { fs.closeSync(fd); } catch {} appendPool.delete(resolved); }
+  }
+  if (appendPool.size >= 24) flushAppendPool();
+  fd = fs.openSync(resolved, "a");
+  appendPool.set(resolved, fd);
+  fs.writeSync(fd, text);
+  if (!closeScheduled) { closeScheduled = true; setImmediate(() => { closeScheduled = false; flushAppendPool(); }); }
 }
 
-function isPidAlive(pid) {
+export function isPidAlive(pid) {
   const num = Number(pid);
   if (!Number.isInteger(num) || num <= 0) return false;
-  try {
-    process.kill(num, 0);
-    return true;
-  } catch (e) {
-    return Boolean(e && e.code === "EPERM");
-  }
+  try { process.kill(num, 0); return true; } catch (e) { return e?.code === "EPERM"; }
 }
 
 function tryAtomicReclaim(lockPath, expectedRaw) {
-  const reclaimPath = `${lockPath}.reclaim.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
-  try {
-    fs.renameSync(lockPath, reclaimPath);
-  } catch (e) {
-    return Boolean(e && e.code === "ENOENT");
-  }
+  const reclaimPath = `${lockPath}.reclaim.${process.pid}.${++tmpSeq}`;
+  try { fs.renameSync(lockPath, reclaimPath); } catch (e) { return e?.code === "ENOENT"; }
   let freed = true;
   if (expectedRaw !== undefined) {
-    let movedRaw = null;
-    try {
-      movedRaw = fs.readFileSync(reclaimPath, "utf8");
-    } catch {}
-    if (movedRaw !== null && movedRaw !== expectedRaw) {
-      // 读锁与改名之间锁已被他人重新持有：尽力放回原位
-      try {
-        fs.linkSync(reclaimPath, lockPath);
-      } catch {}
-      freed = false;
-    }
+    let moved = null;
+    try { moved = fs.readFileSync(reclaimPath, "utf8"); } catch {}
+    if (moved !== null && moved !== expectedRaw) { try { fs.linkSync(reclaimPath, lockPath); } catch {} freed = false; }
   }
-  try {
-    fs.rmSync(reclaimPath, { force: true });
-  } catch {}
+  try { fs.unlinkSync(reclaimPath); } catch {}
   return freed;
 }
-
-// 持有者进程存活时，只有锁的年龄远超正常持锁时间才回收（防 PID 被系统复用后锁永久卡死）
-const LIVE_HOLDER_MIN_RECLAIM_MS = 5 * 60 * 1000;
 
 function tryReclaimStaleLock(lockPath, staleMs) {
   try {
     const raw = fs.readFileSync(lockPath, "utf8");
     const data = JSON.parse(raw);
-    const ts = Number(data?.ts) || 0;
-    const pid = Number(data?.pid);
-    const ageMs = ts > 0 ? Date.now() - ts : 0;
-    const reclaim =
-      pid > 0
-        ? !isPidAlive(pid) || ageMs > Math.max(staleMs * 20, LIVE_HOLDER_MIN_RECLAIM_MS)
-        : ts > 0 && ageMs > staleMs;
-    if (reclaim) {
-      return tryAtomicReclaim(lockPath, raw);
-    }
+    const [ts, pid] = [Number(data?.ts) || 0, Number(data?.pid)];
+    const age = ts > 0 ? Date.now() - ts : 0;
+    return (pid > 0 ? !isPidAlive(pid) || age > Math.max(staleMs * 20, 300_000) : ts > 0 && age > staleMs) ? tryAtomicReclaim(lockPath, raw) : false;
   } catch (e) {
-    if (e && e.code === "ENOENT") return true;
-    try {
-      const st = fs.statSync(lockPath);
-      if (Date.now() - st.mtimeMs > staleMs) {
-        return tryAtomicReclaim(lockPath);
-      }
-    } catch (statErr) {
-      return Boolean(statErr && statErr.code === "ENOENT");
-    }
+    if (e?.code === "ENOENT") return true;
+    try { return Date.now() - fs.statSync(lockPath).mtimeMs > staleMs ? tryAtomicReclaim(lockPath) : false; } catch (se) { return se?.code === "ENOENT"; }
   }
-  return false;
 }
 
 export function withFileLock(targetPath, fn, { timeoutMs = 5000, staleMs = 15000 } = {}) {
   const resolved = path.resolve(targetPath);
-  fs.mkdirSync(path.dirname(resolved), { recursive: true });
-  const lockPath = `${resolved}.lock`;
-  const deadline = Date.now() + Math.max(50, timeoutMs);
-  const token = crypto.randomUUID();
-
-  let acquired = false;
-  let attempt = 0;
-  while (!acquired) {
-    let lockFd = -1;
-    let createdFile = false;
-    try {
-      lockFd = fs.openSync(lockPath, "wx");
-      createdFile = true;
-      fs.writeSync(lockFd, JSON.stringify({ pid: process.pid, ts: Date.now(), token }) + "\n");
-      fs.closeSync(lockFd);
-      lockFd = -1;
-      acquired = true;
-    } catch (e) {
-      if (lockFd >= 0) {
-        try { fs.closeSync(lockFd); } catch {}
-        lockFd = -1;
-      }
-      if (createdFile) {
-        try { fs.rmSync(lockPath, { force: true }); } catch {}
-      }
-      if (!e || !RETRYABLE_LOCK_CODES.has(e.code)) throw e;
+  const [lockPath, deadline, token] = [`${resolved}.lock`, Date.now() + Math.max(50, timeoutMs), `${process.pid}-${++tmpSeq}-${Math.random().toString(36).slice(2, 8)}`];
+  let [dirEnsured, attempt] = [false, 0];
+  while (true) {
+    try { fs.writeFileSync(lockPath, `${JSON.stringify({ pid: process.pid, ts: Date.now(), token })}\n`, { flag: "wx" }); break; }
+    catch (e) {
+      if (e?.code === "ENOENT" && !dirEnsured) { fs.mkdirSync(path.dirname(resolved), { recursive: true }); dirEnsured = true; continue; }
+      if (!e || !RETRY_CODES.has(e.code)) throw e;
       if (e.code === "EEXIST" && tryReclaimStaleLock(lockPath, staleMs)) continue;
-      if (Date.now() >= deadline) {
-        throw new Error(`获取文件锁超时 (${timeoutMs}ms): ${lockPath}`);
-      }
-      attempt += 1;
-      const backoff = Math.min(100, 12 + attempt * 8) + Math.floor(Math.random() * 18);
-      sleepSync(backoff);
+      if (Date.now() >= deadline) throw new Error(`获取文件锁超时 (${timeoutMs}ms): ${lockPath}`);
+      sleepSync(Math.min(40, 1 + ++attempt * 2) + (attempt > 2 ? Math.floor(Math.random() * 6) : 0));
     }
   }
-
   try {
-    const result = fn();
-    if (result && typeof result === "object" && typeof result.then === "function") {
-      throw new Error("withFileLock 仅支持同步回调，禁止传入返回 Promise 的异步函数");
-    }
-    return result;
-  } finally {
-    try {
-      const currentRaw = fs.readFileSync(lockPath, "utf8");
-      const currentData = JSON.parse(currentRaw);
-      if (currentData?.token === token) {
-        fs.rmSync(lockPath, { force: true });
-      }
-    } catch {}
-  }
+    const res = fn();
+    if (res && typeof res.then === "function") throw new Error("withFileLock 仅支持同步回调，禁止传入返回 Promise 的异步函数");
+    return res;
+  } finally { try { if (JSON.parse(fs.readFileSync(lockPath, "utf8"))?.token === token) fs.unlinkSync(lockPath); } catch {} }
 }
 
 export function atomicWriteJson(filePath, obj, { retries = 8 } = {}) {
-  const resolved = path.resolve(filePath);
-  fs.mkdirSync(path.dirname(resolved), { recursive: true });
-  const payload = JSON.stringify(obj, null, 2) + "\n";
-  const rand = Math.random().toString(36).slice(2, 8);
-  const tmp = `${resolved}.tmp.${process.pid}.${Date.now()}.${rand}`;
-
+  const [resolved, payload, tmp] = [path.resolve(filePath), `${JSON.stringify(obj, null, 2)}\n`, `${path.resolve(filePath)}.tmp.${process.pid}.${++tmpSeq}`];
+  let [renamed, lastErr] = [false, null];
   try {
-    fs.writeFileSync(tmp, payload, "utf8");
-    let renamed = false;
-    let lastErr = null;
+    try { fs.writeFileSync(tmp, payload, "utf8"); }
+    catch (e) { if (e?.code !== "ENOENT") throw e; fs.mkdirSync(path.dirname(resolved), { recursive: true }); fs.writeFileSync(tmp, payload, "utf8"); }
     for (let i = 0; i <= retries; i++) {
-      try {
-        fs.renameSync(tmp, resolved);
-        renamed = true;
-        break;
-      } catch (e) {
-        lastErr = e;
-        if (!e || (e.code !== "EPERM" && e.code !== "EBUSY" && e.code !== "EACCES")) {
-          throw e;
-        }
-        sleepSync(15 + i * 15 + Math.floor(Math.random() * 15));
-      }
+      try { fs.renameSync(tmp, resolved); renamed = true; break; }
+      catch (e) { if (!e || !RENAME_RETRY_CODES.has(e.code)) throw e; lastErr = e; sleepSync(15 + i * 15 + Math.floor(Math.random() * 15)); }
     }
-    if (!renamed) {
-      try {
-        fs.writeFileSync(resolved, payload, "utf8");
-      } catch (fallbackErr) {
-        throw lastErr || fallbackErr;
-      }
-    }
-  } finally {
-    try {
-      fs.rmSync(tmp, { force: true });
-    } catch {}
-  }
+    if (!renamed) try { fs.writeFileSync(resolved, payload, "utf8"); } catch (fe) { throw lastErr || fe; }
+  } finally { if (!renamed) try { fs.unlinkSync(tmp); } catch {} }
 }
 
 export function cleanStaleTempFiles(dirPath, maxAgeMs = 60_000) {
-  if (!dirPath || !fs.existsSync(dirPath)) return 0;
-  let removed = 0;
-  const now = Date.now();
-  let entries = [];
-  try {
-    entries = fs.readdirSync(dirPath, { withFileTypes: true });
-  } catch {
-    return 0;
-  }
+  let entries;
+  try { entries = dirPath ? fs.readdirSync(dirPath, { withFileTypes: true }) : []; } catch { return 0; }
+  let [removed, now] = [0, Date.now()];
   for (const ent of entries) {
-    if (!ent.isFile()) continue;
-    const match = ent.name.match(/\.tmp\.(\d+)\.[^.]+/);
-    if (!match) continue;
-    const pid = Number(match[1]);
-    const fullPath = path.join(dirPath, ent.name);
-    let stale = pid > 0 && !isPidAlive(pid);
-    if (!stale) {
-      try {
-        const st = fs.statSync(fullPath);
-        if (now - st.mtimeMs > maxAgeMs) stale = true;
-      } catch {
-        stale = false;
-      }
-    }
-    if (stale) {
-      try {
-        fs.rmSync(fullPath, { force: true });
-        removed += 1;
-      } catch {}
-    }
+    const m = ent.isFile() && ent.name.match(/\.tmp\.(\d+)\.[^.]+/);
+    if (!m) continue;
+    const full = path.join(dirPath, ent.name);
+    let stale = Number(m[1]) > 0 && !isPidAlive(Number(m[1]));
+    if (!stale) try { stale = now - fs.statSync(full).mtimeMs > maxAgeMs; } catch {}
+    if (stale) try { fs.unlinkSync(full); removed++; } catch {}
   }
   return removed;
 }

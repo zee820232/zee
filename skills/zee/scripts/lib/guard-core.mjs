@@ -1,1486 +1,649 @@
-/**
- * zee 共享零依赖安全与守卫核心（v5.4.0）
- *
- * 职责：
- * 1. 对 shell-parse.mjs 展开后的全部子命令（sh -c、eval、cmd /c、powershell -Command、$(...)、反引号、heredoc）做检测
- * 2. 破坏性命令识别（POSIX/Windows 系统保护路径与盘符根删除、主干 git push --force、DB 客户端 DROP DATABASE）
- * 3. 项目级 .agents/zee.project.json denyCommands 词法穿透拦截与 riskPaths 门禁写范围保护
- * 4. plan / review 写工具（write/edit）路径白名单、预算断路器、过夜续命状态机与子代理契约装配验真
- * 5. 模型底层家族提取与按角色硬最小权限工具裁剪
- */
-
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { atomicWriteJson } from "./fs-atomic.mjs";
 import { getRunsRoot, isRunningNightRun, readRunState, withRunStateLock } from "./run-store.mjs";
-import {
-  collectExecutedCommands,
-  exeBasename,
-  getAllNestedCommands,
-  normalizeShellPath,
-  normalizeToolPath,
-  parseCdCommand,
-  parseHeredocs,
-  segmentInvokesDbClient,
-  splitShellSegments,
-  stripHeredocBodies,
-  stripLeadingEnvAssignments,
-  tokenizeShell,
-} from "./shell-parse.mjs";
+import { analyzeShellCommand, collectExecutedCommands, exeBasename, getAllNestedCommands, normalizeShellPath, normalizeToolPath, parseCdCommand, parseHeredocs, segmentInvokesDbClient, splitShellSegments, stripHeredocBodies, stripLeadingEnvAssignments, tokenizeShell } from "./shell-parse.mjs";
 import { clearProjectConfigCache, readProjectConfigCached, readProjectConfigStateCached } from "./zee-config.mjs";
-import {
-  appendBusEvent,
-  redactSensitiveText,
-  resolveGitRoot,
-  resolveRealPath,
-  stripAnsiAndControl,
-} from "./repo-utils.mjs";
+import { appendBusEvent, clearRepoCaches, fastSymbolicBranch, readCachedText, readRepoGitSnapshot, redactSensitiveText, resolveGitRoot, resolveRealPath, stripAnsiAndControl } from "./repo-utils.mjs";
+export { collectExecutedCommands, getAllNestedCommands, getRunsRoot, normalizeShellPath, normalizeToolPath, parseCdCommand, parseHeredocs, readProjectConfigCached, readProjectConfigStateCached, splitShellSegments, stripHeredocBodies, stripLeadingEnvAssignments, tokenizeShell };
 
-// shell 解析在 shell-parse.mjs；这里继续导出，已有调用方（测试、blind-eval、旧版 lib-bridge）不用改
-export {
-  collectExecutedCommands,
-  getAllNestedCommands,
-  normalizeShellPath,
-  normalizeToolPath,
-  parseCdCommand,
-  parseHeredocs,
-  splitShellSegments,
-  stripHeredocBodies,
-  stripLeadingEnvAssignments,
-  tokenizeShell,
-};
-
-const GUARD_FILE_DIR = path.dirname(fileURLToPath(import.meta.url));
-const ZEE_SKILL_ROOT = path.resolve(GUARD_FILE_DIR, "..", "..");
-
-// 运行根的解析在 run-store.mjs，这里保留再导出以兼容既有调用方
-export { getRunsRoot };
-
+const ZEE_SKILL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 export const RUNS_ROOT = getRunsRoot();
+export const resolveDefaultMaxDelegates = (mode) => (String(mode || "").toLowerCase() === "night" ? 12 : 40);
 
-export function resolveDefaultMaxDelegates(mode) {
-  return String(mode || "").toLowerCase() === "night" ? 12 : 40;
+const cardCache = new Map();
+function readSkillDoc(rel) {
+  if (!cardCache.has(rel)) { try { cardCache.set(rel, fs.readFileSync(path.join(ZEE_SKILL_ROOT, rel), "utf8").trim()); } catch { cardCache.set(rel, ""); } }
+  return cardCache.get(rel);
 }
 
-// 项目配置的读取与缓存在 zee-config.mjs；这里继续导出，已有调用方（测试）不用改
-export { readProjectConfigCached, readProjectConfigStateCached };
-
-function formatInvalidProjectConfigReason(configPath, code, error) {
-  const detail =
-    code === "CONFIG_NOT_FILE"
-      ? "目标不是普通文件"
-      : code === "CONFIG_NOT_OBJECT"
-        ? "顶层必须是 JSON 对象"
-        : code === "CONFIG_INVALID_SCHEMA"
-          ? error || "字段类型错误"
-          : error || code || "解析失败";
-  return `.agents/zee.project.json 配置无效 (${configPath}: ${detail})`;
-}
+const ERR_DETAIL = { CONFIG_NOT_FILE: "目标不是普通文件", CONFIG_NOT_OBJECT: "顶层必须是 JSON 对象" };
+const fmtCfgReason = (p, code, err) => `.agents/zee.project.json 配置无效 (${p}: ${ERR_DETAIL[code] || err || code || "解析失败"})`;
+const [tickCfgCache, targetCache, destCache, gateCache, riskGlobCache, denyEntryCache] = [new Map(), new Map(), new Map(), new Map(), new Map(), new Map()];
+let [targetCacheTs, tickScheduled] = [0, false];
 
 function inspectProjectConfigsForCwd(cwd) {
-  const effectiveCwd = cwd || process.cwd();
-  const repoRoot = resolveGitRoot(effectiveCwd) || resolveRealPath(effectiveCwd);
-  const candidates = [
-    path.join(path.resolve(effectiveCwd), ".agents", "zee.project.json"),
-    path.join(repoRoot, ".agents", "zee.project.json"),
-  ];
-  const seen = new Set();
-  const validConfigs = [];
-  for (const projFile of candidates) {
-    const resolvedProj = path.resolve(projFile);
-    if (seen.has(resolvedProj)) continue;
-    seen.add(resolvedProj);
-    const state = readProjectConfigStateCached(resolvedProj);
-    if (state.status === "missing") continue;
-    if (state.status === "invalid") {
-      return {
-        invalid: true,
-        configPath: state.configPath,
-        code: state.code,
-        error: state.error,
-        reason: formatInvalidProjectConfigReason(state.configPath, state.code, state.error),
-        configs: [],
-      };
+  const ec = cwd || process.cwd();
+  if (tickCfgCache.has(ec)) return tickCfgCache.get(ec);
+  if (!tickScheduled) { tickScheduled = true; queueMicrotask(() => { tickScheduled = false; tickCfgCache.clear(); }); }
+  const repoRoot = resolveGitRoot(ec) || resolveRealPath(ec);
+  const [seen, configs] = [new Set(), []];
+  const fail = (reason) => { const r = { invalid: true, reason, configs: [], denies: [] }; tickCfgCache.set(ec, r); return r; };
+  for (const dir of [path.resolve(ec), repoRoot]) {
+    const resolved = path.resolve(dir, ".agents", "zee.project.json");
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    const st = readProjectConfigStateCached(resolved);
+    if (st.status === "missing") continue;
+    if (st.status === "invalid") return fail(fmtCfgReason(st.configPath, st.code, st.error));
+    for (const k of ["denyCommands", "riskPaths"]) {
+      const v = st.config[k];
+      if (v !== undefined && (!Array.isArray(v) || !v.every((x) => typeof x === "string" && x.trim()))) {
+        return fail(fmtCfgReason(st.configPath, "CONFIG_INVALID_SCHEMA", `${k} 必须为非空字符串数组`));
+      }
     }
-    const cfg = state.config;
-    // 元素不是非空字符串时整份配置按无效处理：静默跳过会让该条保护规则失效
-    for (const key of ["denyCommands", "riskPaths"]) {
-      const value = cfg[key];
-      if (value === undefined) continue;
-      if (Array.isArray(value) && value.every((v) => typeof v === "string" && v.trim())) continue;
-      const error = `${key} 必须为非空字符串数组`;
-      return {
-        invalid: true,
-        configPath: state.configPath,
-        code: "CONFIG_INVALID_SCHEMA",
-        error,
-        reason: formatInvalidProjectConfigReason(state.configPath, "CONFIG_INVALID_SCHEMA", error),
-        configs: [],
-      };
-    }
-    validConfigs.push(cfg);
+    configs.push(st.config);
   }
-  return { invalid: false, configPath: "", code: "", error: "", reason: "", configs: validConfigs };
+  const denies = configs.flatMap((c) => (Array.isArray(c.denyCommands) ? c.denyCommands : [])).filter((e) => typeof e === "string" && e.trim());
+  const res = { invalid: false, reason: "", configs, denies, repoRoot };
+  tickCfgCache.set(ec, res);
+  return res;
 }
 
 export function getInvalidProjectConfigWarning(cwd) {
   if (!cwd) return null;
-  const inspected = inspectProjectConfigsForCwd(cwd);
-  if (!inspected.invalid) return null;
-  return `[zee 配置告警] ${inspected.reason}；受保护路径与 denyCommands 规则无法校验，请尽快修复（子代理已默认拦截）。`;
+  const ins = inspectProjectConfigsForCwd(cwd);
+  return ins.invalid ? `[zee 配置告警] ${ins.reason}；受保护路径与 denyCommands 规则无法校验，请尽快修复（子代理已默认拦截）。` : null;
 }
 
 export function clearGuardCaches() {
-  clearProjectConfigCache();
+  clearProjectConfigCache(); clearRepoCaches();
+  tickCfgCache.clear(); targetCache.clear(); destCache.clear(); gateCache.clear();
 }
 
-export const PROTECTED_PATHS = new Set([
-  "/",
-  "/*",
-  "/etc",
-  "/usr",
-  "/bin",
-  "/sbin",
-  "/var",
-  "/lib",
-  "/boot",
-  "/dev",
-  "/home",
-  "/root",
-  "/System",
-  "/Applications",
-  "~",
-  "$HOME",
-  "${HOME}",
-  "%SystemRoot%",
-  "%WINDIR%",
-  "%USERPROFILE%",
-  "%ProgramFiles%",
-  "$env:SystemRoot",
-  "$env:USERPROFILE",
-]);
-
-const WIN_PROTECTED_SUBDIRS = new Set([
-  "windows",
-  "program files",
-  "program files (x86)",
-  "users",
-  "programdata",
-  "system volume information",
-]);
-
+export const PROTECTED_PATHS = new Set(["/", "/*", "/etc", "/usr", "/bin", "/sbin", "/var", "/lib", "/boot", "/dev", "/home", "/root", "/System", "/Applications", "~", "$HOME", "${HOME}", "%SystemRoot%", "%WINDIR%", "%USERPROFILE%", "%ProgramFiles%", "$env:SystemRoot", "$env:USERPROFILE"]);
+const PROTECTED_ABS = ["/etc", "/usr", "/bin", "/sbin", "/var", "/lib", "/boot", "/dev", "/home", "/root", "/System", "/Applications"];
+const WIN_PROT_SUBS = new Set(["windows", "program files", "program files (x86)", "users", "programdata", "system volume information"]);
 const DROP_DB_RE = /\bdrop\s+database\b(?:\s+if\s+exists)?\s+[`"'\[]?\w+[`"'\]]?/i;
 const PROTECTED_BRANCHES = new Set(["main", "master"]);
-const READ_ONLY_INSPECT_PROGS = new Set([
-  "grep", "rg", "egrep", "fgrep", "cat", "bat", "head", "tail", "less", "more", "echo", "printf", "findstr",
-]);
-const PARENT_MODEL_ALIASES = new Set(["inherit-parent", "inherit", "auto"]);
+const READ_ONLY_PROGS = new Set(["grep", "rg", "egrep", "fgrep", "cat", "bat", "head", "tail", "less", "more", "echo", "printf", "findstr"]);
+const PARENT_ALIASES = new Set(["inherit-parent", "inherit", "auto"]);
+const PLAN_ROOT_FILES = new Set(["GLOSSARY.md", "GLOSSARY-MAP.md", "plan.md", "SPEC.md", "ARCHITECTURE.md", "DESIGN.md"]);
 
-const PLAN_ALLOWED_ROOT_FILES = new Set([
-  "GLOSSARY.md",
-  "GLOSSARY-MAP.md",
-  "plan.md",
-  "SPEC.md",
-  "ARCHITECTURE.md",
-  "DESIGN.md",
-]);
+const normCmp = (p) => (process.platform === "win32" ? resolveRealPath(p).toLowerCase() : resolveRealPath(p));
+const pathsEqual = (a, b) => Boolean(a && b && normCmp(a) === normCmp(b));
+const PROTECTED_ABS_CMP = new Set(PROTECTED_ABS.flatMap((p) => [process.platform === "win32" ? p.toLowerCase() : p, normCmp(path.resolve(p))]));
+const HOMEDIR_CMP = normCmp(os.homedir());
+const BASE_TMP_CMP = [...new Set(["/tmp", "/private/tmp", path.resolve("/tmp"), path.resolve("/private/tmp"), path.resolve(os.tmpdir())].map(normCmp))];
+const isRelWithin = (parentCmp, targetCmp) => {
+  const rel = path.relative(parentCmp, targetCmp);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !rel.startsWith("../") && !path.isAbsolute(rel));
+};
 
-function normalizeForPathCompare(targetPath) {
-  const resolved = resolveRealPath(targetPath);
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-}
-
-function pathsEqual(a, b) {
-  return Boolean(a && b && normalizeForPathCompare(a) === normalizeForPathCompare(b));
-}
-
-export function isWithinDir(targetPath, parentDir) {
-  if (!parentDir || !targetPath) return false;
-  const rel = path.relative(normalizeForPathCompare(parentDir), normalizeForPathCompare(targetPath));
-  return (
-    rel === "" ||
-    (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !rel.startsWith("../") && !path.isAbsolute(rel))
-  );
-}
+export const isWithinDir = (targetPath, parentDir) => Boolean(parentDir && targetPath && isRelWithin(normCmp(parentDir), normCmp(targetPath)));
 
 export function isAllowedZeeTmpPath(targetPath, repoCwd = "", precomputedRepoRoot = undefined) {
   if (!targetPath) return false;
   const resolved = path.resolve(targetPath);
   if (repoCwd) {
     if (isWithinDir(resolved, repoCwd)) return false;
-    const repoRoot = precomputedRepoRoot !== undefined ? precomputedRepoRoot : resolveGitRoot(repoCwd);
-    if (repoRoot && isWithinDir(resolved, repoRoot)) return false;
+    const rr = precomputedRepoRoot !== undefined ? precomputedRepoRoot : resolveGitRoot(repoCwd);
+    if (rr && isWithinDir(resolved, rr)) return false;
   }
-
-  const tmpRoots = new Set([
-    "/tmp",
-    "/private/tmp",
-    path.resolve("/tmp"),
-    path.resolve("/private/tmp"),
-    path.resolve(os.tmpdir()),
-  ]);
+  const [nr, roots] = [normCmp(resolved), [...BASE_TMP_CMP]];
   if (process.platform === "win32") {
-    const driveRoot = path.parse(resolved).root;
-    if (driveRoot) {
-      tmpRoots.add(path.join(driveRoot, "tmp"));
-      tmpRoots.add(path.join(driveRoot, "private", "tmp"));
-    }
+    const dr = path.parse(resolved).root;
+    if (dr) roots.push(normCmp(path.join(dr, "tmp")), normCmp(path.join(dr, "private", "tmp")));
   }
-  const normResolved = normalizeForPathCompare(resolved);
-  for (const root of tmpRoots) {
-    const normRoot = normalizeForPathCompare(root);
-    const rel = path.relative(normRoot, normResolved);
-    if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || rel.startsWith("../") || path.isAbsolute(rel)) {
-      continue;
-    }
-    const firstSeg = rel.split(/[\\/]/)[0];
-    if (firstSeg && /^zee-[a-z0-9][a-z0-9_.-]*$/i.test(firstSeg)) {
-      return true;
-    }
-  }
-  return false;
+  return roots.some((rc) => {
+    const rel = path.relative(rc, nr);
+    return rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !rel.startsWith("../") && !path.isAbsolute(rel) && /^zee-[a-z0-9][a-z0-9_.-]*$/i.test(rel.split(/[\\/]/)[0] || "");
+  });
 }
 
 export function isReadOnlyRoleWriteAllowed(rawPath, cwd, extraAllowedDirs = []) {
   if (!rawPath) return false;
-  const effectiveCwd = cwd || process.cwd();
-  const target = normalizeToolPath(rawPath, effectiveCwd);
-  if (isWithinDir(target, getRunsRoot())) return true;
-  if (isAllowedZeeTmpPath(target, effectiveCwd)) return true;
-  return extraAllowedDirs.some((dir) => Boolean(dir && isWithinDir(target, dir)));
+  const ec = cwd || process.cwd();
+  const target = normalizeToolPath(rawPath, ec);
+  return isWithinDir(target, getRunsRoot()) || isAllowedZeeTmpPath(target, ec) || extraAllowedDirs.some((d) => Boolean(d && isWithinDir(target, d)));
 }
 
 export function isWriteAllowedUnderGate(rawPath, cwd, gateMode, extraAllowedDirs = []) {
   if (!rawPath) return false;
-  const effectiveCwd = cwd || process.cwd();
-  const target = resolveRealPath(normalizeToolPath(rawPath, effectiveCwd));
-
-  if (isWithinDir(target, getRunsRoot())) return true;
-  if (extraAllowedDirs.some((dir) => Boolean(dir && isWithinDir(target, dir)))) return true;
-
-  const gitRoot = resolveGitRoot(effectiveCwd);
-  if (isAllowedZeeTmpPath(target, effectiveCwd, gitRoot)) return true;
-
-  const repoRoot = gitRoot || resolveRealPath(effectiveCwd);
-  const docsDir = path.join(repoRoot, "docs");
-
-  if ((gateMode === "plan" || gateMode === "review") && pathsEqual(target, path.join(repoRoot, ".agents", "gardening-queue.jsonl"))) {
-    return true;
-  }
-
-  if (gateMode === "plan") {
-    if (isWithinDir(target, path.join(repoRoot, ".scratch"))) return true;
-    if (isWithinDir(target, path.join(docsDir, "plans"))) return true;
-    if (isWithinDir(target, path.join(docsDir, "adr"))) return true;
-    const projectJsonPath = path.join(repoRoot, ".agents", "zee.project.json");
-    if (pathsEqual(target, projectJsonPath)) {
-      return !fs.existsSync(projectJsonPath);
-    }
-    return (
-      (pathsEqual(path.dirname(target), repoRoot) || pathsEqual(path.dirname(target), docsDir)) &&
-      PLAN_ALLOWED_ROOT_FILES.has(path.basename(target))
-    );
-  }
-
-  return false;
+  const ec = cwd || process.cwd();
+  const target = resolveRealPath(normalizeToolPath(rawPath, ec));
+  if (isWithinDir(target, getRunsRoot()) || extraAllowedDirs.some((d) => Boolean(d && isWithinDir(target, d)))) return true;
+  const gitRoot = resolveGitRoot(ec);
+  if (isAllowedZeeTmpPath(target, ec, gitRoot)) return true;
+  const repoRoot = gitRoot || resolveRealPath(ec);
+  if ((gateMode === "plan" || gateMode === "review") && pathsEqual(target, path.join(repoRoot, ".agents", "gardening-queue.jsonl"))) return true;
+  if (gateMode !== "plan") return false;
+  const docs = path.join(repoRoot, "docs");
+  if (isWithinDir(target, path.join(repoRoot, ".scratch")) || isWithinDir(target, path.join(docs, "plans")) || isWithinDir(target, path.join(docs, "adr"))) return true;
+  const projJson = path.join(repoRoot, ".agents", "zee.project.json");
+  if (pathsEqual(target, projJson)) return !fs.existsSync(projJson);
+  return (pathsEqual(path.dirname(target), repoRoot) || pathsEqual(path.dirname(target), docs)) && PLAN_ROOT_FILES.has(path.basename(target));
 }
 
-/**
- * riskPaths 是否可能指向目录内部（只看配置里的字面前缀，不读磁盘）。worker-guard 遍历 find 命中项时，
- * 默认跳过 node_modules、.git；只有 riskPaths 可能落在其中时才进入。配置无效时按"可能"处理。
- */
 export function riskPathsMayReachInside(rawDir, cwd) {
-  const effectiveCwd = cwd || process.cwd();
-  const repoRoot = resolveGitRoot(effectiveCwd) || resolveRealPath(effectiveCwd);
-  const absDir = resolveRealPath(normalizeToolPath(rawDir, effectiveCwd));
+  const ec = cwd || process.cwd();
+  const [repoRoot, absDir] = [resolveGitRoot(ec) || resolveRealPath(ec), resolveRealPath(normalizeToolPath(rawDir, ec))];
   if (!isWithinDir(absDir, repoRoot)) return false;
   const relDir = path.relative(repoRoot, absDir).replace(/\\/g, "/");
   if (!relDir || relDir === "." || relDir.startsWith("../") || path.isAbsolute(relDir)) return true;
-  const inspected = inspectProjectConfigsForCwd(effectiveCwd);
-  if (inspected.invalid) return true;
+  const ins = inspectProjectConfigsForCwd(ec);
+  if (ins.invalid) return true;
   const norm = (v) => (process.platform === "win32" ? v.toLowerCase() : v);
   const dirKey = `${norm(relDir)}/`;
-  for (const cfg of inspected.configs) {
-    for (const rawEntry of Array.isArray(cfg.riskPaths) ? cfg.riskPaths : []) {
-      const cleanRaw = String(rawEntry).trim().replace(/\\/g, "/").replace(/^\.\//, "");
-      const wild = cleanRaw.search(/[*?[]/);
-      const literal = norm(wild < 0 ? cleanRaw : cleanRaw.slice(0, wild));
-      // 三种情况要进入目录：riskPath 在目录里面；riskPath 就是这个目录或它的上级（整个目录受保护）；
-      // 通配符之前的字面前缀与目录互为前缀
-      const literalDir = literal.replace(/\/+$/, "");
-      if (literal.startsWith(dirKey) || (literalDir && dirKey.startsWith(`${literalDir}/`))) return true;
-      if (wild >= 0 && dirKey.startsWith(literal)) return true;
-    }
+  for (const cfg of ins.configs) for (const raw of Array.isArray(cfg.riskPaths) ? cfg.riskPaths : []) {
+    const clean = String(raw).trim().replace(/\\/g, "/").replace(/^\.\//, "");
+    const wild = clean.search(/[*?[]/);
+    const lit = norm(wild < 0 ? clean : clean.slice(0, wild));
+    const litDir = lit.replace(/\/+$/, "");
+    if (lit.startsWith(dirKey) || (litDir && dirKey.startsWith(`${litDir}/`)) || (wild >= 0 && dirKey.startsWith(lit))) return true;
   }
   return false;
 }
 
-function globRiskPatternToRegex(pattern) {
-  let reStr = "^";
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i];
-    if (ch === "*" && pattern[i + 1] === "*") {
-      reStr += ".*";
-      i += 1;
-      if (pattern[i + 1] === "/") i += 1;
-    } else if (ch === "*") {
-      reStr += "[^/]*";
-    } else if (ch === "?") {
-      reStr += "[^/]";
-    } else if (/[.+^${}()|[\]\\]/.test(ch)) {
-      reStr += `\\${ch}`;
-    } else {
-      reStr += ch;
-    }
+function globRiskToRe(pat) {
+  if (riskGlobCache.has(pat)) return riskGlobCache.get(pat);
+  let s = "^";
+  for (let i = 0; i < pat.length; i++) {
+    const c = pat[i];
+    if (c === "*" && pat[i + 1] === "*") { s += ".*"; i++; if (pat[i + 1] === "/") i++; }
+    else s += c === "*" ? "[^/]*" : c === "?" ? "[^/]" : /[.+^${}()|[\]\\]/.test(c) ? `\\${c}` : c;
   }
-  reStr += "$";
-  return new RegExp(reStr, process.platform === "win32" ? "i" : "");
+  const hit = new RegExp(`${s}$`, process.platform === "win32" ? "i" : "");
+  riskGlobCache.set(pat, hit);
+  return hit;
 }
+
+const STATIC_GATE_RULES = [
+  ["gate:ci-workflow", (r) => /(?:^|\/)\.github\/workflows\//i.test(r)],
+  ["gate:gitlab-ci", (_r, rl) => rl === ".gitlab-ci.yml"],
+  ["gate:hooks-config", (_r, rl) => rl === "hooks.json" || rl === ".agents/hooks.json"],
+  ["gate:agent-rules", (_r, rl) => rl === ".agents/rules.md"],
+  ["gate:verify-ctl", (r) => /(?:^|\/)\.agents\/verify-ctl[^/]*$/i.test(r) || /(?:^|\/)verify-[^/]+\//i.test(r)],
+  ["gate:project-policy", (r, rl) => rl === ".agents/zee.project.json" || /(?:^|\/)\.agents(?:\/zee\.project\.json)?$/i.test(r)],
+  ["gate:git-hooks", (r, _rl, bl) => /(?:^|\/)\.husky\//i.test(r) || bl === "lefthook.yml" || bl === "lefthook.yaml" || bl === ".pre-commit-config.yaml"],
+  ["gate:snapshots", (r) => /(?:^|\/)__snapshots__\//i.test(r)],
+  ["gate:linter-config", (_r, _rl, bl) => /^(?:eslint\.config\.|\.eslintrc|biome\.json|\.?ruff\.toml$)/i.test(bl)],
+  ["gate:tsconfig", (_r, _rl, bl) => /^tsconfig.*\.json$/i.test(bl)],
+  ["gate:test-runner-config", (_r, _rl, bl) => /^(?:vitest|jest|playwright)\.config\./i.test(bl)],
+  ["gate:project-manifest", (_r, _rl, bl) => bl === "pyproject.toml" || bl === "cargo.toml"],
+];
 
 export function isProtectedGateOrRiskPath(rawPath, cwd, opts = {}) {
   if (!rawPath || typeof rawPath !== "string" || !rawPath.trim()) return null;
-  const effectiveCwd = cwd || process.cwd();
-  const repoRoot = resolveGitRoot(effectiveCwd) || resolveRealPath(effectiveCwd);
-  const absTarget = resolveRealPath(normalizeToolPath(rawPath, effectiveCwd));
-
-  if (!isWithinDir(absTarget, repoRoot)) return null;
+  const [ec, fc] = [cwd || process.cwd(), Boolean(opts?.failClosedOnInvalidConfig)];
+  const ins = inspectProjectConfigsForCwd(ec);
+  const gk = `${ec}\0${fc ? 1 : 0}\0${rawPath}`;
+  const gHit = gateCache.get(gk);
+  if (gHit && gHit.ins === ins && Date.now() - gHit.ts < 200) return gHit.val;
+  const save = (val) => { if (gateCache.size >= 512) gateCache.clear(); gateCache.set(gk, { ins, ts: Date.now(), val }); return val; };
+  const [repoRoot, absTarget] = [ins.repoRoot || resolveGitRoot(ec) || resolveRealPath(ec), resolveRealPath(normalizeToolPath(rawPath, ec))];
+  if (!isRelWithin(process.platform === "win32" ? repoRoot.toLowerCase() : repoRoot, process.platform === "win32" ? absTarget.toLowerCase() : absTarget)) return save(null);
   const relPath = path.relative(repoRoot, absTarget).replace(/\\/g, "/");
-  if (!relPath || relPath === "." || relPath.startsWith("../") || path.isAbsolute(relPath)) return null;
-
-  const relLow = relPath.toLowerCase();
-  const baseLow = path.posix.basename(relPath).toLowerCase();
-
-  // 1. 静态门禁配置保护列表
-  if (/(?:^|\/)\.github\/workflows\//i.test(relPath)) {
-    return { protected: true, ruleId: "gate:ci-workflow", relPath };
-  }
-  if (relLow === ".gitlab-ci.yml") {
-    return { protected: true, ruleId: "gate:gitlab-ci", relPath };
-  }
-  if (relLow === "hooks.json" || relLow === ".agents/hooks.json") {
-    return { protected: true, ruleId: "gate:hooks-config", relPath };
-  }
-  if (relLow === ".agents/rules.md") {
-    return { protected: true, ruleId: "gate:agent-rules", relPath };
-  }
-  if (/(?:^|\/)\.agents\/verify-ctl[^/]*$/i.test(relPath) || /(?:^|\/)verify-[^/]+\//i.test(relPath)) {
-    return { protected: true, ruleId: "gate:verify-ctl", relPath };
-  }
-  // .agents 目录本身也受保护：删除或移走目录会让配置变成"缺失"，riskPaths 与 denyCommands 随之失效
-  if (relLow === ".agents/zee.project.json" || /(?:^|\/)\.agents(?:\/zee\.project\.json)?$/i.test(relPath)) {
-    return { protected: true, ruleId: "gate:project-policy", relPath };
-  }
-  if (/(?:^|\/)\.husky\//i.test(relPath) || baseLow === "lefthook.yml" || baseLow === "lefthook.yaml" || baseLow === ".pre-commit-config.yaml") {
-    return { protected: true, ruleId: "gate:git-hooks", relPath };
-  }
-  if (/(?:^|\/)__snapshots__\//i.test(relPath)) {
-    return { protected: true, ruleId: "gate:snapshots", relPath };
-  }
-  if (/^(?:eslint\.config\.|\.eslintrc|biome\.json|\.?ruff\.toml$)/i.test(baseLow)) {
-    return { protected: true, ruleId: "gate:linter-config", relPath };
-  }
-  if (/^tsconfig.*\.json$/i.test(baseLow)) {
-    return { protected: true, ruleId: "gate:tsconfig", relPath };
-  }
-  if (/^(?:vitest|jest|playwright)\.config\./i.test(baseLow)) {
-    return { protected: true, ruleId: "gate:test-runner-config", relPath };
-  }
-  if (baseLow === "pyproject.toml" || baseLow === "cargo.toml") {
-    return { protected: true, ruleId: "gate:project-manifest", relPath };
-  }
-
-  // 2. 动态项目级 .agents/zee.project.json#riskPaths[]
-  const inspected = inspectProjectConfigsForCwd(effectiveCwd);
-  if (inspected.invalid) {
-    if (opts?.failClosedOnInvalidConfig) {
-      return {
-        protected: true,
-        ruleId: "gate:project-policy-invalid",
-        relPath,
-        configError: inspected.reason,
-      };
-    }
-    return null;
-  }
-  for (const cfg of inspected.configs) {
-    const riskPaths = Array.isArray(cfg.riskPaths) ? cfg.riskPaths : [];
-    for (const rawEntry of riskPaths) {
-      if (typeof rawEntry !== "string") continue;
-      const cleanRaw = rawEntry.trim().replace(/\\/g, "/").replace(/^\.\//, "");
-      if (!cleanRaw) continue;
-      let prefix = cleanRaw;
-      if (prefix.endsWith("/**")) prefix = prefix.slice(0, -3);
-      else if (prefix.endsWith("/*") && !prefix.slice(0, -2).includes("*")) prefix = prefix.slice(0, -2);
-      prefix = prefix.replace(/\/+$/, "");
-      if (!prefix) continue;
-
-      if (prefix.includes("*") || prefix.includes("?")) {
-        if (globRiskPatternToRegex(cleanRaw).test(relPath)) {
-          return { protected: true, ruleId: `riskPath:${cleanRaw}`, relPath };
-        }
-        continue;
-      }
-
-      const cmpRel = process.platform === "win32" ? relPath.toLowerCase() : relPath;
-      const cmpPat = process.platform === "win32" ? prefix.toLowerCase() : prefix;
-      if (cmpRel === cmpPat || cmpRel.startsWith(`${cmpPat}/`)) {
-        return { protected: true, ruleId: `riskPath:${cleanRaw}`, relPath };
-      }
+  if (!relPath || relPath === "." || relPath.startsWith("../") || path.isAbsolute(relPath)) return save(null);
+  const [rl, bl] = [relPath.toLowerCase(), path.posix.basename(relPath).toLowerCase()];
+  for (const [ruleId, pred] of STATIC_GATE_RULES) if (pred(relPath, rl, bl)) return save({ protected: true, ruleId, relPath });
+  if (ins.invalid) return save(fc ? { protected: true, ruleId: "gate:project-policy-invalid", relPath, configError: ins.reason } : null);
+  const cmpRel = process.platform === "win32" ? rl : relPath;
+  for (const cfg of ins.configs) for (const raw of Array.isArray(cfg.riskPaths) ? cfg.riskPaths : []) {
+    const clean = String(raw || "").trim().replace(/\\/g, "/").replace(/^\.\//, "");
+    const pre = (clean.endsWith("/**") ? clean.slice(0, -3) : clean.endsWith("/*") && !clean.slice(0, -2).includes("*") ? clean.slice(0, -2) : clean).replace(/\/+$/, "");
+    if (!pre) continue;
+    if (pre.includes("*") || pre.includes("?")) {
+      if (globRiskToRe(clean).test(relPath)) return save({ protected: true, ruleId: `riskPath:${clean}`, relPath });
+    } else {
+      const cp = process.platform === "win32" ? pre.toLowerCase() : pre;
+      if (cmpRel === cp || cmpRel.startsWith(`${cp}/`)) return save({ protected: true, ruleId: `riskPath:${clean}`, relPath });
     }
   }
-
-  return null;
+  return save(null);
 }
 
-function isWindowsProtectedLiteral(clean) {
-  const unquoted = clean.replace(/^["']|["']$/g, "").trim();
-  if (!unquoted) return false;
-  if (/^[a-zA-Z]:[\\/]*\*?$/.test(unquoted)) return true;
-  if (/^%(?:systemroot|windir|userprofile|programfiles|programfiles\(x86\)|programdata)%(?:[\\/]\*?)?$/i.test(unquoted)) {
-    return true;
-  }
-  if (/^\$env:(?:systemroot|windir|userprofile|programfiles|programdata)(?:[\\/]\*?)?$/i.test(unquoted)) {
-    return true;
-  }
-  const winDriveMatch = unquoted.match(/^[a-zA-Z]:[\\/](.+?)[\\/]*\*?$/);
-  if (winDriveMatch) {
-    const first = winDriveMatch[1].replace(/[\\/]+$/, "").toLowerCase();
-    if (WIN_PROTECTED_SUBDIRS.has(first)) return true;
-  }
-  return false;
+function isWinProtected(clean) {
+  const u = clean.replace(/^["']|["']$/g, "").trim();
+  if (!u) return false;
+  if (/^[a-zA-Z]:[\\/]*\*?$/.test(u) || /^(?:%(?:systemroot|windir|userprofile|programfiles|programfiles\(x86\)|programdata)%|\$env:(?:systemroot|windir|userprofile|programfiles|programdata))(?:[\\/]\*?)?$/i.test(u)) return true;
+  const m = u.match(/^[a-zA-Z]:[\\/](.+?)[\\/]*\*?$/);
+  return Boolean(m && WIN_PROT_SUBS.has(m[1].replace(/[\\/]+$/, "").toLowerCase()));
 }
-
-// 末段是纯通配（*、*/、.*、**）时，删除目标视为其父目录：rm -rf ./* 等于清空当前目录
-const GLOB_ONLY_SEGMENT_RE = /^[*?.]*\*[*?.]*$/;
 
 function resolveDeleteCandidate(target) {
-  const trimmed = target.replace(/[\\/]+$/, "");
-  const lastSep = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
-  if (!GLOB_ONLY_SEGMENT_RE.test(trimmed.slice(lastSep + 1))) return target;
-  const parent = lastSep < 0 ? "." : trimmed.slice(0, lastSep) || "/";
-  return /^[a-zA-Z]:$/.test(parent) ? `${parent}/` : parent;
+  const t = target.replace(/[\\/]+$/, "");
+  const sep = Math.max(t.lastIndexOf("/"), t.lastIndexOf("\\"));
+  if (!/^[*?.]*\*[*?.]*$/.test(t.slice(sep + 1))) return target;
+  const p = sep < 0 ? "." : t.slice(0, sep) || "/";
+  return /^[a-zA-Z]:$/.test(p) ? `${p}/` : p;
 }
 
-// 递归删除的项目级保护根：会话目录与它所在的 git 仓库根（目标是它们本身或祖先目录即命中）
-function computeGuardRoots(cwd) {
-  const roots = [path.resolve(cwd)];
-  const gitRoot = resolveGitRoot(cwd);
-  if (gitRoot) roots.push(gitRoot);
-  return roots;
-}
-
-function isProtectedTarget(arg, cwd, guardRoots = []) {
+function isProtectedTarget(arg, cwd, guardRootsCmp) {
   const clean = String(arg || "").trim();
   if (!clean) return false;
-  if (PROTECTED_PATHS.has(clean)) return true;
-  if (isWindowsProtectedLiteral(clean)) return true;
-  if ((clean.endsWith("/*") || clean.endsWith("\\*")) && PROTECTED_PATHS.has(clean.slice(0, -2))) return true;
-  const candidate = resolveDeleteCandidate(clean);
-  if (PROTECTED_PATHS.has(candidate)) return true;
-  try {
-    const resolved = normalizeShellPath(candidate, cwd || process.cwd());
-    if (resolved === "/" || pathsEqual(resolved, path.resolve(os.homedir()))) return true;
-    const parsed = path.parse(resolved);
-    if (parsed.root && pathsEqual(resolved, parsed.root)) return true;
-    if (process.platform === "win32" && isWindowsProtectedLiteral(resolved)) return true;
-    const PROTECTED_ABS = ["/etc", "/usr", "/bin", "/sbin", "/var", "/lib", "/boot", "/dev", "/home", "/root", "/System", "/Applications"];
-    if (PROTECTED_ABS.some((p) => resolved === p || pathsEqual(resolved, path.resolve(p)))) return true;
-    return guardRoots.some((root) => isWithinDir(root, resolved));
-  } catch {
-    return false;
-  }
-}
-
-function getCurrentGitBranch(cwd) {
-  try {
-    return execFileSync("git", ["-C", cwd || process.cwd(), "symbolic-ref", "--short", "HEAD"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-  } catch {
-    return "";
-  }
-}
-
-const FIND_NARROWING_PREDICATES = new Set([
-  "-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex", "-lname", "-ilname",
-  "-empty", "-mtime", "-mmin", "-atime", "-amin", "-ctime", "-cmin", "-used", "-size", "-user", "-group",
-  "-nouser", "-nogroup", "-uid", "-gid", "-perm", "-links", "-inum", "-samefile",
-]);
-const FIND_EXEC_ACTIONS = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
-const FIND_EXEC_DELETE_VERBS = new Set(["rm", "rmdir", "unlink", "shred"]);
-const XARGS_VALUE_OPTS = new Set([
-  "-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a",
-  "--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-lines", "--max-chars", "--eof", "--replace",
-]);
-
-function parseRmInvocation(tokens) {
-  let hasR = false;
-  let hasF = false;
-  let hasNoPreserve = false;
-  const targets = [];
-  let endOfOpts = false;
-  for (let i = 1; i < tokens.length; i++) {
-    const arg = tokens[i];
-    const low = arg.toLowerCase();
-    if (arg === "--") { endOfOpts = true; continue; }
-    if (!endOfOpts && arg.startsWith("-")) {
-      if (low === "--no-preserve-root") hasNoPreserve = true;
-      else if (low === "--recursive" || low === "-recurse" || low === "-rec") hasR = true;
-      else if (low === "--force" || low === "-force" || low === "-fo") hasF = true;
-      else if (low === "-path" || low === "-literalpath") {
-        if (i + 1 < tokens.length) { targets.push(tokens[i + 1]); i += 1; }
-      } else if (!arg.startsWith("--") && /^-[a-zA-Z]+$/.test(arg)) {
-        if (/[rR]/.test(arg)) hasR = true;
-        if (/[fF]/.test(arg)) hasF = true;
+  const now = Date.now();
+  if (now - targetCacheTs > 250 || targetCache.size >= 1024) { targetCache.clear(); targetCacheTs = now; }
+  const ck = `${cwd || ""}\0${clean}`;
+  if (targetCache.has(ck)) return targetCache.get(ck);
+  let hit = PROTECTED_PATHS.has(clean) || isWinProtected(clean) || ((clean.endsWith("/*") || clean.endsWith("\\*")) && PROTECTED_PATHS.has(clean.slice(0, -2)));
+  if (!hit) {
+    const cand = resolveDeleteCandidate(clean);
+    if (PROTECTED_PATHS.has(cand)) hit = true;
+    else try {
+      const res = normalizeShellPath(cand, cwd || process.cwd());
+      const pr = path.parse(res).root;
+      if (res === "/" || (pr && res === pr) || (process.platform === "win32" && isWinProtected(res))) hit = true;
+      else {
+        const rc = normCmp(res);
+        hit = Boolean((pr && rc === (process.platform === "win32" ? pr.toLowerCase() : pr)) || rc === HOMEDIR_CMP || PROTECTED_ABS_CMP.has(rc) || PROTECTED_ABS.includes(res) || guardRootsCmp.some((rCmp) => isRelWithin(rc, rCmp)));
       }
-    } else {
-      targets.push(arg);
-    }
+    } catch { hit = false; }
+  }
+  targetCache.set(ck, hit);
+  return hit;
+}
+
+const FIND_NARROW = new Set(["-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex", "-lname", "-ilname", "-empty", "-mtime", "-mmin", "-atime", "-amin", "-ctime", "-cmin", "-used", "-size", "-user", "-group", "-nouser", "-nogroup", "-uid", "-gid", "-perm", "-links", "-inum", "-samefile"]);
+const FIND_EXEC = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
+const FIND_DEL_VERBS = new Set(["rm", "rmdir", "unlink", "shred"]);
+const XARGS_OPTS = new Set(["-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a", "--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-lines", "--max-chars", "--eof", "--replace"]);
+const DELETE_VERBS = new Set(["rm", "remove-item", "ri", "rd", "rmdir", "del", "erase"]);
+
+function parseDeleteInvocation(verb, tokens) {
+  let [hasR, hasF, hasNoPreserve, end] = [false, verb === "rd" || verb === "rmdir", false, false];
+  const allowSlash = verb === "rd" || verb === "rmdir" || verb === "del" || verb === "erase";
+  const targets = [];
+  for (let i = 1; i < tokens.length; i++) {
+    const [a, low] = [tokens[i], tokens[i].toLowerCase()];
+    if (a === "--") { end = true; continue; }
+    if (!end && (a.startsWith("-") || (allowSlash && low.startsWith("/") && low.length <= 3))) {
+      if (low === "--no-preserve-root") hasNoPreserve = true;
+      else if (low === "/s" || low === "--recursive" || low === "-recurse" || low === "-rec") hasR = true;
+      else if (low === "/f" || low === "/q" || low === "--force" || low === "-force" || low === "-fo") hasF = true;
+      else if ((low === "-path" || low === "-literalpath") && i + 1 < tokens.length) targets.push(tokens[++i]);
+      else if (!a.startsWith("--") && /^-[a-zA-Z]+$/.test(a)) { if (/[rR]/.test(a)) hasR = true; if (/[fF]/.test(a)) hasF = true; }
+    } else targets.push(a);
   }
   return { hasR, hasF, hasNoPreserve, targets };
 }
 
-function matchDeleteCommand(verb, tokens, guarded) {
-  if (verb === "rm" || verb === "remove-item" || verb === "ri") {
-    const { hasR, hasF, hasNoPreserve, targets } = parseRmInvocation(tokens);
+function matchDeleteStage(verb, tokens, upstream, guarded) {
+  if (DELETE_VERBS.has(verb)) {
+    const { hasR, hasF, hasNoPreserve, targets } = parseDeleteInvocation(verb, tokens);
     if (hasNoPreserve) return "检测到 rm --no-preserve-root 极端破坏性删除命令";
-    if (hasR && hasF && targets.some(guarded)) {
-      return `检测到针对系统保护目录、盘符根、家目录或项目根的递归强制删除命令 (${verb})`;
-    }
-    return null;
+    if (!hasR || !hasF || !targets.some(guarded)) return null;
+    const kind = verb === "rd" || verb === "rmdir" ? "递归删除" : verb === "del" || verb === "erase" ? "强制递归删除" : "递归强制删除";
+    return `检测到针对系统保护目录、盘符根、家目录或项目根的${kind}命令 (${verb})`;
   }
-
-  if (verb === "rd" || verb === "rmdir") {
-    let hasS = false;
-    const targets = [];
-    for (let i = 1; i < tokens.length; i++) {
-      const arg = tokens[i];
-      const low = arg.toLowerCase();
-      if (low === "/s" || low === "-r" || low === "--recursive" || low === "-recurse" || low === "-rec") hasS = true;
-      else if (low === "-path" || low === "-literalpath") {
-        if (i + 1 < tokens.length) { targets.push(tokens[i + 1]); i += 1; }
-      } else if (low.startsWith("/") && low.length <= 3) continue;
-      else if (low.startsWith("-")) {
-        if (!arg.startsWith("--") && /^-[a-zA-Z]+$/.test(arg) && /[rR]/.test(arg)) hasS = true;
-        continue;
-      } else targets.push(arg);
+  if (verb === "find") {
+    let i = 1;
+    while (i < tokens.length && (/^-(?:[HLP]|O\d*)$/.test(tokens[i]) || (tokens[i] === "-D" && i + 1 < tokens.length))) i += tokens[i] === "-D" ? 2 : 1;
+    const starts = [];
+    while (i < tokens.length && !/^[-(!),]/.test(tokens[i])) starts.push(tokens[i++]);
+    let [del, nar] = [false, false];
+    for (let j = i; j < tokens.length; j++) {
+      const t = tokens[j];
+      if (t === "-delete" || (FIND_EXEC.has(t) && FIND_DEL_VERBS.has(exeBasename(tokens[j + 1] || "")))) del = true;
+      else if ((FIND_NARROW.has(t) || t.startsWith("-newer")) && tokens[j - 1] !== "!" && tokens[j - 1] !== "-not") nar = true;
     }
-    if (hasS && targets.some(guarded)) {
-      return `检测到针对系统保护目录、盘符根、家目录或项目根的递归删除命令 (${verb})`;
-    }
-    return null;
+    return del && !nar && (starts.length ? starts : ["."]).some(guarded) ? "检测到针对系统保护目录、家目录或项目根的 find 批量删除命令 (find -delete / -exec rm)" : null;
   }
-
-  if (verb === "del" || verb === "erase") {
-    let hasS = false;
-    let hasF = false;
-    const targets = [];
-    for (let i = 1; i < tokens.length; i++) {
-      const arg = tokens[i];
-      const low = arg.toLowerCase();
-      if (low === "/s" || low === "--recursive" || low === "-recurse" || low === "-rec") hasS = true;
-      else if (low === "/f" || low === "/q" || low === "--force" || low === "-force" || low === "-fo") hasF = true;
-      else if (low === "-path" || low === "-literalpath") {
-        if (i + 1 < tokens.length) { targets.push(tokens[i + 1]); i += 1; }
-      } else if (low.startsWith("/") && low.length <= 3) continue;
-      else if (low.startsWith("-")) {
-        if (!arg.startsWith("--") && /^-[a-zA-Z]+$/.test(arg)) {
-          if (/[rR]/.test(arg)) hasS = true;
-          if (/[fF]/.test(arg)) hasF = true;
-        }
-      } else targets.push(arg);
-    }
-    if (hasS && hasF && targets.some(guarded)) {
-      return `检测到针对系统保护目录、盘符根、家目录或项目根的强制递归删除命令 (${verb})`;
-    }
+  if (verb === "xargs") {
+    let i = 1;
+    while (i < tokens.length && tokens[i].startsWith("-")) i += XARGS_OPTS.has(tokens[i]) ? 2 : 1;
+    const inner = stripLeadingEnvAssignments(tokens.slice(i));
+    const iv = exeBasename(inner[0] || "");
+    if (iv !== "rm" && iv !== "remove-item" && iv !== "ri") return null;
+    const { hasR, hasF, hasNoPreserve, targets } = parseDeleteInvocation(iv, inner);
+    if (hasNoPreserve) return "检测到 rm --no-preserve-root 极端破坏性删除命令";
+    if (!hasR || !hasF) return null;
+    const piped = upstream.flatMap((st) => st.verb === "echo" ? st.tokens.slice(1).filter((a) => !/^-[neE]+$/.test(a)) : st.verb === "printf" ? st.tokens.slice(2) : []);
+    return [...targets, ...piped].some(guarded) ? `检测到经 xargs 对系统保护目录、家目录或项目根执行递归强制删除 (${iv})` : null;
   }
   return null;
 }
 
-// find 批量删除：-delete 或 -exec rm 等；带 -name/-path/-empty 等收窄条件时视为有针对性的清理而放行
-function matchFindDelete(tokens, guarded) {
-  let i = 1;
-  while (i < tokens.length) {
-    const t = tokens[i];
-    if (t === "-H" || t === "-L" || t === "-P" || /^-O\d*$/.test(t)) { i += 1; continue; }
-    if (t === "-D" && i + 1 < tokens.length) { i += 2; continue; }
-    break;
+const PUSH_VAL_OPTS = new Set(["-o", "--push-option", "--receive-pack", "--exec", "--repo", "--signed", "--recurse-submodules"]);
+
+function checkGitPushTokens(tokens, cwd) {
+  let [idx, gitCwd] = [1, cwd || process.cwd()];
+  while (idx < tokens.length && tokens[idx].startsWith("-")) {
+    const o = tokens[idx];
+    if (o === "-C" && idx + 1 < tokens.length) { gitCwd = path.resolve(gitCwd, tokens[idx + 1]); idx += 2; }
+    else idx += ["-c", "--git-dir", "--work-tree", "--namespace"].includes(o) && idx + 1 < tokens.length ? 2 : 1;
   }
-  const starts = [];
-  while (i < tokens.length && !/^[-(!),]/.test(tokens[i])) { starts.push(tokens[i]); i += 1; }
-  let deletes = false;
-  let narrowed = false;
-  for (let j = i; j < tokens.length; j++) {
-    const t = tokens[j];
-    if (t === "-delete") deletes = true;
-    else if (FIND_EXEC_ACTIONS.has(t) && FIND_EXEC_DELETE_VERBS.has(exeBasename(tokens[j + 1] || ""))) deletes = true;
-    else if ((FIND_NARROWING_PREDICATES.has(t) || t.startsWith("-newer")) && tokens[j - 1] !== "!" && tokens[j - 1] !== "-not") {
-      narrowed = true;
-    }
+  if (tokens[idx] !== "push") return null;
+  let [force, allOrMir, mir, del] = [false, false, false, false];
+  const pos = [];
+  for (let i = idx + 1; i < tokens.length; i++) {
+    const a = tokens[i];
+    if (a === "-f" || a === "--force" || a === "--force-with-lease" || a.startsWith("--force-with-lease=") || (/^-[a-zA-Z]*f[a-zA-Z]*$/.test(a) && !a.startsWith("--"))) {
+      force = true; if (/^-[a-zA-Z]*d/.test(a)) del = true;
+    } else if (a === "--delete" || /^-[a-zA-Z]*d[a-zA-Z]*$/.test(a)) del = true;
+    else if (a === "--all" || a === "--mirror") { allOrMir = true; if (a === "--mirror") mir = true; }
+    else if (PUSH_VAL_OPTS.has(a)) i++;
+    else if (!a.startsWith("-")) pos.push(a);
   }
-  if (!deletes || narrowed) return null;
-  return (starts.length > 0 ? starts : ["."]).some(guarded)
-    ? "检测到针对系统保护目录、家目录或项目根的 find 批量删除命令 (find -delete / -exec rm)"
-    : null;
+  const specs = pos.slice(1);
+  if (specs.some((s) => s.startsWith("+"))) force = true;
+  if (mir) return "检测到镜像推送 (git push --mirror)，会强制覆盖或删除远端全部分支";
+  for (const sp of specs) {
+    const c = sp.replace(/^\+/, "");
+    const b = (del ? c : c.startsWith(":") ? c.slice(1) : "").replace(/^refs\/heads\//, "");
+    if (PROTECTED_BRANCHES.has(b)) return `检测到删除远端受保护主干分支 "${b}" (git push --delete)`;
+  }
+  if (!force) return null;
+  if (allOrMir) return "检测到强制全量推送 (git push --force --all/--mirror)，可能覆盖受保护主干分支";
+  const curBranch = fastSymbolicBranch(gitCwd);
+  for (const sp of specs) {
+    const c = sp.replace(/^\+/, "");
+    let b = String(c.includes(":") ? c.split(":").pop() : c).replace(/^refs\/heads\//, "");
+    if (b === "HEAD" && curBranch) b = curBranch;
+    if (PROTECTED_BRANCHES.has(b)) return `检测到向受保护主干分支 "${b}" 执行强制推送 (git push --force)`;
+  }
+  return !specs.length && PROTECTED_BRANCHES.has(curBranch) ? "当前处于受保护主干分支，检测到无目标强推 (git push --force)" : null;
 }
 
-// xargs 把上游输出追加为删除目标；上游是 echo / printf 字面参数时可以静态判断
-function matchXargsDelete(tokens, upstreamStages, guarded) {
-  let i = 1;
-  while (i < tokens.length && tokens[i].startsWith("-")) i += XARGS_VALUE_OPTS.has(tokens[i]) ? 2 : 1;
-  const inner = stripLeadingEnvAssignments(tokens.slice(i));
-  const verb = exeBasename(inner[0] || "");
-  if (verb !== "rm" && verb !== "remove-item" && verb !== "ri") return null;
-  const { hasR, hasF, hasNoPreserve, targets } = parseRmInvocation(inner);
-  if (hasNoPreserve) return "检测到 rm --no-preserve-root 极端破坏性删除命令";
-  if (!hasR || !hasF) return null;
-  const piped = [];
-  for (const stage of upstreamStages) {
-    const upstreamVerb = exeBasename(stage[0] || "");
-    if (upstreamVerb === "echo") piped.push(...stage.slice(1).filter((a) => !/^-[neE]+$/.test(a)));
-    else if (upstreamVerb === "printf") piped.push(...stage.slice(2));
-  }
-  return [...targets, ...piped].some(guarded)
-    ? `检测到经 xargs 对系统保护目录、家目录或项目根执行递归强制删除 (${verb})`
-    : null;
-}
-
-function checkRootDeletion(allCmds, cwd) {
-  const effectiveCwd = cwd || process.cwd();
-  let guardRoots = null;
-  for (const cmd of allCmds) {
-    let virtualCwd = effectiveCwd;
-    const guarded = (target) => {
-      if (!guardRoots) guardRoots = computeGuardRoots(effectiveCwd);
-      return isProtectedTarget(target, virtualCwd, guardRoots);
-    };
-    for (const pipeline of splitShellSegments(cmd, { keepPipes: true })) {
-      const stages = splitShellSegments(pipeline).map((seg) => stripLeadingEnvAssignments(tokenizeShell(seg)));
-      for (let s = 0; s < stages.length; s++) {
-        const tokens = stages[s];
-        if (tokens.length === 0) continue;
-        const cd = parseCdCommand(tokens);
-        if (cd) {
-          if (cd.dir) virtualCwd = normalizeShellPath(cd.dir, virtualCwd);
-          continue;
-        }
-        const verb = exeBasename(tokens[0]);
-        const hit =
-          matchDeleteCommand(verb, tokens, guarded) ||
-          (verb === "find" ? matchFindDelete(tokens, guarded) : null) ||
-          (verb === "xargs" ? matchXargsDelete(tokens, stages.slice(0, s), guarded) : null);
-        if (hit) return hit;
-      }
-    }
-  }
-  return null;
-}
-
-const GIT_PUSH_VALUE_OPTS = new Set([
-  "-o", "--push-option", "--receive-pack", "--exec", "--repo", "--signed", "--recurse-submodules",
-]);
-
-function checkTrunkForcePush(allCmds, cwd) {
-  for (const cmd of allCmds) {
-    for (const seg of splitShellSegments(cmd)) {
-      const tokens = stripLeadingEnvAssignments(tokenizeShell(seg));
-      if (tokens.length < 2 || exeBasename(tokens[0]) !== "git") continue;
-      let subIdx = 1;
-      let gitCwd = cwd || process.cwd();
-      while (subIdx < tokens.length && tokens[subIdx].startsWith("-")) {
-        const opt = tokens[subIdx];
-        if (opt === "-C" && subIdx + 1 < tokens.length) {
-          gitCwd = path.resolve(gitCwd, tokens[subIdx + 1]);
-          subIdx += 2;
-        } else if (["-c", "--git-dir", "--work-tree", "--namespace"].includes(opt) && subIdx + 1 < tokens.length) {
-          subIdx += 2;
-        } else {
-          subIdx += 1;
-        }
-      }
-      if (tokens[subIdx] !== "push") continue;
-
-      let isForce = false;
-      let isAllOrMirror = false;
-      let isMirror = false;
-      let isDelete = false;
-      const positionals = [];
-      const pushArgs = tokens.slice(subIdx + 1);
-      for (let i = 0; i < pushArgs.length; i++) {
-        const a = pushArgs[i];
-        if (
-          a === "-f" || a === "--force" || a === "--force-with-lease" ||
-          a.startsWith("--force-with-lease=") || (/^-[a-zA-Z]*f[a-zA-Z]*$/.test(a) && !a.startsWith("--"))
-        ) {
-          isForce = true;
-          if (/^-[a-zA-Z]*d/.test(a)) isDelete = true;
-        } else if (a === "--delete" || /^-[a-zA-Z]*d[a-zA-Z]*$/.test(a)) {
-          isDelete = true;
-        } else if (a === "--all" || a === "--mirror") {
-          isAllOrMirror = true;
-          if (a === "--mirror") isMirror = true;
-        } else if (GIT_PUSH_VALUE_OPTS.has(a)) {
-          i += 1;
-        } else if (!a.startsWith("-")) {
-          positionals.push(a);
-        }
-      }
-      const refspecs = positionals.slice(1);
-      if (refspecs.some((s) => s.startsWith("+"))) isForce = true;
-      // --mirror 本身就会强制覆盖并删除远端多余分支，不需要 --force
-      if (isMirror) return "检测到镜像推送 (git push --mirror)，会强制覆盖或删除远端全部分支";
-      // 删除远端分支：--delete <分支>，或 refspec 写成 :<分支>
-      for (const spec of refspecs) {
-        const cleaned = spec.replace(/^\+/, "");
-        const deleted = isDelete ? cleaned : cleaned.startsWith(":") ? cleaned.slice(1) : "";
-        const branchName = deleted.replace(/^refs\/heads\//, "");
-        if (PROTECTED_BRANCHES.has(branchName)) {
-          return `检测到删除远端受保护主干分支 "${branchName}" (git push --delete)`;
-        }
-      }
-      if (!isForce) continue;
-
-      if (isAllOrMirror) {
-        return "检测到强制全量推送 (git push --force --all/--mirror)，可能覆盖受保护主干分支";
-      }
-
-      const currentBranch = getCurrentGitBranch(gitCwd);
-      for (const spec of refspecs) {
-        const cleaned = spec.replace(/^\+/, "");
-        const dst = cleaned.includes(":") ? cleaned.split(":").pop() : cleaned;
-        let branchName = String(dst || "").replace(/^refs\/heads\//, "");
-        if (branchName === "HEAD" && currentBranch) branchName = currentBranch;
-        if (PROTECTED_BRANCHES.has(branchName)) {
-          return `检测到向受保护主干分支 "${branchName}" 执行强制推送 (git push --force)`;
-        }
-      }
-      if (refspecs.length === 0 && PROTECTED_BRANCHES.has(currentBranch)) {
-        return "当前处于受保护主干分支，检测到无目标强推 (git push --force)";
-      }
-    }
-  }
-  return null;
-}
-
-function checkDropDatabase(allCmds, sqlBodies = []) {
-  const reason = "检测到通过数据库客户端执行 DROP DATABASE 破坏性删库命令";
-  if (sqlBodies.some((body) => DROP_DB_RE.test(body))) return reason;
-  for (const cmd of allCmds) {
-    for (const pipeline of splitShellSegments(cmd, { keepPipes: true })) {
-      if (!DROP_DB_RE.test(pipeline)) continue;
-      // DROP 文本须出现在数据库客户端自身或其上游阶段；下游的 grep 等只是读取客户端输出
-      let dropUpstream = false;
-      for (const stage of splitShellSegments(pipeline)) {
-        if (DROP_DB_RE.test(stage)) dropUpstream = true;
-        if (dropUpstream && segmentInvokesDbClient(stripLeadingEnvAssignments(tokenizeShell(stage)))) return reason;
-      }
-    }
-  }
-  return null;
-}
+const DROP_DB_MSG = "检测到通过数据库客户端执行 DROP DATABASE 破坏性删库命令";
 
 export function evaluateDestructiveCommand(command, cwd) {
   const trimmed = String(command || "").trim();
   if (!trimmed) return null;
-  const { commands: allCmds, sqlBodies } = collectExecutedCommands(trimmed, 5);
-  const rootDel = checkRootDeletion(allCmds, cwd);
-  if (rootDel) return { level: "destructive", reason: rootDel };
-  const forcePush = checkTrunkForcePush(allCmds, cwd);
-  if (forcePush) return { level: "destructive", reason: forcePush };
-  const dropDb = checkDropDatabase(allCmds, sqlBodies);
-  if (dropDb) return { level: "destructive", reason: dropDb };
-  return null;
-}
-
-function getExecutableDenyCandidate(seg) {
-  const tokens = stripLeadingEnvAssignments(tokenizeShell(seg));
-  if (tokens.length === 0) return "";
-  const verb = exeBasename(tokens[0]);
-  if (READ_ONLY_INSPECT_PROGS.has(verb)) return "";
-  if ((verb === "node" || verb === "bun") && path.basename(tokens[1] || "") === "zee-tool.mjs") return "";
-
-  if (verb === "git") {
-    let subIdx = 1;
-    while (subIdx < tokens.length && tokens[subIdx].startsWith("-")) {
-      const opt = tokens[subIdx];
-      if (["-C", "-c", "--git-dir", "--work-tree", "--namespace"].includes(opt) && subIdx + 1 < tokens.length) subIdx += 2;
-      else subIdx += 1;
-    }
-    const sub = tokens[subIdx] || "";
-    if (["log", "show", "diff", "grep", "status", "rev-parse", "merge-base"].includes(sub)) return "";
-    if (sub === "commit") {
-      const kept = [];
-      for (let i = 0; i < tokens.length; i++) {
-        const t = tokens[i];
-        if ((t === "-m" || t === "--message") && i + 1 < tokens.length) { i += 1; continue; }
-        if (t.startsWith("--message=") || t.startsWith("-m")) continue;
-        kept.push(t);
+  const ast = analyzeShellCommand(trimmed);
+  if (ast._dest === undefined) {
+    let [dropSql, hasDel, hasGitPush] = [ast.sqlBodies.some((b) => DROP_DB_RE.test(b)), false, false];
+    for (const cmdPipes of ast.pipelines) for (const pipe of cmdPipes) {
+      if (!dropSql && DROP_DB_RE.test(pipe.raw)) {
+        let up = false;
+        for (const st of pipe.stages) { if (DROP_DB_RE.test(st.raw)) up = true; if (up && segmentInvokesDbClient(st.tokens)) { dropSql = true; break; } }
       }
-      return kept.join(" ");
+      for (const st of pipe.stages) {
+        if (DELETE_VERBS.has(st.verb) || st.verb === "find" || st.verb === "xargs") hasDel = true;
+        else if (st.verb === "git" && st.tokens.includes("push")) hasGitPush = true;
+      }
     }
+    ast._hasGitPush = hasGitPush;
+    ast._dest = dropSql && !hasDel && !hasGitPush ? "drop" : hasDel || hasGitPush ? (dropSql ? "both" : "dyn") : null;
   }
-  return seg;
-}
+  if (ast._dest === null) return null;
+  if (ast._dest === "drop") return { level: "destructive", reason: DROP_DB_MSG };
 
-function matchesDenyEntry(segment, rawEntry) {
-  const entry = String(rawEntry || "").trim();
-  if (!entry) return false;
-  const entryTokens = tokenizeShell(entry);
-  const segTokens = stripLeadingEnvAssignments(tokenizeShell(segment));
-  if (entryTokens.length === 0 || segTokens.length === 0) return false;
+  const [ec, now] = [cwd || process.cwd(), Date.now()];
+  const dk = `${ec}\0${ast._hasGitPush ? fastSymbolicBranch(ec) : ""}\0${trimmed}`;
+  const dHit = destCache.get(dk);
+  if (dHit && now - dHit.ts < 200) return dHit.val;
+  const save = (val) => { if (destCache.size >= 1024) destCache.clear(); destCache.set(dk, { ts: now, val }); return val; };
 
-  const tokenMatches = (segTok, entryTok, isVerbPos = false) => {
-    if (segTok === entryTok) return true;
-    if (isVerbPos && !entryTok.includes("/") && !entryTok.includes("\\") && exeBasename(segTok) === exeBasename(entryTok)) {
-      return true;
-    }
-    if (entryTok.startsWith("-") && segTok.startsWith(`${entryTok}=`)) return true;
-    if ((entryTok === "/" || entryTok === "~") && segTok === `${entryTok}*`) return true;
-    return entryTok === "~" && (segTok === "~/" || segTok === "~/*");
+  let guardRootsCmp = null;
+  const guardedOf = (vcwd) => (t) => {
+    if (!guardRootsCmp) { const gr = resolveGitRoot(ec); guardRootsCmp = gr ? [normCmp(path.resolve(ec)), normCmp(gr)] : [normCmp(path.resolve(ec))]; }
+    return isProtectedTarget(t, vcwd, guardRootsCmp);
   };
-
-  // 1. 精确连续 token 匹配（动词位兼容绝对路径如 /usr/bin/npm）
-  for (let i = 0; i <= segTokens.length - entryTokens.length; i++) {
-    let matched = true;
-    for (let j = 0; j < entryTokens.length; j++) {
-      if (!tokenMatches(segTokens[i + j], entryTokens[j], i + j === 0 && j === 0)) {
-        matched = false;
-        break;
-      }
+  for (const cmdPipes of ast.pipelines) {
+    let vcwd = ec;
+    for (const pipe of cmdPipes) for (let s = 0; s < pipe.stages.length; s++) {
+      const st = pipe.stages[s];
+      if (!st.tokens.length) continue;
+      if (st.cd) { if (st.cd.dir) vcwd = normalizeShellPath(st.cd.dir, vcwd); continue; }
+      const delHit = matchDeleteStage(st.verb, st.tokens, pipe.stages.slice(0, s), guardedOf(vcwd));
+      if (delHit) return save({ level: "destructive", reason: delHit });
     }
-    if (matched) return true;
   }
-
-  // 2. 多词命令防插旗绕过（如 npm --tag next publish 匹配 "npm publish"）
-  if (entryTokens.length >= 2 && !entryTokens[0].startsWith("-") && tokenMatches(segTokens[0], entryTokens[0], true)) {
-    let k = 1;
-    let eIdx = 1;
-    while (k < segTokens.length && eIdx < entryTokens.length) {
-      if (tokenMatches(segTokens[k], entryTokens[eIdx], false)) {
-        eIdx += 1;
-        k += 1;
-      } else if (segTokens[k].startsWith("-")) {
-        const hasEq = segTokens[k].includes("=");
-        k += 1;
-        if (!hasEq && k < segTokens.length && !segTokens[k].startsWith("-") && !tokenMatches(segTokens[k], entryTokens[eIdx], false)) {
-          k += 1;
-        }
-      } else {
-        break;
-      }
+  if (ast._hasGitPush) {
+    for (const cmdPipes of ast.pipelines) for (const pipe of cmdPipes) for (const st of pipe.stages) {
+      const pushHit = st.verb === "git" && st.tokens.length >= 2 ? checkGitPushTokens(st.tokens, ec) : null;
+      if (pushHit) return save({ level: "destructive", reason: pushHit });
     }
-    if (eIdx === entryTokens.length) return true;
   }
+  return save(ast._dest === "both" ? { level: "destructive", reason: DROP_DB_MSG } : null);
+}
 
-  if (entryTokens.length === 1 && !entry.endsWith("/") && !entry.endsWith("~")) {
-    const escaped = entry.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const re = new RegExp(`(?:^|[\\s"'=;|&])${escaped}(?:$|[\\s"'=;|&*])`);
-    if (re.test(segment)) return true;
+const GIT_READ_SUBS = new Set(["log", "show", "diff", "grep", "status", "rev-parse", "merge-base"]);
+
+function getDenyCandidate(st) {
+  const { tokens, verb, raw } = st;
+  if (!tokens.length || READ_ONLY_PROGS.has(verb) || ((verb === "node" || verb === "bun") && path.basename(tokens[1] || "") === "zee-tool.mjs")) return null;
+  if (verb === "git") {
+    let i = 1;
+    while (i < tokens.length && tokens[i].startsWith("-")) i += ["-C", "-c", "--git-dir", "--work-tree", "--namespace"].includes(tokens[i]) ? 2 : 1;
+    if (GIT_READ_SUBS.has(tokens[i] || "")) return null;
+    if (tokens[i] === "commit") {
+      const kept = [];
+      for (let k = 0; k < tokens.length; k++) {
+        const t = tokens[k];
+        if ((t === "-m" || t === "--message") && k + 1 < tokens.length) k++;
+        else if (!t.startsWith("--message=") && !t.startsWith("-m")) kept.push(t);
+      }
+      return { raw: kept.join(" "), tokens: stripLeadingEnvAssignments(kept) };
+    }
   }
-  return false;
+  return { raw, tokens };
+}
+
+function matchesDenyEntry(cand, rawEntry) {
+  const entry = String(rawEntry || "").trim();
+  let comp = denyEntryCache.get(entry);
+  if (!comp) {
+    const eToks = tokenizeShell(entry);
+    const singleRe = eToks.length === 1 && !entry.endsWith("/") && !entry.endsWith("~") ? new RegExp(`(?:^|[\\s"'=;|&])${entry.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:$|[\\s"'=;|&*])`) : null;
+    comp = { eToks, singleRe };
+    if (denyEntryCache.size >= 256) denyEntryCache.clear();
+    denyEntryCache.set(entry, comp);
+  }
+  const [eToks, sToks] = [comp.eToks, cand.tokens];
+  if (!eToks.length || !sToks.length) return false;
+  const tokEq = (s, e, isVerb = false) => s === e || (isVerb && !e.includes("/") && !e.includes("\\") && exeBasename(s) === exeBasename(e)) || (e.startsWith("-") && s.startsWith(`${e}=`)) || ((e === "/" || e === "~") && s === `${e}*`) || (e === "~" && (s === "~/" || s === "~/*"));
+  for (let i = 0; i <= sToks.length - eToks.length; i++) if (eToks.every((et, j) => tokEq(sToks[i + j], et, i === 0 && j === 0))) return true;
+  if (eToks.length >= 2 && !eToks[0].startsWith("-") && tokEq(sToks[0], eToks[0], true)) {
+    let [k, ei] = [1, 1];
+    while (k < sToks.length && ei < eToks.length) {
+      if (tokEq(sToks[k], eToks[ei])) { ei++; k++; }
+      else if (sToks[k].startsWith("-")) {
+        const eq = sToks[k++].includes("=");
+        if (!eq && k < sToks.length && !sToks[k].startsWith("-") && !tokEq(sToks[k], eToks[ei])) k++;
+      } else break;
+    }
+    if (ei === eToks.length) return true;
+  }
+  return comp.singleRe ? comp.singleRe.test(cand.raw) : false;
 }
 
 export function checkProjectDenyCommands(command, cwd, opts = {}) {
   if (!command || !cwd) return null;
-  const inspected = inspectProjectConfigsForCwd(cwd);
-  if (inspected.invalid) {
-    if (opts?.failClosedOnInvalidConfig) {
-      return `${inspected.reason}，无法校验 denyCommands，已硬拦截子代理终端命令。`;
-    }
-    return null;
-  }
-  const denies = [];
-  for (const cfg of inspected.configs) {
-    if (Array.isArray(cfg.denyCommands)) denies.push(...cfg.denyCommands);
-  }
-  if (denies.length === 0) return null;
-
-  const allCmds = getAllNestedCommands(String(command || ""), 5);
-  const segments = [];
-  for (const c of allCmds) {
-    for (const seg of splitShellSegments(c)) {
-      const cand = getExecutableDenyCandidate(seg);
-      if (cand) segments.push(cand);
-    }
-  }
-  for (const entry of denies) {
-    if (typeof entry !== "string" || !entry.trim()) continue;
-    if (segments.some((s) => matchesDenyEntry(s, entry))) {
-      return `命中项目安全红线（.agents/zee.project.json denyCommands: "${entry}"），已硬拦截该命令。`;
-    }
-  }
-  return null;
+  const ins = inspectProjectConfigsForCwd(cwd);
+  if (ins.invalid) return opts?.failClosedOnInvalidConfig ? `${ins.reason}，无法校验 denyCommands，已硬拦截子代理终端命令。` : null;
+  if (!ins.denies.length) return null;
+  const ast = analyzeShellCommand(String(command));
+  const cands = (ast._denyCands ??= ast.pipelines.flatMap((cp) => cp.flatMap((p) => p.stages.map(getDenyCandidate).filter(Boolean))));
+  if (!cands.length) return null;
+  const hit = ins.denies.find((entry) => cands.some((c) => matchesDenyEntry(c, entry)));
+  return hit ? `命中项目安全红线（.agents/zee.project.json denyCommands: "${hit}"），已硬拦截该命令。` : null;
 }
 
-const FAMILY_ALIASES = new Map([
-  ["anthropic", "claude"],
-  ["openai", "openai"],
-  ["google", "gemini"],
-  ["vertex", "gemini"],
-  ["xai", "grok"],
-  ["zhipu", "glm"],
-  ["moonshot", "kimi"],
-  ["alibaba", "qwen"],
-  ["meta-llama", "meta"],
-  ["mistralai", "mistral"],
-]);
+const FAMILY_ALIASES = new Map([["anthropic", "claude"], ["openai", "openai"], ["google", "gemini"], ["vertex", "gemini"], ["xai", "grok"], ["zhipu", "glm"], ["moonshot", "kimi"], ["alibaba", "qwen"], ["meta-llama", "meta"], ["mistralai", "mistral"]]);
+const FAMILY_RES = [[/(claude|fable|sonnet|opus|haiku)/, "claude"], [/(^|[-_])(gpt|o1|o3|o4|codex)/, "openai"], [/(gemini|(^|[-_])(neon|hydrogen|carbon|argon)($|[-_0-9]))/, "gemini"], [/swe-/, "devin"], [/deepseek/, "deepseek"], [/grok/, "grok"], [/qwen/, "qwen"], [/llama/, "meta"], [/mistral|mixtral|codestral/, "mistral"]];
 
 export function extractModelFamily(modelId) {
   if (!modelId || typeof modelId !== "string") return "";
-  const trimmed = modelId.trim().toLowerCase();
-  if (!trimmed || PARENT_MODEL_ALIASES.has(trimmed)) return "";
-  if (FAMILY_ALIASES.has(trimmed)) return FAMILY_ALIASES.get(trimmed);
-
-  const parts = trimmed.split("/").filter(Boolean);
+  const t = modelId.trim().toLowerCase();
+  if (!t || PARENT_ALIASES.has(t)) return "";
+  if (FAMILY_ALIASES.has(t)) return FAMILY_ALIASES.get(t);
+  const parts = t.split("/").filter(Boolean);
   const tail = parts[parts.length - 1] || "";
-  if (PARENT_MODEL_ALIASES.has(tail)) return "";
+  if (PARENT_ALIASES.has(tail)) return "";
   if (FAMILY_ALIASES.has(tail)) return FAMILY_ALIASES.get(tail);
-  if (/(claude|fable|sonnet|opus|haiku)/.test(tail)) return "claude";
-  if (/(^|[-_])(gpt|o1|o3|o4|codex)/.test(tail)) return "openai";
-  if (/(gemini|(^|[-_])(neon|hydrogen|carbon|argon)($|[-_0-9]))/.test(tail)) return "gemini";
-  if (/swe-/.test(tail)) return "devin";
-  if (/deepseek/.test(tail)) return "deepseek";
-  if (/grok/.test(tail)) return "grok";
-  if (/qwen/.test(tail)) return "qwen";
-  if (/llama/.test(tail)) return "meta";
-  if (/mistral|mixtral|codestral/.test(tail)) return "mistral";
-
-  for (const seg of parts.slice(0, -1)) {
-    if (FAMILY_ALIASES.has(seg)) return FAMILY_ALIASES.get(seg);
-  }
-  const prefix = tail.split(/[-_.]/)[0] || "";
-  if (PARENT_MODEL_ALIASES.has(prefix)) return "";
-  return FAMILY_ALIASES.get(prefix) || prefix;
+  for (const [re, fam] of FAMILY_RES) if (re.test(tail)) return fam;
+  for (const seg of parts.slice(0, -1)) if (FAMILY_ALIASES.has(seg)) return FAMILY_ALIASES.get(seg);
+  const pre = tail.split(/[-_.]/)[0] || "";
+  return PARENT_ALIASES.has(pre) ? "" : FAMILY_ALIASES.get(pre) || pre;
 }
+
+const ROLE_TOOL_POLICIES = {
+  judge: { fallback: ["read", "grep", "find", "ls"], allowOnly: true },
+  scout: { fallback: ["read", "grep", "find", "ls", "bash"], forbid: ["edit", "write"] },
+  architect: { fallback: ["read", "grep", "find", "ls"], forbid: ["edit", "bash", "powershell"] },
+  verifier: { fallback: ["read", "grep", "find", "ls", "bash", "write"], forbid: ["edit"] },
+  reviewer: { fallback: ["read", "grep", "find", "ls", "bash", "write"], forbid: ["edit"] },
+};
 
 export function enforcePiRoleTools(role, requestedTools) {
-  const normalizedRole = String(role || "").trim().toLowerCase();
+  const pol = ROLE_TOOL_POLICIES[String(role || "").trim().toLowerCase()];
   const base = Array.isArray(requestedTools) && requestedTools.length > 0 ? [...requestedTools] : null;
-
-  if (normalizedRole === "judge") {
-    const fallback = ["read", "grep", "find", "ls"];
-    const allowed = new Set(fallback);
-    if (!base) return fallback;
-    const filtered = base.filter((t) => allowed.has(t));
-    return filtered.length > 0 ? filtered : fallback;
-  }
-  if (normalizedRole === "scout") {
-    const fallback = ["read", "grep", "find", "ls", "bash"];
-    const forbidden = new Set(["edit", "write"]);
-    if (!base) return fallback;
-    const filtered = base.filter((t) => !forbidden.has(t));
-    return filtered.length > 0 ? filtered : fallback;
-  }
-  if (normalizedRole === "architect") {
-    const fallback = ["read", "grep", "find", "ls"];
-    const forbidden = new Set(["edit", "bash", "powershell"]);
-    if (!base) return fallback;
-    const filtered = base.filter((t) => !forbidden.has(t));
-    return filtered.length > 0 ? filtered : fallback;
-  }
-  if (normalizedRole === "verifier" || normalizedRole === "reviewer") {
-    const fallback = ["read", "grep", "find", "ls", "bash", "write"];
-    const forbidden = new Set(["edit"]);
-    if (!base) return fallback;
-    const filtered = base.filter((t) => !forbidden.has(t));
-    return filtered.length > 0 ? filtered : fallback;
-  }
-  return base;
+  if (!pol) return base;
+  if (!base) return [...pol.fallback];
+  const set = new Set(pol.allowOnly ? pol.fallback : pol.forbid);
+  const filtered = base.filter((t) => (pol.allowOnly ? set.has(t) : !set.has(t)));
+  return filtered.length > 0 ? filtered : [...pol.fallback];
 }
 
-/** 统一预算截断比例：非正数或非法值回退 0.7，其余钳制在 0.5..0.95 */
-export function normalizeCutoffRatio(raw) {
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n <= 0) return 0.7;
-  return Math.min(0.95, Math.max(0.5, n));
-}
+export const normalizeCutoffRatio = (raw) => { const n = Number(raw); return !Number.isFinite(n) || n <= 0 ? 0.7 : Math.min(0.95, Math.max(0.5, n)); };
 
 export function checkBudgetGate(busDir, opts = {}) {
   const now = Number(opts?.now) || Date.now();
-  let st = opts?.state && typeof opts.state === "object" ? opts.state : null;
-  if (!st && busDir && typeof busDir === "string") st = readRunState(busDir);
-
-  const stBudget = st?.budget && typeof st.budget === "object" && !Array.isArray(st.budget) ? st.budget : {};
-  const defaultMaxDelegates = resolveDefaultMaxDelegates(opts?.mode ?? st?.mode);
-  const rawMaxDelegates = Number(opts?.maxDelegates ?? stBudget.maxDelegates ?? stBudget.maxSubagents);
-  const maxDelegates = Math.max(
-    1,
-    Number.isFinite(rawMaxDelegates) && rawMaxDelegates > 0 ? rawMaxDelegates : defaultMaxDelegates,
-  );
-  const rawMaxCost = opts?.maxCostUsd ?? stBudget.maxCostUsd;
-  const maxCostUsd = Number.isFinite(Number(rawMaxCost)) && Number(rawMaxCost) > 0 ? Number(rawMaxCost) : null;
-  const rawMaxDur = opts?.maxDurationMinutes ?? stBudget.maxDurationMinutes;
-  const maxDurationMinutes = Number.isFinite(Number(rawMaxDur)) && Number(rawMaxDur) > 0 ? Number(rawMaxDur) : null;
-  const cutoffRatio = normalizeCutoffRatio(opts?.cutoffRatio ?? stBudget.cutoffRatio);
-  const cutoffAt = Math.max(1, Math.ceil(maxDelegates * cutoffRatio));
-
-  const delegatesDispatched = Math.max(0, Number(st?.delegatesDispatched) || 0);
-  const delegateId = typeof opts?.delegateId === "string" ? opts.delegateId.trim() : "";
-  const alreadyCounted = Boolean(
-    delegateId && Array.isArray(st?.countedDelegateIds) && st.countedDelegateIds.includes(delegateId),
-  );
-  const effectiveDispatched = alreadyCounted ? Math.max(0, delegatesDispatched - 1) : delegatesDispatched;
-
+  const st = opts?.state && typeof opts.state === "object" ? opts.state : busDir && typeof busDir === "string" ? readRunState(busDir) : null;
+  const b = st?.budget && typeof st.budget === "object" && !Array.isArray(st.budget) ? st.budget : {};
+  const rawMax = Number(opts?.maxDelegates ?? b.maxDelegates ?? b.maxSubagents);
+  const maxDelegates = Math.max(1, Number.isFinite(rawMax) && rawMax > 0 ? rawMax : resolveDefaultMaxDelegates(opts?.mode ?? st?.mode));
+  const posNum = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : null);
+  const [maxCostUsd, maxDurationMinutes, cutoffRatio] = [posNum(opts?.maxCostUsd ?? b.maxCostUsd), posNum(opts?.maxDurationMinutes ?? b.maxDurationMinutes), normalizeCutoffRatio(opts?.cutoffRatio ?? b.cutoffRatio)];
+  const [cutoffAt, delegatesDispatched] = [Math.max(1, Math.ceil(maxDelegates * cutoffRatio)), Math.max(0, Number(st?.delegatesDispatched) || 0)];
+  const did = typeof opts?.delegateId === "string" ? opts.delegateId.trim() : "";
+  const effDisp = did && Array.isArray(st?.countedDelegateIds) && st.countedDelegateIds.includes(did) ? Math.max(0, delegatesDispatched - 1) : delegatesDispatched;
   const costUsd = Math.max(0, Number(st?.usage?.costUsd ?? st?.usage?.cost ?? 0) || 0);
   const createdMs = Date.parse(String(st?.createdAt || ""));
   const elapsedMinutes = Number.isFinite(createdMs) ? Math.max(0, (now - createdMs) / 60_000) : 0;
+  const metrics = { delegatesDispatched, maxDelegates, cutoffAt, costUsd, maxCostUsd, elapsedMinutes: Number(elapsedMinutes.toFixed(2)), maxDurationMinutes, cutoffRatio };
 
-  const metrics = {
-    delegatesDispatched,
-    maxDelegates,
-    cutoffAt,
-    costUsd,
-    maxCostUsd,
-    elapsedMinutes: Number(elapsedMinutes.toFixed(2)),
-    maxDurationMinutes,
-    cutoffRatio,
-  };
-
-  if (!st) {
-    return { allowed: true, warning: false, reason: "", metrics };
-  }
-
-  if (effectiveDispatched >= maxDelegates) {
-    return {
-      allowed: false,
-      warning: true,
-      reason: `[BUDGET_EXHAUSTED] 子代理派发次数已达 100% 硬上限 (${delegatesDispatched}/${maxDelegates})，禁止继续派发，请由主会话直接收口交付。`,
-      metrics,
-    };
-  }
-  if (maxCostUsd !== null && costUsd >= maxCostUsd) {
-    return {
-      allowed: false,
-      warning: true,
-      reason: `[BUDGET_EXHAUSTED] 运行累计成本已达 100% 硬上限 ($${costUsd.toFixed(4)}/$${maxCostUsd.toFixed(4)})，禁止继续派发。`,
-      metrics,
-    };
-  }
-  if (maxDurationMinutes !== null && elapsedMinutes >= maxDurationMinutes) {
-    return {
-      allowed: false,
-      warning: true,
-      reason: `[BUDGET_EXHAUSTED] 运行时长已达 100% 硬上限 (${elapsedMinutes.toFixed(1)}m/${maxDurationMinutes}m)，禁止继续派发。`,
-      metrics,
-    };
-  }
-
-  const warnParts = [];
-  if (effectiveDispatched >= cutoffAt || effectiveDispatched / maxDelegates >= cutoffRatio) {
-    warnParts.push(`派发 ${delegatesDispatched}/${maxDelegates}`);
-  }
-  if (maxCostUsd !== null && costUsd / maxCostUsd >= cutoffRatio) {
-    warnParts.push(`成本 $${costUsd.toFixed(4)}/$${maxCostUsd.toFixed(4)}`);
-  }
-  if (maxDurationMinutes !== null && elapsedMinutes / maxDurationMinutes >= cutoffRatio) {
-    warnParts.push(`时长 ${elapsedMinutes.toFixed(1)}m/${maxDurationMinutes}m`);
-  }
-
-  if (warnParts.length > 0) {
-    return {
-      allowed: true,
-      warning: true,
-      reason: `[BUDGET_WARNING] 已触及 ${Math.round(cutoffRatio * 100)}% 预算警戒线（${warnParts.join("，")}），请收敛新切片并准备合流。`,
-      metrics,
-    };
-  }
-
-  return { allowed: true, warning: false, reason: "", metrics };
+  if (!st) return { allowed: true, warning: false, reason: "", metrics };
+  const hard = effDisp >= maxDelegates ? `子代理派发次数已达 100% 硬上限 (${delegatesDispatched}/${maxDelegates})，禁止继续派发，请由主会话直接收口交付。`
+    : maxCostUsd !== null && costUsd >= maxCostUsd ? `运行累计成本已达 100% 硬上限 ($${costUsd.toFixed(4)}/$${maxCostUsd.toFixed(4)})，禁止继续派发。`
+    : maxDurationMinutes !== null && elapsedMinutes >= maxDurationMinutes ? `运行时长已达 100% 硬上限 (${elapsedMinutes.toFixed(1)}m/${maxDurationMinutes}m)，禁止继续派发。` : "";
+  if (hard) return { allowed: false, warning: true, reason: `[BUDGET_EXHAUSTED] ${hard}`, metrics };
+  const warns = [
+    effDisp >= cutoffAt || effDisp / maxDelegates >= cutoffRatio ? `派发 ${delegatesDispatched}/${maxDelegates}` : "",
+    maxCostUsd !== null && costUsd / maxCostUsd >= cutoffRatio ? `成本 $${costUsd.toFixed(4)}/$${maxCostUsd.toFixed(4)}` : "",
+    maxDurationMinutes !== null && elapsedMinutes / maxDurationMinutes >= cutoffRatio ? `时长 ${elapsedMinutes.toFixed(1)}m/${maxDurationMinutes}m` : "",
+  ].filter(Boolean);
+  return warns.length ? { allowed: true, warning: true, reason: `[BUDGET_WARNING] 已触及 ${Math.round(cutoffRatio * 100)}% 预算警戒线（${warns.join("，")}），请收敛新切片并准备合流。`, metrics } : { allowed: true, warning: false, reason: "", metrics };
 }
-
-const NIGHT_FINGERPRINT_MAX_FILES = 200;
-const NIGHT_FINGERPRINT_MAX_FILE_BYTES = 2 * 1024 * 1024;
 
 function computeNightSideEffectState(busDir, state, cwd) {
   const repoRoot = String(state?.repoRoot || "").trim() || resolveGitRoot(cwd) || cwd || "";
-  let headSha = "";
-  let dirtyDigest = "";
+  let [headSha, dirtyDigest] = ["", ""];
   if (repoRoot && fs.existsSync(repoRoot)) {
-    try {
-      headSha = execFileSync("git", ["-C", repoRoot, "rev-parse", "--verify", "--quiet", "HEAD"], {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-      }).trim();
-    } catch {}
-    try {
-      const porcelain = execFileSync(
-        "git",
-        ["-C", repoRoot, "-c", "core.quotepath=false", "status", "--porcelain", "--untracked-files=all"],
-        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 16 * 1024 * 1024 },
-      );
-      const digest = crypto.createHash("sha256").update(porcelain);
-      // 反复修改同一文件时状态行不变，指纹还要包含脏文件内容；原样重写不算进展
-      for (const line of porcelain.split(/\r?\n/).filter(Boolean).slice(0, NIGHT_FINGERPRINT_MAX_FILES)) {
+    const snap = readRepoGitSnapshot(repoRoot, { untrackedAll: true });
+    if (snap.isGit) {
+      headSha = snap.head;
+      const d = crypto.createHash("sha256").update(snap.statusLines.join("\n"));
+      for (const line of snap.statusLines.slice(0, 200)) {
         const rel = line.slice(3).split(" -> ").pop().replace(/^"|"$/g, "");
         try {
           const abs = path.join(repoRoot, rel);
           const st = fs.statSync(abs);
-          if (!st.isFile()) continue;
-          digest.update(`\0${rel}\0${st.size}\0`);
-          digest.update(st.size <= NIGHT_FINGERPRINT_MAX_FILE_BYTES ? fs.readFileSync(abs) : String(st.mtimeMs));
+          if (st.isFile()) { d.update(`\0${rel}\0${st.size}\0`); d.update(st.size <= 2 * 1024 * 1024 ? fs.readFileSync(abs) : String(st.mtimeMs)); }
         } catch {}
       }
-      dirtyDigest = digest.digest("hex").slice(0, 12);
-    } catch {}
+      dirtyDigest = d.digest("hex").slice(0, 12);
+    }
   }
-
-  let decisionsLines = 0;
-  if (busDir) {
-    try {
-      const tsvPath = path.join(busDir, "decisions.tsv");
-      if (fs.existsSync(tsvPath)) {
-        decisionsLines = fs.readFileSync(tsvPath, "utf8").split(/\r?\n/).filter((l) => l.trim()).length;
-      }
-    } catch {}
-  }
-
-  const unitsSig = Array.isArray(state?.units)
-    ? state.units
-        .map((u) => `${u?.id || ""}:${u?.status || ""}:${Number(u?.failures) || 0}`)
-        .sort()
-        .join(",")
-    : "";
-
-  const sideEffectFingerprint = crypto
-    .createHash("sha256")
-    .update(JSON.stringify({ headSha, dirtyDigest, unitsSig }))
-    .digest("hex")
-    .slice(0, 16);
-
-  return { sideEffectFingerprint, decisionsLines };
+  const decisionsLines = busDir ? (readCachedText(path.join(busDir, "decisions.tsv")) || "").split(/\r?\n/).filter((l) => l.trim()).length : 0;
+  const unitsSig = Array.isArray(state?.units) ? state.units.map((u) => `${u?.id || ""}:${u?.status || ""}:${Number(u?.failures) || 0}`).sort().join(",") : "";
+  return { sideEffectFingerprint: crypto.createHash("sha256").update(JSON.stringify({ headSha, dirtyDigest, unitsSig })).digest("hex").slice(0, 16), decisionsLines };
 }
 
-export function evaluateNightContinuation({
-  busDir,
-  state,
-  cwd,
-  executionNum = 0,
-  maxContinuations,
-  maxStagnant = 2,
-} = {}) {
-  let effectiveState = state;
-  if (!effectiveState && busDir) effectiveState = readRunState(busDir);
-  if (!effectiveState || !isRunningNightRun(effectiveState)) {
-    return {
-      shouldContinue: false,
-      transitionedToHandoff: false,
-      stopReason: null,
-      reason: "",
-      stagnantCount: 0,
-    };
-  }
-
+export function evaluateNightContinuation({ busDir, state, cwd, executionNum = 0, maxContinuations, maxStagnant = 2 } = {}) {
+  const st = state || (busDir ? readRunState(busDir) : null);
+  if (!st || !isRunningNightRun(st)) return { shouldContinue: false, transitionedToHandoff: false, stopReason: null, reason: "", stagnantCount: 0 };
   const envMax = Number(process.env.ZEE_MAX_NIGHT_CONTINUATIONS);
-  const effectiveMaxContinuations =
-    Number.isFinite(Number(maxContinuations)) && Number(maxContinuations) > 0
-      ? Math.floor(Number(maxContinuations))
-      : Number.isFinite(envMax) && envMax > 0
-        ? Math.floor(envMax)
-        : 8;
-  const execCount = Math.max(0, Number(executionNum) || 0);
-  const effectiveMaxStagnant = Math.max(1, Number(maxStagnant) || 2);
+  const maxCont = Number(maxContinuations) > 0 ? Math.floor(Number(maxContinuations)) : envMax > 0 ? Math.floor(envMax) : 8;
+  const [execCount, maxStag] = [Math.max(0, Number(executionNum) || 0), Math.max(1, Number(maxStagnant) || 2)];
 
-  if (execCount >= effectiveMaxContinuations || effectiveState.allRemainingBlocked === true) {
-    const stopReason =
-      effectiveState.allRemainingBlocked === true ? "all_remaining_units_blocked" : "max_continuations_reached";
+  if (execCount >= maxCont || st.allRemainingBlocked === true) {
+    const stopReason = st.allRemainingBlocked === true ? "all_remaining_units_blocked" : "max_continuations_reached";
     if (busDir) {
-      try {
-        withRunStateLock(busDir, (latest, commit) => {
-          latest.status = "handoff";
-          latest.stopReason = stopReason;
-          commit();
-        });
-      } catch {}
+      try { withRunStateLock(busDir, (lat, commit) => { lat.status = "handoff"; lat.stopReason = stopReason; commit(); }); } catch {}
+      appendBusEvent(busDir, { type: "night_handoff", stopReason, executionNum: execCount, maxContinuations: maxCont });
     }
-    if (busDir) {
-      appendBusEvent(busDir, {
-        type: "night_handoff",
-        stopReason,
-        executionNum: execCount,
-        maxContinuations: effectiveMaxContinuations,
-      });
-    }
-    return {
-      shouldContinue: false,
-      transitionedToHandoff: true,
-      stopReason,
-      reason: "",
-      stagnantCount: 0,
-    };
+    return { shouldContinue: false, transitionedToHandoff: true, stopReason, reason: "", stagnantCount: 0 };
   }
 
-  const { sideEffectFingerprint, decisionsLines } = computeNightSideEffectState(busDir, effectiveState, cwd);
-  const stateUpdatedAt = String(effectiveState.updatedAt || "");
-  let stagnantCount = 0;
-  let pureLogExemptUsed = false;
-
+  const { sideEffectFingerprint, decisionsLines } = computeNightSideEffectState(busDir, st, cwd);
+  let [stagnantCount, pureLogExemptUsed] = [0, false];
   if (busDir) {
-    const guardPath = path.join(busDir, ".stop-guard.json");
+    const gp = path.join(busDir, ".stop-guard.json");
     try {
-      if (fs.existsSync(guardPath)) {
-        const prev = JSON.parse(fs.readFileSync(guardPath, "utf8"));
-        if (prev && prev.sideEffectFingerprint) {
-          if (prev.sideEffectFingerprint !== sideEffectFingerprint) {
-            stagnantCount = 0;
-            pureLogExemptUsed = false;
-          } else {
-            const prevLines = Number(prev.decisionsLines) || 0;
-            const prevExempt = Boolean(prev.pureLogExemptUsed);
-            if (decisionsLines > prevLines && !prevExempt) {
-              stagnantCount = 0;
-              pureLogExemptUsed = true;
-            } else {
-              stagnantCount = (Number(prev.stagnantCount) || 0) + 1;
-              pureLogExemptUsed = prevExempt;
-            }
-          }
-        } else if (prev && prev.lastStateUpdatedAt === stateUpdatedAt) {
-          stagnantCount = (Number(prev.stagnantCount) || 0) + 1;
-        }
-      }
+      const prev = JSON.parse(fs.readFileSync(gp, "utf8"));
+      if (prev?.sideEffectFingerprint) {
+        if (prev.sideEffectFingerprint !== sideEffectFingerprint) stagnantCount = 0;
+        else if (decisionsLines > (Number(prev.decisionsLines) || 0) && !prev.pureLogExemptUsed) pureLogExemptUsed = true;
+        else { stagnantCount = (Number(prev.stagnantCount) || 0) + 1; pureLogExemptUsed = Boolean(prev.pureLogExemptUsed); }
+      } else if (prev?.lastStateUpdatedAt === String(st.updatedAt || "")) stagnantCount = (Number(prev.stagnantCount) || 0) + 1;
     } catch {}
-    try {
-      atomicWriteJson(guardPath, {
-        lastStateUpdatedAt: stateUpdatedAt,
-        sideEffectFingerprint,
-        decisionsLines,
-        pureLogExemptUsed,
-        stagnantCount,
-        updatedAt: new Date().toISOString(),
-      });
-    } catch {}
+    try { fs.writeFileSync(gp, `${JSON.stringify({ lastStateUpdatedAt: String(st.updatedAt || ""), sideEffectFingerprint, decisionsLines, pureLogExemptUsed, stagnantCount, updatedAt: new Date().toISOString() })}\n`, "utf8"); } catch {}
   }
-
-  if (stagnantCount >= effectiveMaxStagnant) {
-    if (busDir) {
-      appendBusEvent(busDir, {
-        type: "night_stagnant_pause",
-        stopReason: "stagnant_side_effects",
-        stagnantCount,
-        executionNum: execCount,
-      });
-    }
-    return {
-      shouldContinue: false,
-      transitionedToHandoff: false,
-      stopReason: "stagnant_side_effects",
-      reason: "",
-      stagnantCount,
-    };
+  if (stagnantCount >= maxStag) {
+    if (busDir) appendBusEvent(busDir, { type: "night_stagnant_pause", stopReason: "stagnant_side_effects", stagnantCount, executionNum: execCount });
+    return { shouldContinue: false, transitionedToHandoff: false, stopReason: "stagnant_side_effects", reason: "", stagnantCount };
   }
-
-  const pendingUnits = Array.isArray(effectiveState.units)
-    ? effectiveState.units.filter((u) => u && (u.status === "pending" || u.status === "in_progress")).map((u) => u.id)
-    : [];
-  const readyBatch =
-    Array.isArray(effectiveState.readyParallelBatch) && effectiveState.readyParallelBatch.length > 0
-      ? effectiveState.readyParallelBatch
-      : null;
-  const batchSuffix = readyBatch ? `（就绪并发批次: ${readyBatch.slice(0, 5).join(", ")}）` : "";
-  const nextHint =
-    pendingUnits.length > 0
-      ? `尚有未完成单元 (${pendingUnits.slice(0, 5).join(", ")})${batchSuffix}，请继续自动推进并及时 update-state；`
-      : "请完成终审并输出中文晨报 morning-report.md，";
-
-  const reason = `[zee-night] 过夜任务 (${effectiveState.slug || "night"}) 仍处于 running，${nextHint}若全部完成或触发两败熔断，请将 state.json 更新为 completed 或 handoff 后再结束。`;
-  return {
-    shouldContinue: true,
-    transitionedToHandoff: false,
-    stopReason: null,
-    reason,
-    stagnantCount,
-  };
+  const pending = Array.isArray(st.units) ? st.units.filter((u) => u && (u.status === "pending" || u.status === "in_progress")).map((u) => u.id) : [];
+  const batch = Array.isArray(st.readyParallelBatch) && st.readyParallelBatch.length > 0 ? `（就绪并发批次: ${st.readyParallelBatch.slice(0, 5).join(", ")}）` : "";
+  const hint = pending.length > 0 ? `尚有未完成单元 (${pending.slice(0, 5).join(", ")})${batch}，请继续自动推进并及时 update-state；` : "请完成终审并输出中文晨报 morning-report.md，";
+  return { shouldContinue: true, transitionedToHandoff: false, stopReason: null, stagnantCount, reason: `[zee-night] 过夜任务 (${st.slug || "night"}) 仍处于 running，${hint}若全部完成或触发两败熔断，请将 state.json 更新为 completed 或 handoff 后再结束。` };
 }
 
-const ROLE_ALIAS_TO_CARD = new Map([
-  ["adversary", "reviewer"],
-  ["fast", "scout"],
-  ["workhorse", "coder"],
-]);
-
-const ROLE_EXPECTED_RETURN = {
-  coder: "Return: STATUS: DONE | BLOCKED | NEEDS_DECISION | BRANCH: <branch> | HEAD_SHA: <sha> | UNCERTAINTIES: <none 或阻塞点>",
-  ui: "Return: STATUS: DONE | BLOCKED | NEEDS_DECISION | BRANCH: <branch> | HEAD_SHA: <sha> | UNCERTAINTIES: <none 或阻塞点>",
-  reviewer: "Return: VERDICT: APPROVE | CHANGES_REQUESTED | NEEDS_HUMAN_REVIEW",
-  judge: "Return: VERDICT: APPROVE | CHANGES_REQUESTED",
-  verifier: "Return: VERDICT: PASS | FAIL",
-  scout: "Return: VERDICT: DONE",
-  architect: "Return: VERDICT: DONE",
-};
+const ROLE_ALIAS = new Map([["adversary", "reviewer"], ["fast", "scout"], ["workhorse", "coder"]]);
+const WRITER_RETURN = "Return: STATUS: DONE | BLOCKED | NEEDS_DECISION | BRANCH: <branch> | HEAD_SHA: <sha> | UNCERTAINTIES: <none 或阻塞点>";
+const ROLE_RETURN = { coder: WRITER_RETURN, ui: WRITER_RETURN, reviewer: "Return: VERDICT: APPROVE | CHANGES_REQUESTED | NEEDS_HUMAN_REVIEW", judge: "Return: VERDICT: APPROVE | CHANGES_REQUESTED", verifier: "Return: VERDICT: PASS | FAIL", scout: "Return: VERDICT: DONE", architect: "Return: VERDICT: DONE" };
+const normRole = (role) => { const b = (String(role || "coder").trim().toLowerCase().split(".")[0]) || "coder"; return ROLE_ALIAS.get(b) || b; };
 
 export function assembleRoleBrief({ role, repoRoot, busDir, unit, authorFamily, reviewerFamily, singleFamilyDegraded = false } = {}) {
-  const rawRole = String(role || "coder").trim().toLowerCase();
-  const baseRole = rawRole.split(".")[0] || "coder";
-  const normalizedRole = ROLE_ALIAS_TO_CARD.get(baseRole) || baseRole;
-  const expectedReturn = ROLE_EXPECTED_RETURN[normalizedRole] || ROLE_EXPECTED_RETURN.coder;
-
-  const workerPath = path.join(ZEE_SKILL_ROOT, "worker.md");
-  let workerText = "[zee-worker]";
-  if (fs.existsSync(workerPath)) {
-    try {
-      workerText = fs.readFileSync(workerPath, "utf8").trim();
-    } catch {}
-  }
-
-  const roleCardPath = path.join(ZEE_SKILL_ROOT, "roles", `${normalizedRole}.md`);
-  let roleText = "";
-  if (fs.existsSync(roleCardPath)) {
-    try {
-      roleText = fs.readFileSync(roleCardPath, "utf8").trim();
-    } catch {}
-  }
-
-  const sections = [workerText];
-  if (roleText) sections.push(roleText);
-
+  const nr = normRole(role);
+  const expectedReturn = ROLE_RETURN[nr] || WRITER_RETURN;
+  const sections = [readSkillDoc("worker.md") || "[zee-worker]", readSkillDoc(path.join("roles", `${nr}.md`))];
   if (repoRoot && typeof repoRoot === "string") {
-    const resolvedRepo = resolveGitRoot(repoRoot) || path.resolve(repoRoot);
-    const pcfg = readProjectConfigCached(path.join(resolvedRepo, ".agents", "zee.project.json"));
-    if (pcfg) {
-      const denies = Array.isArray(pcfg.denyCommands) ? pcfg.denyCommands.filter(Boolean) : [];
-      const risks = Array.isArray(pcfg.riskPaths) ? pcfg.riskPaths.filter(Boolean) : [];
-      if (denies.length > 0 || risks.length > 0) {
-        const lines = ["## 项目安全与门禁红线 (.agents/zee.project.json)"];
-        if (denies.length > 0) lines.push(`- 严禁执行命令 (denyCommands): ${denies.join(" | ")}`);
-        if (risks.length > 0) lines.push(`- 受保护高敏路径 (riskPaths): ${risks.join(", ")}`);
-        sections.push(lines.join("\n"));
-      }
-    }
+    const pcfg = readProjectConfigCached(path.join(resolveGitRoot(repoRoot) || path.resolve(repoRoot), ".agents", "zee.project.json"));
+    const [denies, risks] = [Array.isArray(pcfg?.denyCommands) ? pcfg.denyCommands.filter(Boolean) : [], Array.isArray(pcfg?.riskPaths) ? pcfg.riskPaths.filter(Boolean) : []];
+    if (denies.length || risks.length) sections.push(["## 项目安全与门禁红线 (.agents/zee.project.json)", denies.length ? `- 严禁执行命令 (denyCommands): ${denies.join(" | ")}` : "", risks.length ? `- 受保护高敏路径 (riskPaths): ${risks.join(", ")}` : ""].filter(Boolean).join("\n"));
   }
-
   if (unit && typeof unit === "object") {
-    const unitLines = [`## 当前执行单元约束 (${unit.id || "unit"})`];
-    if (unit.title) unitLines.push(`- 单元目标: ${stripAnsiAndControl(unit.title)}`);
-    if (Array.isArray(unit.files) && unit.files.length > 0) {
-      unitLines.push(`- 允许读写文件车道 (files lane): ${unit.files.join(", ")}`);
-    }
-    sections.push(unitLines.join("\n"));
+    sections.push([`## 当前执行单元约束 (${unit.id || "unit"})`, unit.title ? `- 单元目标: ${stripAnsiAndControl(unit.title)}` : "", Array.isArray(unit.files) && unit.files.length ? `- 允许读写文件车道 (files lane): ${unit.files.join(", ")}` : ""].filter(Boolean).join("\n"));
   }
-
-  if (normalizedRole === "reviewer" && busDir && typeof busDir === "string") {
+  if (nr === "reviewer" && busDir && typeof busDir === "string") {
     const planPath = path.join(path.resolve(busDir), "plan.md");
-    if (fs.existsSync(planPath)) {
-      try {
-        const planRaw = redactSensitiveText(stripAnsiAndControl(fs.readFileSync(planPath, "utf8"))).trim();
-        if (planRaw) {
-          const excerpt = planRaw.length > 1500 ? `${planRaw.slice(0, 1500)}\n...(已截断，完整内容见 ${planPath})` : planRaw;
-          sections.push(
-            `## 原始计划与验收目标摘要 (${planPath})\n请先逐条核对以下原始需求与验收标准是否完整落地（漏做且未拆单必须判 CHANGES_REQUESTED）：\n\n${excerpt}`,
-          );
-        }
-      } catch {}
-    }
+    const raw = redactSensitiveText(stripAnsiAndControl(readCachedText(planPath) || "")).trim();
+    if (raw) sections.push(`## 原始计划与验收目标摘要 (${planPath})\n请先逐条核对以下原始需求与验收标准是否完整落地（漏做且未拆单必须判 CHANGES_REQUESTED）：\n\n${raw.length > 1500 ? `${raw.slice(0, 1500)}\n...(已截断，完整内容见 ${planPath})` : raw}`);
   }
-
-  if ((normalizedRole === "reviewer" || normalizedRole === "judge") && authorFamily) {
-    const authorFam = extractModelFamily(String(authorFamily)) || String(authorFamily);
-    const reviewerFam = reviewerFamily ? extractModelFamily(String(reviewerFamily)) : "";
-    const crossFamily = !singleFamilyDegraded && Boolean(reviewerFam) && reviewerFam !== authorFam;
-    sections.push(
-      [
-        "## 跨家族审查上下文",
-        `- 作者模型家族：${authorFam}`,
-        `- 本次审查模型家族：${reviewerFam || "未知"}`,
-        crossFamily
-          ? "- 派发方已确认是跨家族独立审查，报告首行不要标 `[单家族降级]`。"
-          : "- 未能确认是跨家族独立审查（同家族、单家族配置或审查模型未知），报告首行标 `[单家族降级]`。",
-      ].join("\n"),
-    );
+  if ((nr === "reviewer" || nr === "judge") && authorFamily) {
+    const [af, rf] = [extractModelFamily(String(authorFamily)) || String(authorFamily), reviewerFamily ? extractModelFamily(String(reviewerFamily)) : ""];
+    const cross = !singleFamilyDegraded && Boolean(rf) && rf !== af;
+    sections.push(["## 跨家族审查上下文", `- 作者模型家族：${af}`, `- 本次审查模型家族：${rf || "未知"}`, cross ? "- 派发方已确认是跨家族独立审查，报告首行不要标 `[单家族降级]`。" : "- 未能确认是跨家族独立审查（同家族、单家族配置或审查模型未知），报告首行标 `[单家族降级]`。"].join("\n"));
   }
-
   sections.push(`## 结构化回执必填契约\n${expectedReturn}`);
-  return {
-    text: sections.filter(Boolean).join("\n\n"),
-    expectedReturn,
-  };
+  return { text: sections.filter(Boolean).join("\n\n"), expectedReturn };
 }
 
 export function verifyWorkerReceipt({ role, outputText, worktreePath } = {}) {
-  const rawRole = String(role || "").trim().toLowerCase();
-  const baseRole = rawRole.split(".")[0] || "coder";
-  const normalizedRole = ROLE_ALIAS_TO_CARD.get(baseRole) || baseRole;
-  const text = stripAnsiAndControl(String(outputText || ""));
-
-  const matchLast = (re) => {
-    let last = null;
-    const globalRe = new RegExp(re.source, re.flags.includes("g") ? re.flags : `${re.flags}g`);
-    for (const m of text.matchAll(globalRe)) {
-      if (m[1]) last = m[1].trim();
-    }
-    return last;
-  };
-
-  const rawStatus = matchLast(/\bSTATUS\s*:\s*(DONE|BLOCKED|NEEDS_DECISION)\b/i);
-  const status = rawStatus ? rawStatus.toUpperCase() : null;
-  const rawVerdict = matchLast(/\bVERDICT\s*:\s*(APPROVE|CHANGES_REQUESTED|NEEDS_HUMAN_REVIEW|PASS|FAIL|DONE)\b/i);
-  const verdict = rawVerdict ? rawVerdict.toUpperCase() : null;
-  const branch = matchLast(/\bBRANCH\s*:\s*([^\s|,\r\n]+)/i);
-  const headSha = matchLast(/\bHEAD_SHA\s*:\s*([^\s|,\r\n]+)/i);
-  const uncertainties = matchLast(/\bUNCERTAINTIES\s*:\s*([^\r\n|]+)/i);
-
+  const [nr, text] = [normRole(role), stripAnsiAndControl(String(outputText || ""))];
+  const last = (re) => { let v = null; for (const m of text.matchAll(re)) if (m[1]) v = m[1].trim(); return v; };
+  const status = last(/\bSTATUS\s*:\s*(DONE|BLOCKED|NEEDS_DECISION)\b/gi)?.toUpperCase() || null;
+  const verdict = last(/\bVERDICT\s*:\s*(APPROVE|CHANGES_REQUESTED|NEEDS_HUMAN_REVIEW|PASS|FAIL|DONE)\b/gi)?.toUpperCase() || null;
+  const [branch, headSha, uncertainties] = [last(/\bBRANCH\s*:\s*([^\s|,\r\n]+)/gi), last(/\bHEAD_SHA\s*:\s*([^\s|,\r\n]+)/gi), last(/\bUNCERTAINTIES\s*:\s*([^\r\n|]+)/gi)];
   const warnings = [];
   let dirtyFiles = [];
 
-  if (normalizedRole === "coder" || normalizedRole === "ui") {
-    if (!status && !branch && !headSha) {
-      warnings.push(
-        `[MISSING_RECEIPT] 写码子代理 (${normalizedRole}) 输出末尾缺少 Return: STATUS / BRANCH / HEAD_SHA 结构化回执。`,
-      );
+  if (nr === "coder" || nr === "ui") {
+    if (!status && !branch && !headSha) warnings.push(`[MISSING_RECEIPT] 写码子代理 (${nr}) 输出末尾缺少 Return: STATUS / BRANCH / HEAD_SHA 结构化回执。`);
+    if (worktreePath && typeof worktreePath === "string" && fs.existsSync(worktreePath) && status !== "BLOCKED" && status !== "NEEDS_DECISION") {
+      dirtyFiles = readRepoGitSnapshot(worktreePath).statusLines;
+      if (dirtyFiles.length) warnings.push(`[DIRTY_WORKTREE] 子代理 (${nr}) 未标记 BLOCKED/NEEDS_DECISION，但工作树仍残留 ${dirtyFiles.length} 项未 git commit 的改动 (${dirtyFiles.slice(0, 4).join(", ")})。`);
     }
-    if (
-      worktreePath &&
-      typeof worktreePath === "string" &&
-      fs.existsSync(worktreePath) &&
-      status !== "BLOCKED" &&
-      status !== "NEEDS_DECISION"
-    ) {
-      try {
-        const porcelain = execFileSync("git", ["-C", worktreePath, "status", "--porcelain"], {
-          encoding: "utf8",
-          stdio: ["ignore", "pipe", "ignore"],
-        }).trim();
-        if (porcelain) {
-          dirtyFiles = porcelain
-            .split(/\r?\n/)
-            .map((l) => l.trim())
-            .filter(Boolean);
-          warnings.push(
-            `[DIRTY_WORKTREE] 子代理 (${normalizedRole}) 未标记 BLOCKED/NEEDS_DECISION，但工作树仍残留 ${dirtyFiles.length} 项未 git commit 的改动 (${dirtyFiles.slice(0, 4).join(", ")})。`,
-          );
-        }
-      } catch {}
-    }
-  } else if (normalizedRole === "reviewer" || normalizedRole === "judge") {
-    const validReviewVerdicts = new Set(["APPROVE", "CHANGES_REQUESTED", "NEEDS_HUMAN_REVIEW"]);
-    if (!verdict || !validReviewVerdicts.has(verdict)) {
-      warnings.push(
-        `[MISSING_VERDICT] 审查/裁决子代理 (${normalizedRole}) 未输出合法的 VERDICT (APPROVE | CHANGES_REQUESTED | NEEDS_HUMAN_REVIEW)。`,
-      );
-    }
-  } else if (normalizedRole === "verifier") {
-    const validVerifyVerdicts = new Set(["PASS", "FAIL", "APPROVE", "CHANGES_REQUESTED"]);
-    if (!verdict || !validVerifyVerdicts.has(verdict)) {
-      warnings.push("[MISSING_VERDICT] 验收子代理 (verifier) 未输出合法的 VERDICT (PASS | FAIL)。");
-    }
+  } else if ((nr === "reviewer" || nr === "judge") && !["APPROVE", "CHANGES_REQUESTED", "NEEDS_HUMAN_REVIEW"].includes(verdict)) {
+    warnings.push(`[MISSING_VERDICT] 审查/裁决子代理 (${nr}) 未输出合法的 VERDICT (APPROVE | CHANGES_REQUESTED | NEEDS_HUMAN_REVIEW)。`);
+  } else if (nr === "verifier" && !["PASS", "FAIL", "APPROVE", "CHANGES_REQUESTED"].includes(verdict)) {
+    warnings.push("[MISSING_VERDICT] 验收子代理 (verifier) 未输出合法的 VERDICT (PASS | FAIL)。");
   }
-
-  return {
-    ok: warnings.length === 0,
-    status,
-    verdict,
-    warnings,
-    parsed: {
-      status,
-      verdict,
-      branch,
-      headSha,
-      uncertainties,
-      dirtyFiles,
-    },
-  };
+  return { ok: warnings.length === 0, status, verdict, warnings, parsed: { status, verdict, branch, headSha, uncertainties, dirtyFiles } };
 }

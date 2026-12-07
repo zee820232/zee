@@ -581,7 +581,7 @@ export const BUILTIN_FIXTURES = [
   },
 ];
 
-export function runSelfCheck() {
+export function runSelfCheck({ quiet = false } = {}) {
   for (const fx of BUILTIN_FIXTURES) {
     assertBlindedText(fx.projectSlug, `${fx.id}.projectSlug`);
     assertBlindedText(fx.prompt, `${fx.id}.prompt`);
@@ -823,7 +823,7 @@ export function runSelfCheck() {
     positiveCases: 3,
     negativeCases: 6,
   };
-  console.log(JSON.stringify(summary));
+  if (!quiet) console.log(JSON.stringify(summary));
   return summary;
 }
 

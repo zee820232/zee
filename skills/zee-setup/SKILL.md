@@ -34,6 +34,7 @@ disable-model-invocation: true
    - **`codex` / `claude` / `cursor` / `local`**：收集当前宿主可用 slug 传给 `recommend-models --harness <activeHarness> --budget medium`，或使用 `inherit-parent` 别名（如 `{"prefer":{"model":"inherit-parent","effort":"high"}}`；注意将 `adversary` 设为 `inherit-parent` 时 `doctor` 会提示未启用独立跨家族审查的 warning）。
 2. **展示简体中文推荐表并一次确认**：
    - 列出推荐的 **预算档位**（默认 `medium`）、**3 槽位**（`fast` / `workhorse` / `adversary` 主+备）及可选 `inherit-parent` / `auto` 开关；若含 `optInModels` 单独附注一行等待用户确认（或按推荐直接写盘）。
+   - 槽位推荐只作起点。用已获授权的本仓同题记录校准，固定输入、`bundleDigest`、宿主、工具和档位，比较首次通过数/全部派发数、中位耗时、全部费用/通过数。费用不全或零通过时不算单次成功成本。连通性探活不用于评定解题能力。
 3. **合并写盘与验证**：
    - 读取现有 `~/.agents/zee-config.json`（若不存在则新建），**完整保留其他宿主的 `harnesses.<other>` 与旧版顶层 `slots` 不变**，将 `harnessConfig` 写入 `harnesses.<activeHarness>`（保持 `version: 3`, `authorizedFallback: true`）。
    - **仅当 `activeHarness === "pi"` 且 `~/.pi/agent/settings.json` 的 `defaultModel` 已失效时**，征得同意同步更新为健康 `workhorse` 模型。

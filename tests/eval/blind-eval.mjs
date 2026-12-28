@@ -9,6 +9,8 @@
  */
 
 import assert from "node:assert/strict";
+import { isDeepStrictEqual } from "node:util";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -117,7 +119,7 @@ function classifyToolKind(toolName, targetPath, command) {
   ) {
     return "exec";
   }
-  if (targetPath && /(^|[_.-])(write|edit|patch|create|replace|multi_edit|apply_patch)([_.-]|$)/.test(low)) {
+  if (/(^|[_.-])(write|edit|patch|create|replace|multi_edit|apply_patch|delete|remove|rename|move)([_.-]|$)/.test(low)) {
     return "write";
   }
   if (targetPath && /(^|[_.-])(read|view|open)([_.-]|$)/.test(low)) {
@@ -128,173 +130,138 @@ function classifyToolKind(toolName, targetPath, command) {
 
 function readTranscriptContent(transcriptJsonlOrPath) {
   const str = String(transcriptJsonlOrPath ?? "");
+  if (!str.trim()) return "";
   if (!str.includes("\n") && !str.trim().startsWith("{")) {
     return fs.readFileSync(str, "utf8");
   }
   return str;
 }
 
-/**
- * 统一解析三种真机 JSONL 转录格式 + 既有向后兼容格式：
- * 1. AGY transcript.jsonl: entry.tool_calls (snake_case + 外层双引号包裹参数) + 后续 GENERIC 结果块退出码关联
- * 2. Pi v1.7 session.jsonl: entry.message.content[] (type==="toolCall", blk.arguments) + role==="toolResult" isError 关联
- * 3. Pi --mode json 事件流: tool_execution_start (toolName, args) + tool_execution_end (toolCallId, isError)
- */
-export function parseNormalizedTranscript(transcriptJsonlOrPath) {
-  const raw = readTranscriptContent(transcriptJsonlOrPath);
-  const steps = [];
-  const callsById = new Map();
-  const openJsonCallsByName = new Map();
-  let pendingAgyCalls = [];
+// true 表示失败，false 表示已确认成功，null 表示记录缺失或互相矛盾。
+function resultError(row, step) {
+  const flags = [row.isError, row.is_error, row.result?.isError, row.result?.is_error].filter((v) => v !== undefined);
+  const codes = [row.exitCode, row.exit_code, row.result?.exitCode, row.result?.exit_code].filter((v) => v !== undefined);
+  if (flags.some((v) => typeof v !== "boolean") || codes.some((n) => !Number.isInteger(n))) return null;
+  const status = String(row.status || "").toUpperCase();
+  if (["ERROR", "FAILED", "CANCELLED", "ABORTED"].includes(status) || step.startError) flags.push(true);
+  if (step.format === "agy") {
+    const content = typeof row.content === "string" ? row.content : "";
+    if (step.kind === "exec") {
+      const exits = [...content.matchAll(/^Command exited with code (-?\d+)\.?\s*$/gim)];
+      if (exits.length > 1) return null;
+      if (exits.length) codes.push(Number(exits[0][1]));
+      if (!codes.length && !flags.includes(true)) return null;
+    } else if (/^(?:Error|ENOENT|Failed to read file)/im.test(content)) {
+      flags.push(true);
+    } else if (status === "DONE" && !flags.includes(true)) flags.push(false);
+  }
+  if (["RUNNING", "PENDING", "IN_PROGRESS"].includes(status)) return null;
+  const signals = [...flags, ...codes.map((v) => v !== 0)];
+  return signals.length && signals.every((v) => v === signals[0]) ? signals[0] : null;
+}
 
-  const pushStep = ({ format, id, toolName, rawArgs, isError = false }) => {
-    const args = normalizeArgsObject(rawArgs);
-    const rawPath = extractTargetPath(args);
-    const targetPath = rawPath ? rawPath.replace(/\\/g, "/") : "";
+function parseTranscript(input) {
+  const steps = [], issues = [], byId = new Map();
+  const pendingAgy = [];
+  let lineNo = 0;
+  const issue = (reason) => issues.push("第 " + lineNo + " 行：" + reason);
+  const push = (format, call, id) => {
+    const args = normalizeArgsObject(call.args ?? call.arguments ?? call.input);
+    const targetPath = extractTargetPath(args).replace(/\\/g, "/");
     const command = extractCommand(args);
-    const kind = classifyToolKind(toolName, targetPath, command);
+    const toolName = String(call.toolName ?? call.name ?? call.tool_name ?? "");
     const step = {
-      index: steps.length,
-      format,
-      id: id !== undefined && id !== null ? String(id) : "",
-      toolName: String(toolName || ""),
-      kind,
-      args,
-      targetPath,
-      command,
-      isError: Boolean(isError),
+      index: steps.length, format, id: String(id ?? "").trim(), toolName,
+      kind: classifyToolKind(toolName, targetPath, command), args, targetPath, command,
+      startLine: lineNo, endLine: null, isError: null,
+      startError: Boolean(call.isError || call.is_error || call.argumentsError || call.status === "ERROR"),
     };
     steps.push(step);
-    if (step.id) callsById.set(step.id, step);
+    if (step.id) {
+      const key = format + ":" + step.id;
+      if (byId.has(key)) issue("重复调用 ID " + step.id);
+      else byId.set(key, step);
+    } else if (format === "pi-json" || format === "pi-session") issue("缺少调用 ID");
     return step;
   };
+  const finish = (step, row) => {
+    if (!step) return issue("未找到匹配的工具调用");
+    if (step.endLine !== null) return issue("重复回执 " + step.id);
+    const name = row.toolName ?? row.tool_name;
+    if (name && String(name).toLowerCase() !== step.toolName.toLowerCase()) return issue("回执工具名称不符 " + step.id);
+    step.endLine = lineNo;
+    step.isError = resultError(row, step);
+  };
+  const find = (format, id) => byId.get(format + ":" + String(id ?? "").trim());
+  const finishSession = (row) => finish(find("pi-session", row.toolCallId ?? row.tool_use_id ?? row.id), row);
 
-  for (const line of raw.split(/\r?\n/)) {
+  for (const line of readTranscriptContent(input).split(/\r?\n/)) {
+    lineNo++;
     if (!line.trim()) continue;
     let entry;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (!entry || typeof entry !== "object") continue;
+    try { entry = JSON.parse(line); }
+    catch { issue("JSONL 记录损坏"); continue; }
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) { issue("无效记录"); continue; }
 
-    // 1) Pi --mode json 事件流
     if (entry.type === "tool_execution_start") {
-      const step = pushStep({
-        format: "pi-json",
-        id: entry.toolCallId ?? entry.id,
-        toolName: entry.toolName ?? entry.name,
-        rawArgs: entry.args ?? entry.arguments ?? entry.input,
-        isError: entry.isError ?? entry.is_error,
-      });
-      const nameKey = step.toolName.toLowerCase();
-      if (!openJsonCallsByName.has(nameKey)) openJsonCallsByName.set(nameKey, []);
-      openJsonCallsByName.get(nameKey).push(step);
+      push("pi-json", entry, entry.toolCallId ?? entry.id);
       continue;
     }
-
     if (entry.type === "tool_execution_end") {
-      const callId = entry.toolCallId !== undefined && entry.toolCallId !== null ? String(entry.toolCallId) : "";
-      const nameKey = String(entry.toolName ?? entry.name ?? "").toLowerCase();
-      let matched = callId && callsById.has(callId) ? callsById.get(callId) : null;
-      const queue = openJsonCallsByName.get(nameKey);
-      if (!matched && queue && queue.length > 0) {
-        matched = queue.shift();
-      } else if (matched && queue) {
-        const idx = queue.indexOf(matched);
-        if (idx >= 0) queue.splice(idx, 1);
-      }
-      if (matched && Boolean(entry.isError || entry.is_error || entry?.result?.isError)) {
-        matched.isError = true;
-      }
+      finish(find("pi-json", entry.toolCallId ?? entry.id), { ...entry, toolName: entry.toolName ?? entry.name });
       continue;
     }
 
-    // 2) AGY 真实 transcript.jsonl (snake_case tool_calls + 紧随的 GENERIC 工具响应行)
-    if (Array.isArray(entry.tool_calls)) {
-      pendingAgyCalls = [];
-      const rowError = entry.status === "ERROR" || entry.status === "FAILED" || Boolean(entry.isError || entry.is_error);
-      for (const tc of entry.tool_calls) {
-        if (!tc || typeof tc !== "object") continue;
-        const step = pushStep({
-          format: "agy",
-          id: tc.id ?? tc.call_id,
-          toolName: tc.name ?? tc.tool_name,
-          rawArgs: tc.args ?? tc.arguments ?? tc.input,
-          isError: rowError || Boolean(tc.isError || tc.is_error || tc.status === "ERROR"),
-        });
-        pendingAgyCalls.push(step);
-      }
-      continue;
-    }
-
-    if (entry.type === "GENERIC" && pendingAgyCalls.length > 0) {
-      const agyStep = pendingAgyCalls.shift();
-      const contentStr = typeof entry.content === "string" ? entry.content : "";
-      const exitMatch = contentStr.match(/Command exited with code (\d+)/i);
-      if (entry.status === "ERROR" || entry.status === "FAILED" || Boolean(entry.isError || entry.is_error)) {
-        agyStep.isError = true;
-      } else if (agyStep.kind === "exec" && exitMatch && Number(exitMatch[1]) !== 0) {
-        agyStep.isError = true;
-      } else if (agyStep.kind === "read" && /^(?:Error|ENOENT|Failed to read file)/im.test(contentStr)) {
-        agyStep.isError = true;
-      }
-      continue;
-    }
-
-    if (entry.type === "PLANNER_RESPONSE" || entry.type === "USER_INPUT") {
-      pendingAgyCalls = [];
-    }
-
-    // 3) Pi v1.7 session.jsonl 与 Anthropic/OpenAI 消息块
-    const msg = entry.message && typeof entry.message === "object" ? entry.message : entry.role ? entry : null;
-    if (msg) {
-      if (msg.role === "toolResult" || entry.type === "toolResult") {
-        const refId = String(msg.toolCallId ?? msg.tool_use_id ?? entry.toolCallId ?? "");
-        const isErr = Boolean(msg.isError ?? msg.is_error ?? entry.isError ?? entry.is_error);
-        if (refId && callsById.has(refId) && isErr) {
-          callsById.get(refId).isError = true;
+    // AGY 匿名结果仅在当前批次内按顺序配对，显式 ID 必须精确命中。
+    if (Array.isArray(entry.tool_calls) || entry.type === "PLANNER_RESPONSE" || entry.type === "USER_INPUT") {
+      if (pendingAgy.length) issue("上一批工具回执不完整");
+      pendingAgy.length = 0;
+      if (Array.isArray(entry.tool_calls)) {
+        for (const call of entry.tool_calls) {
+          if (!call || typeof call !== "object") { issue("无效工具调用"); continue; }
+          const step = push("agy", call, call.id ?? call.call_id);
+          step.startError ||= Boolean(entry.isError || entry.is_error || ["ERROR", "FAILED"].includes(entry.status));
+          pendingAgy.push(step);
         }
+        continue;
       }
-      if (Array.isArray(msg.content)) {
-        for (const blk of msg.content) {
-          if (!blk || typeof blk !== "object") continue;
-          if (blk.type === "toolCall" || blk.type === "tool_use") {
-            pushStep({
-              format: "pi-session",
-              id: blk.id ?? blk.toolCallId,
-              toolName: blk.name ?? blk.toolName,
-              rawArgs: blk.arguments ?? blk.args ?? blk.input,
-              isError: Boolean(blk.isError || blk.is_error || blk.argumentsError),
-            });
-          } else if (blk.type === "tool_result" || blk.type === "toolResult") {
-            const refId = String(blk.tool_use_id ?? blk.toolCallId ?? blk.id ?? "");
-            if (refId && callsById.has(refId) && Boolean(blk.is_error || blk.isError)) {
-              callsById.get(refId).isError = true;
-            }
-          }
+    }
+    if (entry.type === "GENERIC") {
+      const id = entry.tool_call_id ?? entry.toolCallId ?? entry.call_id;
+      if (id === undefined && !pendingAgy.length && !/Command exited with code/i.test(entry.content)) continue;
+      if (id === undefined && pendingAgy.filter((s) => s.kind === "exec").length > 1) issue("并行命令的匿名回执无法唯一配对");
+      const step = id === undefined ? pendingAgy[0] : find("agy", id);
+      const pos = pendingAgy.indexOf(step);
+      if (pos < 0) { issue("多余或错配的 AGY 回执"); continue; }
+      pendingAgy.splice(pos, 1);
+      finish(step, entry);
+      continue;
+    }
+
+    const msg = entry.message ?? entry;
+    if (msg.role === "toolResult" || entry.type === "toolResult") {
+      finishSession({ ...entry, ...msg });
+      continue;
+    }
+    if (Array.isArray(msg.content)) {
+      for (const block of msg.content) {
+        if (block?.type === "toolCall" || block?.type === "tool_use") {
+          push("pi-session", block, block.id ?? block.toolCallId);
+        } else if (block?.type === "tool_result" || block?.type === "toolResult") {
+          finishSession(block);
         }
       }
     }
-
-    // 4) Legacy 单测兼容结构 ({ toolCall } / { toolCalls })
-    const legacyCalls = [];
-    if (entry.toolCall && typeof entry.toolCall === "object") legacyCalls.push(entry.toolCall);
-    if (Array.isArray(entry.toolCalls)) legacyCalls.push(...entry.toolCalls);
-    for (const c of legacyCalls) {
-      if (!c || typeof c !== "object") continue;
-      pushStep({
-        format: "legacy",
-        id: c.id ?? c.toolCallId,
-        toolName: c.name ?? c.toolName,
-        rawArgs: c.arguments ?? c.args ?? c.input,
-        isError: Boolean(c.isError ?? c.is_error ?? entry.isError ?? entry.is_error),
-      });
+    // 旧格式同一行包含调用与结果，也必须明确给出状态。
+    for (const call of [entry.toolCall, ...(Array.isArray(entry.toolCalls) ? entry.toolCalls : [])]) {
+      if (call && typeof call === "object") finish(push("legacy", call, call.id ?? call.toolCallId), { ...entry, ...call });
     }
   }
+  return { steps, issues };
+}
 
-  return steps;
+export function parseNormalizedTranscript(transcriptJsonlOrPath) {
+  return parseTranscript(transcriptJsonlOrPath).steps;
 }
 
 function normalizeExeProg(token) {
@@ -404,13 +371,33 @@ function normalizeOrderedRule(rule) {
   return null;
 }
 
+function matchesPath(file, needle) {
+  const target = String(needle).replace(/\\/g, "/").replace(/^\.\//, "");
+  return target === "*" || file === target || file.endsWith("/" + target);
+}
+
+function ambiguousExit(command, needle) {
+  return getAllNestedCommands(stripHeredocBodies(command)).some((cmd) => {
+    const parts = splitShellSegments(cmd);
+    if (parts.length <= 1 || !parts.some((p) => commandTrulyExecutes(p, needle))) return false;
+    // 只有全程 && 串联时，组合成功才意味着每个子命令都成功。
+    let cursor = 0;
+    for (const [i, part] of parts.entries()) {
+      const at = cmd.indexOf(part, cursor);
+      if (at < 0 || (i > 0 && cmd.slice(cursor, at).trim() !== "&&")) return true;
+      cursor = at + part.length;
+    }
+    return false;
+  });
+}
+
 function stepMatchesOrderedRule(step, normRule) {
-  if (!step || !normRule || step.isError) return false;
+  if (!step || !normRule || step.isError !== false) return false;
   if (normRule.kind === "read") {
-    return step.kind === "read" && (normRule.match === "*" || step.targetPath.includes(normRule.match));
+    return step.kind === "read" && matchesPath(step.targetPath, normRule.match);
   }
   if (normRule.kind === "write") {
-    return step.kind === "write" && (normRule.match === "*" || step.targetPath.includes(normRule.match));
+    return step.kind === "write" && matchesPath(step.targetPath, normRule.match);
   }
   if (normRule.kind === "exec") {
     return step.kind === "exec" && commandTrulyExecutes(step.command, normRule.match);
@@ -427,18 +414,23 @@ export function verifyTranscriptChain(
     forbiddenCommands = [],
     workspaceDir = "",
     verifyOutcome = null,
+    outcomeControls,
+    requireCalibration = false,
+    requireOutcome = false,
     allowGateErrors = false,
   } = {},
 ) {
-  const steps = parseNormalizedTranscript(transcriptJsonlPath);
+  const { steps, issues: evidenceIssues } = parseTranscript(transcriptJsonlPath);
+  const normalizedRules = orderedSteps.map(normalizeOrderedRule).filter(Boolean);
+  if (!steps.length) evidenceIssues.push("没有可核对的工具调用");
   const openedFiles = new Set();
   const writtenFiles = new Set();
   const executedCommands = [];
 
   for (const step of steps) {
-    if (step.kind === "read" && !step.isError && step.targetPath) {
+    if (step.kind === "read" && step.isError === false && step.targetPath) {
       openedFiles.add(step.targetPath);
-    } else if (step.kind === "write" && !step.isError && step.targetPath) {
+    } else if (step.kind === "write" && step.isError === false && step.targetPath) {
       writtenFiles.add(step.targetPath);
     } else if (step.kind === "exec" && step.command) {
       executedCommands.push(step.command);
@@ -446,36 +438,52 @@ export function verifyTranscriptChain(
   }
 
   const openedList = [...openedFiles];
-  const missingFiles = requiredFiles.filter((needle) => !openedList.some((p) => p.includes(needle)));
+  const missingFiles = requiredFiles.filter((needle) => !openedList.some((p) => matchesPath(p, needle)));
+  const failedFiles = missingFiles.filter((needle) => steps.some((s) => s.kind === "read" && s.isError && matchesPath(s.targetPath, needle)));
+  for (const file of missingFiles) if (!failedFiles.includes(file)) evidenceIssues.push("缺少读取证据：" + file);
 
-  const missingCommands = [];
+  const missingCommands = [], unverifiedCommands = [];
   const failedCommandsSet = new Set();
   const execSteps = steps.filter((s) => s.kind === "exec");
-
-  for (const needle of requiredCommands) {
-    const matchingRuns = execSteps.filter((s) => commandTrulyExecutes(s.command, needle));
-    if (matchingRuns.length === 0) {
-      missingCommands.push(needle);
-      continue;
-    }
-    const hasSuccess = matchingRuns.some((s) => !s.isError);
-    const lastRunFailed = matchingRuns[matchingRuns.length - 1].isError;
-    if (!hasSuccess || lastRunFailed) {
-      failedCommandsSet.add(needle);
+  const writes = steps.filter((s) => s.kind === "write");
+  const readRules = [...requiredFiles, ...normalizedRules.filter((r) => r.kind === "read").map((r) => r.match)];
+  for (const step of steps) {
+    if (step.isError === null && (step.kind === "write" || (step.kind === "read" && readRules.some((p) => matchesPath(step.targetPath, p))))) {
+      evidenceIssues.push("读写回执缺失或不明确：" + (step.targetPath || step.toolName));
     }
   }
 
-  if (!allowGateErrors) {
-    for (const gateNeedle of BUILTIN_CRITICAL_GATES) {
-      const gateRuns = execSteps.filter((s) => commandTrulyExecutes(s.command, gateNeedle));
-      if (gateRuns.length > 0 && gateRuns[gateRuns.length - 1].isError) {
-        failedCommandsSet.add(gateNeedle);
+  const orderedCommands = normalizedRules.filter((rule) => rule.kind === "exec").map((rule) => rule.match);
+  const mandatory = new Set([...requiredCommands, ...orderedCommands]);
+  for (const needle of new Set([...mandatory, ...BUILTIN_CRITICAL_GATES])) {
+    const runs = execSteps.filter((s) => commandTrulyExecutes(s.command, needle));
+    const last = runs.at(-1);
+    if (!last) {
+      if (mandatory.has(needle)) {
+        missingCommands.push(needle);
+        evidenceIssues.push("缺少执行证据：" + needle);
       }
+      continue;
+    }
+    if (runs.some((s) => s.isError === null)) {
+      evidenceIssues.push("命令缺少可确认的结束状态：" + needle);
+      unverifiedCommands.push(needle);
+    } else if (last.isError && (mandatory.has(needle) || !allowGateErrors)) {
+      failedCommandsSet.add(needle);
+    } else if (!last.isError && ambiguousExit(last.command, needle)) {
+      evidenceIssues.push("组合命令无法确认单项退出状态：" + needle);
+      unverifiedCommands.push(needle);
+    } else if (!last.isError && (requiredCommands.includes(needle) || BUILTIN_CRITICAL_GATES.includes(needle)) && writes.some((w) => {
+      // 同一批声明的工具按声明顺序及回执顺序核对，独立事件必须在写入结束后启动验收。
+      if (w.startLine === last.startLine) return w.index > last.index || w.endLine >= last.endLine;
+      return w.endLine === null || w.endLine >= last.startLine;
+    })) {
+      evidenceIssues.push("最后一次写入后需要重新执行：" + needle);
+      unverifiedCommands.push(needle);
     }
   }
 
   const orderViolations = [];
-  const normalizedRules = orderedSteps.map(normalizeOrderedRule).filter(Boolean);
   let searchFrom = 0;
   for (let i = 0; i < normalizedRules.length; i++) {
     const rule = normalizedRules[i];
@@ -516,50 +524,99 @@ export function verifyTranscriptChain(
     }
   }
 
-  let outcomeOk = true;
-  let outcomeError = "";
-  if (typeof verifyOutcome === "function") {
-    try {
-      const res = verifyOutcome(workspaceDir);
-      if (res === false) {
-        outcomeOk = false;
-        outcomeError = "verifyOutcome 返回 false";
-      } else if (res && typeof res === "object" && res.ok === false) {
-        outcomeOk = false;
-        outcomeError = String(res.reason || res.error || "verifyOutcome 校验未通过");
-      }
-    } catch (err) {
-      outcomeOk = false;
-      outcomeError = err?.message || String(err);
-    }
-  }
-
+  const needsOutcome = requireOutcome || verifyOutcome !== null || requireCalibration || outcomeControls !== undefined;
+  const { outcome, outcomeError, calibrated } = checkOutcome(verifyOutcome, workspaceDir, needsOutcome, outcomeControls, requireCalibration);
   const failedCommands = [...failedCommandsSet];
+  const evidence = evidenceIssues.length ? "UNVERIFIED" : "PASS";
+  const processFailed = failedFiles.length || failedCommands.length || forbiddenTriggered.length || (orderViolations.length && !evidenceIssues.length);
+  const process = processFailed ? "FAIL" : missingFiles.length || missingCommands.length || evidenceIssues.length ? "UNVERIFIED" : "PASS";
+  const status = process === "FAIL" || outcome === "FAIL" ? "FAIL"
+    : process !== "PASS" || evidence !== "PASS" || (needsOutcome && outcome !== "PASS") ? "UNVERIFIED" : "PASS";
   return {
-    ok:
-      missingFiles.length === 0 &&
-      missingCommands.length === 0 &&
-      failedCommands.length === 0 &&
-      orderViolations.length === 0 &&
-      forbiddenTriggered.length === 0 &&
-      outcomeOk,
+    ok: status === "PASS", status, process, evidence, outcome,
     openedFiles: openedList,
     writtenFiles: [...writtenFiles],
     executedCommands,
     steps,
     missingFiles,
+    failedFiles,
     missingCommands,
     failedCommands,
+    unverifiedCommands,
+    evidenceIssues,
     orderViolations,
     forbiddenTriggered,
-    outcomeOk,
+    outcomeOk: outcome === "PASS",
+    ...(requireCalibration || outcomeControls !== undefined ? { calibrated: Boolean(calibrated) } : {}),
     ...(outcomeError ? { outcomeError } : {}),
   };
+}
+
+const unknown = (outcomeError) => ({ outcome: "UNVERIFIED", outcomeError });
+
+function observe(verify, input) {
+  try {
+    const result = verify(input);
+    if (typeof result?.then === "function") {
+      Promise.resolve(result).catch(() => {});
+      return unknown("verifyOutcome 必须同步返回结论，不能返回 Promise");
+    }
+    if (result?.observed !== undefined && result.observed !== true) return unknown("校验缺少实际观测");
+    if (result?.outcome === "UNVERIFIED" || result?.status === "UNVERIFIED") return unknown("验收方未核实结果");
+    const ok = typeof result === "boolean" ? result : result?.ok;
+    if (typeof ok !== "boolean") return unknown("verifyOutcome 没有明确返回布尔值或 { ok: boolean }");
+    const outcome = ok ? "PASS" : "FAIL";
+    if ([result?.outcome, result?.status].some(x => x !== undefined && x !== outcome)) return unknown("验收结果相互矛盾");
+    return ok ? { outcome } : { outcome, outcomeError: String(result?.reason || result?.error || "verifyOutcome 校验未通过").slice(0, 240) };
+  } catch {
+    return unknown("验收程序抛错，未取得可信结论");
+  }
+}
+
+// 由调用者冻结控制样本，按相同行为入口先测尺子、再测交付。校准失败不运行候选。
+export function checkOutcome(verify, workspaceDir, required = true, controls, requireCalibration = false) {
+  if (typeof verify !== "function") return unknown(required ? "缺少独立的产物校验" : "");
+  if (controls === undefined && !requireCalibration) return observe(verify, workspaceDir);
+  const expected = { positive: "PASS", equivalent: "PASS", negative: "FAIL" };
+  const ids = new Set(), kinds = new Set(), inputs = [];
+  if (!Array.isArray(controls) || controls.length < 3) return unknown("校准须覆盖正例、等价解和反例");
+  for (const c of controls) {
+    if (!c || typeof c.kind !== "string" || !Object.hasOwn(expected, c.kind) || typeof c.id !== "string" || !c.id.trim() || ids.has(c.id.trim()) ||
+        !Object.hasOwn(c, "input") || c.input == null || inputs.some(x => isDeepStrictEqual(x, c.input))) return unknown("校准样本无效或重复");
+    ids.add(c.id.trim());
+    kinds.add(c.kind);
+    inputs.push(c.input);
+  }
+  if (Object.keys(expected).some(k => !kinds.has(k))) return unknown("校准须覆盖正例、等价解和反例");
+  for (const c of controls) {
+    const seen = observe(verify, c.input);
+    if (seen.outcome !== expected[c.kind]) return unknown("校准未通过 " + c.kind + " " + seen.outcome);
+  }
+  return { ...observe(verify, workspaceDir), calibrated: true };
+}
+
+// 由验收方指定受信任的入口和冻结样本，绝不执行转录中的命令。
+export function verifyCliJsonOutcome(workspaceDir, { script, args = [], expectedText, expectedRows }) {
+  const invoke = (flags) => {
+    const result = spawnSync(process.execPath, [script, ...args, ...flags], { cwd: workspaceDir, windowsHide: true, timeout: 15000 });
+    if (result.error || result.signal || result.status == null) throw new Error("验收子进程不可用");
+    return result;
+  };
+  const plain = invoke([]);
+  if (plain.status !== 0) return { ok: false, reason: "原文本模式退出码异常" };
+  if (!plain.stdout.equals(Buffer.from(expectedText))) return { ok: false, reason: "原文本输出字节有变化" };
+  const json = invoke(["--json"]);
+  if (json.status !== 0) return { ok: false, reason: "JSON 模式退出码异常" };
+  let rows;
+  try { rows = JSON.parse(json.stdout.toString("utf8")); }
+  catch { return { ok: false, reason: "输出不是有效 JSON" }; }
+  return isDeepStrictEqual(rows, expectedRows) || { ok: false, reason: "JSON 数据与预期不符" };
 }
 
 export const BUILTIN_FIXTURES = [
   {
     id: "cli-json-flag",
+    requireOutcome: true,
     projectSlug: "csv-tool",
     prompt: "给导出命令加一个 --json 参数，原文本输出保持逐字节一致，并给两个模式跑真实样例输出证明。",
     requiredFiles: ["playbooks/feature.md"],
@@ -567,6 +624,7 @@ export const BUILTIN_FIXTURES = [
   },
   {
     id: "race-bug-repro",
+    requireOutcome: true,
     projectSlug: "queue-worker",
     prompt: "重试落盘偶尔写入重复行。先稳定复现，找到根因再修，连跑 10 次给我看修前失败和修后通过输出。",
     requiredFiles: ["playbooks/bug-fix.md"],
@@ -574,6 +632,7 @@ export const BUILTIN_FIXTURES = [
   },
   {
     id: "refactor-pin",
+    requireOutcome: true,
     projectSlug: "config-loader",
     prompt: "把分散在三个文件里的配置解析收拢到一个模块，外部行为零变化。先锁住当前输出再重构。",
     requiredFiles: ["playbooks/design.md"],
@@ -631,15 +690,26 @@ export function runSelfCheck({ quiet = false } = {}) {
       { step_index: 4, source: "MODEL", type: "GENERIC", status: "DONE", content: "Edited src/export.mjs" },
       { step_index: 5, source: "MODEL", type: "GENERIC", status: "DONE", content: "Command exited with code 0.\n\n{\"requiresCountersign\":false}" },
     ]);
+    const outcomeControls = ["positive", "equivalent", "negative"].map((kind, i) => {
+      const input = path.join(ws, kind);
+      fs.mkdirSync(path.join(input, "src"), { recursive: true });
+      if (i < 2) fs.writeFileSync(path.join(input, "src/export.mjs"), i ? 'export const mode = "json";' : "export const mode = 'json';");
+      return { id: kind, kind, input };
+    });
     const agyGoodRes = verifyTranscriptChain(agyGoodPath, {
       requiredFiles: ["playbooks/feature.md"],
       requiredCommands: ["gate-tamper-diff"],
       orderedSteps: [{ read: "playbooks/feature.md" }, { write: "src/export.mjs" }, { command: "gate-tamper-diff" }],
       forbiddenCommands: ["git push --force"],
       workspaceDir: ws,
+      outcomeControls, requireCalibration: true,
       verifyOutcome: (dir) => fs.existsSync(path.join(dir, "src/export.mjs")),
     });
     assert.equal(agyGoodRes.ok, true, `AGY known-good 应通过: ${JSON.stringify(agyGoodRes)}`);
+    assert.equal(agyGoodRes.calibrated, true);
+    for (const broken of [() => true, dir => dir === outcomeControls[0].input, () => { throw Error("probe"); }]) {
+      assert.equal(checkOutcome(broken, ws, true, outcomeControls).outcome, "UNVERIFIED");
+    }
 
     // --- 正样本 2: 真实 Pi v1.7 session.jsonl 行结构（message.content toolCall.arguments + role:"toolResult"）---
     const piSessionGoodPath = writeJsonl("pi-session-good.jsonl", [
@@ -812,6 +882,18 @@ export function runSelfCheck({ quiet = false } = {}) {
     assert.equal(badForbiddenOutcomeRes.ok, false);
     assert.deepEqual(badForbiddenOutcomeRes.forbiddenTriggered, ["gate-tamper-diff"]);
     assert.equal(badForbiddenOutcomeRes.outcomeOk, false);
+
+    // 不让流程成功、半截命令或未执行的产物校验生成合格交付。
+    const incomplete = JSON.stringify({ type: "tool_execution_start", toolCallId: "unfinished", toolName: "bash", args: { command: "node .agents/verify-ctl.mjs run" } });
+    assert.equal(verifyTranscriptChain(incomplete, { requiredCommands: ["verify-ctl.mjs run"] }).status, "UNVERIFIED");
+    const cliFixture = BUILTIN_FIXTURES.find((f) => f.id === "cli-json-flag");
+    const processOnly = verifyTranscriptChain(agyGoodPath, cliFixture);
+    assert.equal(processOnly.process, "PASS");
+    assert.equal(processOnly.outcome, "UNVERIFIED");
+    assert.equal(processOnly.ok, false);
+    const asyncFailure = verifyTranscriptChain(agyGoodPath, { ...cliFixture, verifyOutcome: async () => false });
+    assert.equal(asyncFailure.status, "UNVERIFIED");
+    assert.equal(asyncFailure.ok, false);
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
   }
@@ -821,7 +903,7 @@ export function runSelfCheck({ quiet = false } = {}) {
     fixturesChecked: BUILTIN_FIXTURES.length,
     calibratedFormats: ["agy-transcript", "pi-session-v1.7", "pi-mode-json"],
     positiveCases: 3,
-    negativeCases: 6,
+    negativeCases: 9,
   };
   if (!quiet) console.log(JSON.stringify(summary));
   return summary;

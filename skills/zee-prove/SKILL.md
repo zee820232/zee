@@ -67,16 +67,16 @@ disable-model-invocation: true
 
 只改验证本身（模型、驱动脚本、性质、项目内技能），**绝不改业务代码**。
 
-1. **找校验**：读 `doctor` 的 `projectProfile.formalChecks`（指定了技能名就只看它）。没有 sync commit 时用最后一次改动验证文件的提交代替并说明；一个都没有就提示改用 `/zee-prove` 新建。
+1. **找校验**：收口前在原仓库重跑 `<ZEE_TOOL> doctor --repo <repoRoot>`，读最新 `projectProfile.formalChecks`（指定了技能名就只看它）。缺少或无法核实基线时用历史记录辅助排查，仍不能确认就标 `BLOCKED`；一个都没有就提示改用 `/zee-prove` 新建。
 2. **原样先跑一次**，记下退出码。
 3. **看变更**：`git diff <syncCommit>..HEAD -- <覆盖文件>`（含未提交改动用 `git diff <syncCommit> --`）、相关提交信息、被移动/改名的代码、新写入受保护状态的代码。每处归一类：无影响 / 验证已不再描述代码 / 承诺被有意改变（引用提交或文档证据） / 承诺可能被打破。
 4. **按代码更新验证**，不按跑出来的结果反推；上限保持不变。
 5. **重跑**：通过 → 在沙盒里改坏新代码，证明仍能失败；失败 → 把反例在真实代码上回放：回放不出（步骤在真实代码里不可能发生）= 验证写错，修验证；回放得出 = `BUG`，写明引入它的提交、复现步骤和后果，交给 `/zee`（`bug-fix.md`）修，不在本轮改业务代码。
 6. **更新记录**：刷新 Coverage record 与 Sync commit（`BLOCKED` 时不动 sync commit），按项目内技能的说明再跑一次确认。
 
-验证文件的更新与业务修复分成不同提交。输出每个校验一行：结局、依据、命令与退出码。
+验证更新与业务修复分开交差异，用户明确授权后才分开提交。输出每个校验一行：结局、依据、命令与退出码。
 
 ## 自动接入点（无需手动）
 
-- 主流程每次 `doctor` 返回 `projectProfile.formalChecks[]`，`status: "stale"` 表示覆盖文件自 sync commit 后变了；`feature` / `bug-fix` / `design` / `perf` 收口前自动按本节 B 复核，结论写进交付的“实跑证据”。
+- 主流程每次 `doctor` 返回 `projectProfile.formalChecks[]`，`stale` 表示覆盖文件有变动。`coveredFiles` 包含已确认的原路径，`existingFiles` 是现存路径，`missingFiles` 是应核对的消失路径。检查改名和删除，`no-coverage`、未知或缺失基线均不能当作同步；`feature` / `bug-fix` / `design` / `perf` 收口前自动按本节 B 复核，结论写进交付的“实跑证据”。
 - 施工中发现钱、权限、幂等、并发类承诺缺校验时，只记 `<ZEE_TOOL> finding add --pattern formal-candidate --summary "<承诺>"`，不自动新建（新建是投入，由用户 `/zee-prove` 决定）。

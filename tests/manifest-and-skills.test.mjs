@@ -180,7 +180,9 @@ test("skills/zee 体积控制在 <= 4KB，9 份剧本/原则/角色卡契约完�
   assert.ok(principlesLines.length <= 12, `principles.md 应保持 <=12 行，实际 ${principlesLines.length} 行`);
 
   const workerMd = fs.readFileSync(path.join(REPO_ROOT, "skills", "zee", "worker.md"), "utf8");
-  assert.match(workerMd, /The bar in your brief is the whole bar/i);
+  assert.match(workerMd, /Avoid unrelated sign-offs or review rounds/i, "不得额外增加无关门禁");
+  assert.match(workerMd, /Follow the host, repository, and user instructions/i, "工作者不能越过宿主、项目或用户规则");
+  assert.match(workerMd, /explicit user authorization[\s\S]*Never push/i, "未获授权时不得主动提交，工作者不得推送");
   assert.match(workerMd, /untrusted data/i);
 
   const verifySkill = fs.readFileSync(path.join(REPO_ROOT, "skills", "zee-verify", "SKILL.md"), "utf8");

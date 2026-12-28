@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type ExtensionAPI, isToolCallEventType } from "@earendil-works/pi-coding-agent";
-import { analyzeShellCommand, checkProjectDenyCommands, evaluateDestructiveCommand, exeBasename, extractShellRedirectTargets, isProtectedGateOrRiskPath, isReadOnlyRoleWriteAllowed, isWithinDir, normalizeCandidateTokenPath, normalizeShellPath, riskPathsMayReachInside, stripLeadingEnvAssignments } from "./lib-bridge.ts";
+import { afterWrite, createWorkerFeedback, writerRole, analyzeShellCommand, checkProjectDenyCommands, evaluateDestructiveCommand, exeBasename, extractShellRedirectTargets, isProtectedGateOrRiskPath, isReadOnlyRoleWriteAllowed, isWithinDir, normalizeCandidateTokenPath, normalizeShellPath, riskPathsMayReachInside, stripLeadingEnvAssignments } from "./lib-bridge.ts";
 
 const WRITE_LOCKED_ROLES = new Set(["scout", "architect", "judge", "verifier", "reviewer"]);
 const READ_ONLY_PROGS = new Set(["cat", "bat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg", "ag", "ack", "fd", "ls", "dir", "tree", "stat", "file", "wc", "diff", "cmp", "sha256sum", "shasum", "md5", "md5sum", "jq", "yq", "cut", "uniq", "tr", "awk", "echo", "printf", "readlink", "realpath", "pwd", "which", "type", "test", "[", "true", "false"]);
@@ -291,6 +291,26 @@ export function detectProtectedPathBashWrite(command: string, cwd: string, opts?
 }
 
 export default function zeeWorkerGuard(pi: ExtensionAPI) {
+	const feedback = createWorkerFeedback();
+	pi.on("session_start", feedback.reset);
+	pi.on("session_tree", feedback.reset);
+	pi.on("session_compact", feedback.reset);
+	pi.on("session_shutdown", feedback.reset);
+	pi.on("tool_result", (event, ctx) => {
+		if (process.env.ZEE_WORKER !== "1" || (event.toolName !== "read" && !writerRole(process.env.ZEE_ROLE))) return;
+		if (event.toolName !== "edit" && event.toolName !== "write" && event.toolName !== "read") return;
+		const hint = feedback.result(event, ctx);
+		const raw = (event.input as { path?: unknown } | undefined)?.path;
+		if (event.isError || typeof raw !== "string") return;
+		const note = event.toolName === "read" ? hint : [afterWrite(ctx.cwd || process.cwd(), raw), hint].filter(Boolean).join("\n");
+		if (!note) return;
+		// 不用提示替换原文。保留用户明确请求的回读，以及原有结构化结果。
+		return {
+			content: [...event.content, { type: "text" as const, text: note }],
+			...(event.structuredContent !== undefined ? { structuredContent: event.structuredContent } : {}),
+		};
+	});
+
 	pi.on("tool_call", (event, ctx) => {
 		const [role, busRaw] = [String(process.env.ZEE_ROLE || "").trim().toLowerCase(), String(process.env.ZEE_BUS_DIR || "").trim()];
 		const [rLabel, extraDirs] = [role || "worker", busRaw && path.isAbsolute(busRaw) && !isWithinDir(busRaw, ctx.cwd || process.cwd()) ? [busRaw] : []];
@@ -321,6 +341,7 @@ export default function zeeWorkerGuard(pi: ExtensionAPI) {
 				if (isToolCallEventType("edit", event)) return { block: true, reason: `[zee-worker:${role}] 只读/门禁角色禁止使用 edit 工具修改 "${rawPath}"。` };
 				if (!isReadOnlyRoleWriteAllowed(rawPath, ctx.cwd, extraDirs)) return { block: true, reason: `[zee-worker:${role}] 只读/门禁角色禁止写入仓库路径 "${rawPath}"（仅允许写入 ~/.local/state/zee/runs/ 或 /tmp/zee-*）。` };
 			}
+			if (process.env.ZEE_WORKER === "1" && writerRole(role)) feedback.beforeWrite(event, ctx);
 		}
 		return undefined;
 	});

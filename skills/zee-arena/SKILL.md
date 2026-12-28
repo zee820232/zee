@@ -12,8 +12,8 @@ disable-model-invocation: true
 
 - **产物**：说清要交付的东西（一个页面、一个模块、一份设计文档、一个修复），以及验收口径。
 - **评分表**：3–6 条可判定的标准（如“移动端无溢出”“状态只有一个 Owner”“新增公开 API 最少”）。评分表**不发给选手**，只给裁判。
-- **总线与体检**：若本会话未跑 `<ZEE_TOOL> doctor --repo <repoRoot>` 先跑一次（已跑直接复用），再 `<ZEE_TOOL> init-run <repoRoot> arena-<slug>` 拿 `<busDir>`，把产物、评分表、选手写入 `<busDir>/plan.md`。
-- **选手**（至少 2 个异构家族）：`<ZEE_TOOL> resolve-model --role coder --bus <busDir> --unit cand-1 --allow-standalone`（Pi 调 `zee_subagent` 时加 `--dry` 或传同 `--delegate-id` 防重复记账）得第 1 选手（`workhorse` 主选）与 `briefFile`；其 `backup`、`adversary` 槽位中家族不同的模型依次补位，按 `model` 去重。凑不齐时单家族换不同思考档位跑，报告首行标 `[单家族降级]`。
+- **总线与体检** 若尚无 `projectProfile`，先用 `<ZEE_TOOL> doctor --repo <repoRoot>`，再 `init-run <repoRoot> arena-<slug>`。公开的 `<busDir>/plan.md` 只写产物和公开验收条件。评分表和模型对应表留在候选者不可读的位置，无法隔离时说明盲评局限。
+- **选手**（至少 2 个异构家族）：`<ZEE_TOOL> resolve-model --role coder --bus <busDir> --unit cand-1 --allow-standalone`（Pi 调 `zee_subagent` 时加 `--dry` 或传同 `--delegate-id` 防重复记账）得第 1 选手（`workhorse` 主选）与 `briefFile`；其 `backup`、`adversary` 槽位中家族不同的模型依次补位，按 `model` 去重。记录 `repoCommit`、`bundleDigest` 和实际模型、推理档位，归因时一次只变一个条件。凑不齐时单家族换不同思考档位跑，报告首行标 `[单家族降级]`。
 
 ## 2. 扇出
 
@@ -26,12 +26,12 @@ disable-model-invocation: true
 | T3 | `delegate_task(target: delegateTarget, isolation:"worktree")` |
 | Codex / CC | 先 `<ZEE_TOOL> worktree-create <repoRoot> arena-<slug> cand-<n> HEAD`，再原生 subagent / `Agent` |
 
-任务提示按“静态契约在前、动态变量在后”顺序装配：直接消费 `briefFile`（无 `briefFile` 时附 `skills/zee/worker.md` 与 `skills/zee/roles/coder.md`，UI 任务用 `roles/ui.md`），后接产物描述、验收口径与独立分支信息，要求在各自工作树内完成并本地提交，返回 `工作树路径 / 提交 / 自测命令与结果 / 放弃过的方案及理由`。某选手失败或超时就按 N-1 继续，记录掉队。
+任务提示按“静态契约在前、动态变量在后”顺序装配：直接消费 `briefFile`（无 `briefFile` 时附 `skills/zee/worker.md` 与 `skills/zee/roles/coder.md`，UI 任务用 `roles/ui.md`），后接产物描述、验收口径与独立分支信息，传递提交与推送的授权范围。仅在用户明确授权时提交，工作者不推送。返回 `工作树路径 / 差异与新增文件或获准的提交 / 自测命令与结果 / 放弃过的方案及理由`。某选手失败或超时就按 N-1 继续，记录掉队。
 
 ## 3. 跨家族盲评
 
 - `<ZEE_TOOL> resolve-model --role judge --author-family <主会话家族> --bus <busDir> --unit judge --allow-standalone`（Pi 侧加 `--dry` 或同 `delegateId`），派 1 个只读裁判消费 `briefFile`。候选只用 `cand-1`、`cand-2` 标签，不透露模型名。
-- 裁判逐条按评分表打分，给出 `BASE` 推荐与可嫁接的 `GRAFT` 点。裁判不可用时跳过并在报告里写明。
+- 先用相同输入和独立验收排除不符合公开条件的版本，超时或未交付仍计入总数。仅当主观差异会改变选择时，把前两名交换顺序再盲评一次。赢家翻转则记平局，以可复验证据决定 `BASE` 和 `GRAFT`。裁判不可用时报告缺口。
 
 ## 4. 选底子
 
@@ -46,7 +46,7 @@ disable-model-invocation: true
 ## 6. 验证与收口
 
 - 按 `skills/zee/playbooks/verify.md` 实跑（UI 改版必跑真实渲染 + 双视口 + `--fuzz`），并跑 `<ZEE_TOOL> gate-tamper-diff --repo <repoRoot> --working-tree`。若嫁接引入失败，**最多回第 5 步返工 1 次**；仍失败或属底子缺陷时立即停损并汇报人工（禁止自动重跑整轮第 1 步陷入死循环）。
-- 通过后在主工作区精确暂存提交，`<ZEE_TOOL> cleanup-worktrees <repoRoot> --prune-safe` 回收候选工作树（未合入的候选分支保留，报告里列出）。
+- 通过后保留差异和实测证据。仅在用户明确授权后按范围暂存、提交或推送。确认无待交接的改动后用 `<ZEE_TOOL> cleanup-worktrees <repoRoot> --prune-safe` 回收候选工作树（未合入的候选分支保留，报告里列出）。
 
 ## 输出（合成说明）
 

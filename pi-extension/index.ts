@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, type AgentBeforeSettleEvent, type BeforeAgentStartEvent, type ExtensionAPI, type ExtensionContext, type JsonAgentSessionEvent, type Skill, isToolCallEventType, truncateHead } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { ACTIVE_RUN_STATUSES, addDelegateUsage, appendBusEvent, assembleRoleBrief, checkBudgetGate, checkProjectDenyCommands, classifyTransientProviderFailure, clearModelCooldown, countDelegateDispatch, createOrReuseWorktree, deriveDelegateBudget, enforcePiRoleTools, evaluateDestructiveCommand, evaluateNightContinuation, extractModelFamily, fastGitStatus, findHealthyPiFallback, getInvalidProjectConfigWarning, getModelCooldown, getNightStaleMs, getRunsRoot, isDelegateCounted, isRunningNightRun, isRunStale, isWriteAllowedUnderGate as sharedIsWriteAllowedUnderGate, killProcessTree, listRunEntries, listUnsavedWorktreeEntries, makeModelHealthKey, mapRoleToSlotName, matchesRunConversation, pickLatestRun, readRepoGitSnapshot, readRunState, readZeeConfigCached as sharedReadZeeConfigCached, recordModelCooldown, redactSensitiveText, releaseDelegateDispatch, removeWorktreeFast, resolveDefaultMaxDelegates, resolveGitRoot, resolveRepoRunDir, resolveSafeWorktreeBranch, rollbackWorktreePaths, runStatus, sanitizeSlug, stripAnsiAndControl, verifyWorkerReceipt, withRunStateLock } from "./lib-bridge.ts";
+import { ACTIVE_RUN_STATUSES, addDelegateUsage, appendBusEvent, assembleRoleBrief, checkBudgetGate, checkProjectDenyCommands, classifyTransientProviderFailure, clearModelCooldown, countDelegateDispatch, createExecutionTrace, unitDispatchBlock, createOrReuseWorktree, deriveDelegateBudget, enforcePiRoleTools, evaluateDestructiveCommand, evaluateNightContinuation, extractModelFamily, refreshUnitBrief, fastGitStatus, findHealthyPiFallback, getInvalidProjectConfigWarning, getModelCooldown, getNightStaleMs, getRunsRoot, isDelegateCounted, isRunningNightRun, isRunStale, isWriteAllowedUnderGate as sharedIsWriteAllowedUnderGate, killProcessTree, listRunEntries, listUnsavedWorktreeEntries, makeModelHealthKey, mapRoleToSlotName, matchesRunConversation, pickLatestRun, readRepoGitSnapshot, readRunState, readZeeConfigCached as sharedReadZeeConfigCached, recordModelCooldown, redactSensitiveText, releaseDelegateDispatch, removeWorktreeFast, resolveDefaultMaxDelegates, resolveGitRoot, resolveRepoRunDir, resolveSafeWorktreeBranch, rollbackWorktreePaths, runStatus, sanitizeSlug, stripAnsiAndControl, isScoutRole, recordBlockedUnit, verifyWorkerReceipt, withRunStateLock } from "./lib-bridge.ts";
 import { buildHudRun, createZeeHud, describeToolArgs, summarizeSubagentTask, type HudHostContext, type HudMode, type HudRun } from "./hud.ts";
 
 export { resolveSafeWorktreeBranch };
@@ -139,11 +139,13 @@ export function resolvePiProviderModel(rawProvider?: string, rawModel?: string, 
 	return { provider, model, normalized: false };
 }
 
-export function reserveSubagentBudgetSlot(busDir: string, delegateId?: string): { allowed: boolean; reserved: boolean; deduplicated: boolean; reason: string; metrics?: Record<string, unknown> } | null {
+export function reserveSubagentBudgetSlot(busDir: string, delegateId?: string, unitId?: string): { allowed: boolean; reserved: boolean; deduplicated: boolean; reason: string; blocked?: boolean; metrics?: Record<string, unknown> } | null {
 	if (!busDir) return null;
 	try {
 		return withRunStateLock(busDir, (st: Record<string, unknown>, commit: () => unknown) => {
 			const cleanId = delegateId?.trim() || "";
+			const blocked = unitDispatchBlock(st, unitId);
+			if (blocked) return { allowed: false, reserved: false, deduplicated: false, blocked: true, reason: "[UNIT_BLOCKED] " + blocked + "，请先核实执行环境和已有结果。" };
 			const gate = checkBudgetGate(busDir, { state: st, delegateId: cleanId });
 			if (gate?.allowed === false) return { allowed: false, reserved: false, deduplicated: false, reason: gate.reason || "[BUDGET_EXHAUSTED] 运行总线预算已达 100% 硬上限，停止派发新子代理，请立即合流交付。", metrics: gate.metrics };
 			if (!countDelegateDispatch(st, cleanId)) return { allowed: true, reserved: false, deduplicated: true, reason: gate?.reason || "", metrics: gate?.metrics };
@@ -358,6 +360,7 @@ const ZeeWorktreeSpecSchema = Type.Object({ repoRoot: Type.String(), slug: Type.
 const ZeeSubagentParams = Type.Object({
 	task: Type.String({ description: "完整子代理任务提示词（内置角色将自动前置角色契约与项目门禁）" }),
 	role: optStr("角色标识（scout / architect / ui / coder / verifier / reviewer / judge）"),
+	unitId: optStr("本次计划单元 id，优先于 worktree.lane，无 worktree 时也可用"),
 	provider: optStr("模型提供方 ID（必须与 model 同传，切勿传路径前缀如 vm/devin/codex）"),
 	model: optStr("目标模型 ID 或 provider/model"),
 	authorFamily: optStr("当 role='reviewer'/'judge'/'adversary' 时传入作者家族（省略时自动以父会话模型家族兜底），拦截同家族自审"),
@@ -373,7 +376,7 @@ const ZeeSubagentParams = Type.Object({
 
 const ALLOWED_SUBAGENT_PARAM_KEYS = new Set(Object.keys((ZeeSubagentParams as { properties?: Record<string, unknown> }).properties ?? {}));
 const ALLOWED_WORKTREE_PARAM_KEYS = new Set(Object.keys((ZeeWorktreeSpecSchema as { properties?: Record<string, unknown> }).properties ?? {}));
-interface SubagentDetails { role: string; provider?: string; model?: string; thinkingLevel?: string; tools?: string[]; cwd: string; worktreePath?: string; branch?: string; worktreeCleaned?: boolean; worktreePreservedReason?: string; mountedNodeModules?: boolean; partialArtifactPath?: string; budgetCutoffTriggered?: boolean; budgetExhausted?: boolean; cooldownSwitchedFrom?: string; receipt?: unknown; status: "running" | "completed" | "failed" | "aborted" | "timeout" | "idle_timeout" | "stagnancy_loop"; exitCode: number | null; stopReason?: string; errorMessage?: string; roleViolation?: boolean; lastActions: string[]; usage: { turns: number; input: number; output: number; cacheRead: number; cacheWrite: number; cost: number; contextTokens: number }; }
+interface SubagentDetails { role: string; provider?: string; model?: string; thinkingLevel?: string; tools?: string[]; cwd: string; worktreePath?: string; branch?: string; worktreeCleaned?: boolean; worktreePreservedReason?: string; mountedNodeModules?: boolean; partialArtifactPath?: string; budgetCutoffTriggered?: boolean; budgetExhausted?: boolean; cooldownSwitchedFrom?: string; receipt?: unknown; unitReport?: "recorded" | "stale" | "manual"; execution?: ReturnType<ReturnType<typeof createExecutionTrace>["summary"]>; status: "running" | "completed" | "blocked" | "failed" | "aborted" | "timeout" | "idle_timeout" | "stagnancy_loop"; exitCode: number | null; stopReason?: string; errorMessage?: string; roleViolation?: boolean; lastActions: string[]; usage: { turns: number; input: number; output: number; cacheRead: number; cacheWrite: number; cost: number; contextTokens: number }; }
 
 const PLAN_UNLOCK_RE = /^(?:(?:解锁|解除锁定|开始写代码|开始实现|开始实施|执行计划|按推荐|按计划|直接实施|直接开始|开始吧|开始干|实施吧|可以开始|好的?[,，。!\s]*(?:开始|实施|改|做|执行|按推荐|按计划))|(?:lgtm|proceed|go ahead|implement|approve|ship it)\b)/i;
 const REVIEW_SKILLS = new Set(["zee-review", "zee-interrogate", "zee-why", "zee-catchup", "zee-help", "zee-restate"]);
@@ -642,7 +645,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 			const resolvedTarget = resolvePiProviderModel(params.provider, params.model);
 			let [effectiveProvider, effectiveModel] = [resolvedTarget.provider, resolvedTarget.model];
 			const role = (params.role?.trim() || "worker").toLowerCase();
-			const [baseRole, isAdversaryRole, singleFamilyMode] = [role.split(".")[0] || role, mapRoleToSlotName(role) === "adversary", isSingleFamilyFromConfig()];
+			const [baseRole, isAdversaryRole, singleFamilyMode] = [isScoutRole(role) ? "scout" : role.split(".")[0] || role, mapRoleToSlotName(role) === "adversary", isSingleFamilyFromConfig()];
 			const effectiveAuthorFamily = params.authorFamily?.trim() || extractModelFamily(String(ctx?.model?.id || ctx?.model?.provider || ""));
 			let [singleFamilyBanner, cooldownNoticeBanner, cooldownSwitchedFrom] = ["", "", undefined as string | undefined];
 			if (isAdversaryRole && !effectiveModel) {
@@ -675,7 +678,11 @@ export default function zeeExtension(pi: ExtensionAPI) {
 			const effectiveBusDir = params.busDir?.trim() || (params.worktree ? path.join(resolveRepoRunDir(getRunsRoot(), params.worktree.repoRoot), sanitizeSlug(params.worktree.slug)) : findLatestActiveRun(effectiveCwd, (st) => matchesRunConversation(st, sessionSid, "visible"))?.runDir || "");
 			let budgetReserved = false;
 			if (effectiveBusDir) {
-				const res = reserveSubagentBudgetSlot(effectiveBusDir, effectiveDelegateId);
+				const res = reserveSubagentBudgetSlot(effectiveBusDir, effectiveDelegateId, params.unitId?.trim() || params.worktree?.lane);
+				if (res?.blocked) {
+					appendBusEvent(effectiveBusDir, { type: "subagent_unit_blocked", host: "pi", delegateId: effectiveDelegateId, role, reason: res.reason });
+					return { content: [{ type: "text", text: res.reason }], isError: true, details: { role, status: "blocked", stopReason: "unit_blocked" } };
+				}
 				if (res?.allowed === false) {
 					const reasonText = res.reason || "[BUDGET_EXHAUSTED] 运行总线预算已达 100% 硬上限，停止派发新子代理，请立即合流交付。";
 					appendBusEvent(effectiveBusDir, { type: "subagent_budget_blocked", host: "pi", delegateId: effectiveDelegateId, role, reason: reasonText });
@@ -691,7 +698,22 @@ export default function zeeExtension(pi: ExtensionAPI) {
 			let [timeoutMs, idleTimeoutMs, toolIdleTimeoutMs, maxRepeatErrors, commandFailureLimit] = [DEFAULT_SUBAGENT_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS, TOOL_EXEC_IDLE_TIMEOUT_MS, DEFAULT_MAX_REPEAT_ERRORS, DEFAULT_COMMAND_FAILURE_LIMIT];
 			let [effectiveTools, preSnapshot, writerPreDirtyCount] = [null as string[] | null, null as { isGit: boolean; head: string; statusLines: string[] } | null, -1];
 			const cliArgs = ["--mode", "json", "-p", "--no-session", "-ne"];
+			const unitId = params.unitId?.trim() || params.worktree?.lane;
+			let dispatchedUnit: Record<string, unknown> | undefined;
+			let unitMatched: boolean | null = null, briefDigest: string | null = null, promptDigest: string | null = null;
+			let loadedFiles: string[] = [], planIncluded = false;
+			let observedModel: string | null = null, costReported: boolean | null = null, usageReported: boolean | null = null;
 			try {
+				const stObj = effectiveBusDir && unitId ? (readRunState(effectiveBusDir) as { units?: Array<Record<string, unknown>> } | null) : null;
+				const matchedUnit = Array.isArray(stObj?.units) ? stObj.units.find((u) => String(u?.id || "") === unitId) : undefined;
+				unitMatched = unitId ? Boolean(matchedUnit) : null;
+				dispatchedUnit = matchedUnit;
+				if (unitDispatchBlock(stObj, unitId)) throw new Error("[UNIT_BLOCKED] 等待派发期间单元已阻塞，请核对最新结果。");
+				let assembledTask = params.task;
+				const prebuilt = /#\s*角色卡[:：]|##\s*结构化回执必填契约/i.test(params.task);
+				if (prebuilt && unitId && BUILTIN_WORKER_ROLES.has(baseRole)) {
+					assembledTask = refreshUnitBrief(assembledTask, matchedUnit, unitId, effectiveCwd);
+				}
 				if (params.worktree) {
 					const wt = prepareAtomicWorktree(params.worktree);
 					createdWorktreePath = wt.wtPath; resolvedWorktreeBranch = wt.branch; worktreeBaseSha = wt.baseSha; mountedNodeModules = wt.mountedNodeModules;
@@ -706,18 +728,17 @@ export default function zeeExtension(pi: ExtensionAPI) {
 				maxRepeatErrors = Math.min(10, Math.max(2, params.maxRepeatToolErrors ?? DEFAULT_MAX_REPEAT_ERRORS));
 				commandFailureLimit = Math.min(20, Math.max(2, Math.floor(params.commandFailureLimit ?? DEFAULT_COMMAND_FAILURE_LIMIT)));
 				effectiveTools = enforcePiRoleTools(role, params.tools);
-				const stObj = effectiveBusDir && params.worktree?.lane ? (readRunState(effectiveBusDir) as { units?: Array<Record<string, unknown>> } | null) : null;
-				const matchedUnit = Array.isArray(stObj?.units) ? stObj!.units.find((u) => String(u?.id || "") === params.worktree!.lane) : undefined;
-				let assembledTask = params.task;
-				if (BUILTIN_WORKER_ROLES.has(baseRole) && !/#\s*角色卡[:：]|##\s*结构化回执必填契约/i.test(params.task)) {
+				if (BUILTIN_WORKER_ROLES.has(baseRole) && !prebuilt) {
 					const repoForBrief = params.worktree?.repoRoot ? path.resolve(params.worktree.repoRoot) : resolveGitRoot(effectiveCwd) || effectiveCwd;
 					const brief = assembleRoleBrief({ role: baseRole, repoRoot: repoForBrief, busDir: effectiveBusDir || undefined, unit: matchedUnit, authorFamily: effectiveAuthorFamily || undefined, reviewerFamily: effectiveModel || undefined, singleFamilyDegraded: Boolean(singleFamilyBanner) });
 					if (brief?.text) {
+						({ loadedFiles, briefDigest, planIncluded } = brief);
 						const prefix = containsWorkerSentinel(brief.text) ? brief.text.trim() : `[zee-worker]\n${brief.text.trim()}`;
 						assembledTask = `${prefix}\n\n---\n${params.task.replace(/^\s*\[zee-worker\]\s*/i, "")}`;
 					}
 				}
 				if (!containsWorkerSentinel(assembledTask)) assembledTask = `[zee-worker]\n${assembledTask}`;
+				promptDigest = crypto.createHash("sha256").update(assembledTask.replace(/\r\n/g, "\n")).digest("hex");
 				if (fs.existsSync(WORKER_GUARD_PATH)) cliArgs.push("-e", WORKER_GUARD_PATH);
 				cliArgs.push("--no-mcp");
 				if (!params.includeSkills) cliArgs.push("-ns");
@@ -743,12 +764,22 @@ export default function zeeExtension(pi: ExtensionAPI) {
 				usage: { turns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0 },
 			};
 			const emitSubagentEnd = (status: string, stopReason: string | undefined, extra: Record<string, unknown> = {}) => {
-				if (effectiveBusDir) appendBusEvent(effectiveBusDir, { type: "subagent_end", host: "pi", delegateId: effectiveDelegateId, role, model: details.model || effectiveModel || "default", status, stopReason, durationMs: Date.now() - startedAt, turns: details.usage.turns, costUsd: details.usage.cost, tokens: details.usage.input + details.usage.output + details.usage.cacheRead + details.usage.cacheWrite, roleViolation: Boolean(details.roleViolation), ...extra });
+				if (effectiveBusDir) appendBusEvent(effectiveBusDir, {
+					type: "subagent_end", host: "pi", delegateId: effectiveDelegateId, role, unitId: unitId || null, unitMatched,
+					model: details.model || effectiveModel || "default", selectedModel: effectiveModel || null, observedModel,
+					requestedEffort: params.thinkingLevel ?? null, loadedFiles, planIncluded, briefDigest, promptDigest,
+					status, stopReason, durationMs: Date.now() - startedAt, turns: details.usage.turns,
+					costUsd: details.usage.cost, costReported: costReported === true, usageReported: usageReported === true,
+					tokens: details.usage.input + details.usage.output + details.usage.cacheRead + details.usage.cacheWrite,
+					roleViolation: Boolean(details.roleViolation), ...extra,
+				});
 			};
 
 			let [latestAssistantText, streamingAssistantText, stderrText, idleReasonDetail, stagnancyDetail, lastToolSig, lastToolLabel] = ["", "", "", "", "", "", "init"];
 			let [timedOut, idleTimedOut, stagnancyTripped, aborted, repeatSigCount, consecutiveToolErrors, toolSeq, thinkingStreamStartedAt] = [false, false, false, false, 0, 0, 0, 0];
 			const commandFailureStates = new Map<string, { lastSig: string; consecutiveSame: number }>();
+			const executionTrace = createExecutionTrace();
+			let blockedReason: string | null = null;
 			const [exactCallHistory, stepOutcomeHistory] = [[] as string[], [] as string[]];
 			const inFlightTools = new Map<string, { name: string; startedAt: number; benignSearch: boolean; normBuildTestCmd: string | null; targetKey: string; detail: string }>();
 
@@ -823,6 +854,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 						if (!line.trim()) return;
 						let evt: JsonAgentSessionEvent & Record<string, unknown>;
 						try { evt = JSON.parse(line) as JsonAgentSessionEvent & Record<string, unknown>; } catch { return; }
+						executionTrace.observe(evt);
 
 						if (evt.type === "tool_execution_start") {
 							thinkingStreamStartedAt = 0;
@@ -891,12 +923,15 @@ export default function zeeExtension(pi: ExtensionAPI) {
 						thinkingStreamStartedAt = 0;
 						const text = extractMessageText(msg.content).trim();
 						if (!(msg.stopReason === "error" && (msg.usage?.output ?? 0) === 0 && details.lastActions.length === 0)) details.usage.turns++;
+						// 任一轮缺少回报，整次调用的费用或用量就不可当作完整数据。
+						costReported = costReported !== false && Number.isFinite(msg.usage?.cost?.total);
+						usageReported = usageReported !== false && Number.isFinite(msg.usage?.input) && Number.isFinite(msg.usage?.output);
 						if (msg.usage) {
 							details.usage.input += msg.usage.input ?? 0; details.usage.output += msg.usage.output ?? 0;
 							details.usage.cacheRead += msg.usage.cacheRead ?? 0; details.usage.cacheWrite += msg.usage.cacheWrite ?? 0;
 							details.usage.cost += msg.usage.cost?.total ?? 0; details.usage.contextTokens = msg.usage.totalTokens ?? details.usage.contextTokens;
 						}
-						if (msg.model) details.model = msg.model;
+						if (msg.model) details.model = observedModel = msg.model;
 						if (msg.stopReason) details.stopReason = msg.stopReason;
 						if (msg.errorMessage) details.errorMessage = msg.errorMessage;
 						if (text) latestAssistantText = text;
@@ -926,11 +961,20 @@ export default function zeeExtension(pi: ExtensionAPI) {
 					if (signal) { if (signal.aborted) onAbort(); else signal.addEventListener("abort", onAbort, { once: true }); }
 				});
 				hudOutcome = outcome;
+				details.execution = executionTrace.summary();
+				blockedReason = details.execution.reason;
+				if (BUILTIN_WORKER_ROLES.has(baseRole)) {
+					const check = verifyWorkerReceipt({ role: baseRole, outputText: latestAssistantText.trim() || streamingAssistantText.trim() });
+					details.receipt = check;
+					if (baseRole === "scout" && !check.ok) blockedReason ||= "scout_unverified";
+					if (check.verdict === "UNVERIFIED") blockedReason ||= "verification_unverified";
+					if (check.verdict === "BLOCKED" || check.status === "BLOCKED") blockedReason ||= "worker_blocked";
+				}
 			} finally {
 				activeSubagents = Math.max(0, activeSubagents - 1);
 				releaseSlotOnce(); cleanTmp();
 				const o = hudOutcome;
-				hud.finishSubagent(toolCallId, !o || o.spawnError ? "failed" : stagnancyTripped ? "stagnancy_loop" : idleTimedOut ? "idle_timeout" : timedOut ? "timeout" : aborted ? "aborted" : o.code !== 0 || details.stopReason === "error" || o.termSignal ? "failed" : "completed");
+				hud.finishSubagent(toolCallId, !o || o.spawnError ? "failed" : stagnancyTripped ? "stagnancy_loop" : idleTimedOut ? "idle_timeout" : timedOut ? "timeout" : aborted ? "aborted" : o.code !== 0 || details.stopReason === "error" || o.termSignal ? "failed" : blockedReason ? "blocked" : "completed");
 				updateStatusBar(ctx, false, false);
 			}
 
@@ -968,7 +1012,7 @@ export default function zeeExtension(pi: ExtensionAPI) {
 			let handoffWarningBanner = "";
 			if (!outcome!.spawnError && !isPartialOutcome && !isRunError && BUILTIN_WORKER_ROLES.has(baseRole)) {
 				const candWt = createdWorktreePath || (writerPreDirtyCount === 0 ? effectiveCwd : undefined);
-				const receipt = verifyWorkerReceipt({ role: baseRole, outputText: stripAnsiAndControl(latestAssistantText.trim() || streamingAssistantText.trim()), worktreePath: candWt && postSnapshot.isGit && !postSnapshot.statusLines.length ? undefined : candWt });
+				const receipt = !candWt && details.receipt ? details.receipt as ReturnType<typeof verifyWorkerReceipt> : verifyWorkerReceipt({ role: baseRole, outputText: latestAssistantText.trim() || streamingAssistantText.trim(), worktreePath: candWt && postSnapshot.isGit && !postSnapshot.statusLines.length ? undefined : candWt });
 				details.receipt = receipt;
 				const warns = Array.isArray(receipt?.warnings) ? receipt.warnings.filter(Boolean) : [];
 				if (warns.length > 0) handoffWarningBanner = `[HANDOFF_CONTRACT_WARNING] ${warns.join("；")}\n`;
@@ -1037,6 +1081,16 @@ export default function zeeExtension(pi: ExtensionAPI) {
 				return { content: [{ type: "text", text: `${partialParts.join("\n\n")}${metaLine.replace("status=running", `status=${details.status}`)}` }], details };
 			}
 
+			if (blockedReason) {
+				details.status = "blocked";
+				details.stopReason = blockedReason;
+				details.unitReport = await recordBlockedUnit(effectiveBusDir, dispatchedUnit, blockedReason, effectiveDelegateId);
+				emitSubagentEnd("blocked", blockedReason, { unitReport: details.unitReport, execution: details.execution, unitId: unitId || null });
+				const action = details.unitReport === "recorded" ? "已回写 blocked，核实已有结果后再恢复。" : details.unitReport === "stale" ? "单元已更新，未覆盖新状态，请核对当前尝试。" : "请核实单元并回报 blocked。";
+				const note = "[UNIT_BLOCKED] " + blockedReason + "。" + action + "勿自动重派。"
+				const partial = truncateSubagentOutput(stripAnsiAndControl(latestAssistantText.trim() || streamingAssistantText.trim()));
+				return { content: [{ type: "text", text: [note, handoffWarningBanner, violationBanner, budgetCutoffBanner, partial, metaLine.replace("status=running", "status=blocked")].filter(Boolean).join("\n") }], details };
+			}
 			details.status = "completed";
 			emitSubagentEnd("completed", details.stopReason || "completed", { receiptOk: Boolean((details.receipt as { ok?: boolean } | undefined)?.ok ?? true) });
 			const body = truncateSubagentOutput(stripAnsiAndControl(latestAssistantText.trim() || streamingAssistantText.trim()) || "(子代理未返回文本输出)");

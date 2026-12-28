@@ -6,8 +6,14 @@ import os from "node:os";
 import path from "node:path";
 import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { cleanStaleTempFiles, fastAppendFile, flushAppendPool } from "./lib/fs-atomic.mjs";
-import { countDelegateDispatch, createRunStateIfAbsent, getRunsRoot, hasRunState, isRunStale, listRunEntries, readRunState, runStatus, TERMINAL_RUN_STATUSES, withRunStateLock } from "./lib/run-store.mjs";
+import { atomicWriteText, cleanStaleTempFiles, fastAppendFile, flushAppendPool, withFileLock } from "./lib/fs-atomic.mjs";
+import { captureSkillBundle } from "./lib/skill-bundle.mjs";
+import { probeExecution, summarizeExecution, unitDispatchBlock } from "./lib/execution.mjs";
+import { checkStaged, quickCheck, MAX_FILES } from "./lib/quick-check.mjs";
+import { projectChanges } from "./lib/project-changes.mjs";
+import { localCheck } from "./lib/local-check.mjs";
+import { applyQuickCheck, currentRepair, deliveryRoot, makeRepair, planDelivery, rememberSources, scopeError } from "./lib/delivery.mjs";
+import { countDelegateDispatch, createRunStateIfAbsent, getRunsRoot, hasRunState, isRunStale, listRunEntries, readRunState, releaseDelegateDispatch, runStatus, TERMINAL_RUN_STATUSES, unitDone, unitStatus, withRunStateLock } from "./lib/run-store.mjs";
 import { appendBusEvent, clearRepoCaches, createOrReuseWorktree, detectHostConversationId, diffAddedLinesPure, fastCheckSquashTreeMatch, fastDiffCommitFiles, fastExportCommitTree, fastGitStatus, fastInitGitBaseline, fastIsAncestor, fastMergeBase, fastReadHeadTree, fastReadLooseObject, fastResolveRef, isWorktreeActiveLocked, listUnsavedWorktreeEntries, listWorktreesFast, locateGitDirs, parseUnifiedDiffHunks, pruneWorktreesFast, readCachedText, readRepoGitSnapshot, redactSensitiveText, redactSensitiveValue, removeWorktreeFast, resolveRepoRunDir, sanitizeSlug, stripAnsiAndControl, unmountNodeModulesLink } from "./lib/repo-utils.mjs";
 
 let [guardMod, hudMod, healthMod, cfgMod] = [null, null, null, null];
@@ -42,15 +48,19 @@ const PROJECT_SKILLS_SUBDIRS = [".agents/skills", ".pi/skills", ".claude/skills"
 const VALID_RUN_MODES = new Set(["standard", "night"]);
 const VALID_RUN_STATUSES = new Set(["initialized", "planned", "running", "in_progress", "completed", "handoff", "blocked", "failed"]);
 const MULTI_VALUE_FLAGS = new Set(["unit-upsert", "fallback"]);
-const UNIT_DONE_SET = new Set(["done", "completed", "passed", "skipped"]);
 const UNIT_ACTIVE_SET = new Set(["in_progress", "running", "active"]);
 
+const RECALL_VALUES = ["topic", "days", "limit"];
+const RECALL_SWITCHES = ["include-superseded", "related"];
 export const SUBCOMMAND_SCHEMAS = {
   "init-run": { valueFlags: ["mode", "conversation-id", "level", "predicate"], booleanFlags: ["ensure-git", "help"], maxPositional: 2 },
-  "update-state": { valueFlags: ["bus", "status", "mode", "level", "predicate", "resume-next", "conversation-id", "budget", "unit-upsert", "units", "units-file", "decision", "fallback", "delegate-id", "worktree", "receipt", "stop-reason"], optionalNumericFlags: ["inc-delegates", "inc-aborted"], booleanFlags: ["allow-incomplete", "require-report", "help"], maxPositional: 1 },
+  "quick-check": { valueFlags: ["repo", "files"], booleanFlags: ["staged", "help"], maxPositional: 0 },
+  "local-check": { valueFlags: ["repo", "case"], booleanFlags: ["help"], maxPositional: 0 },
+  "read-changes": { valueFlags: ["repo", "file", "context", "from", "digest", "limit"], booleanFlags: ["help"], maxPositional: 0 },
+  "update-state": { valueFlags: ["bus", "status", "mode", "level", "predicate", "resume-next", "conversation-id", "budget", "unit-upsert", "units", "units-file", "decision", "fallback", "delegate-id", "worktree", "receipt", "execution-log", "verification", "stop-reason"], optionalNumericFlags: ["inc-delegates", "inc-aborted"], booleanFlags: ["allow-incomplete", "require-report", "help"], maxPositional: 1 },
   "log-decision": { valueFlags: ["bus", "unit", "phase", "decision", "why", "evidence", "result"], booleanFlags: ["help"], maxPositional: 2 },
   "list-runs": { valueFlags: ["repo", "limit", "max-width"], booleanFlags: ["all", "decisions", "hud", "help"], maxPositional: 1 },
-  recall: { valueFlags: ["repo", "topic", "days", "limit", "transcripts-dir"], booleanFlags: ["include-superseded", "help"], maxPositional: 1 },
+  recall: { valueFlags: ["repo", ...RECALL_VALUES, "transcripts-dir"], booleanFlags: [...RECALL_SWITCHES, "help"], maxPositional: 1 },
   finding: { valueFlags: ["repo", "pattern", "summary", "file", "severity", "note"], booleanFlags: ["include-resolved", "help"], maxPositional: 1 },
   "worktree-create": { valueFlags: ["branch", "bus", "delegate-id", "role"], booleanFlags: ["ignore-budget", "help"], maxPositional: 4 },
   "cleanup-worktrees": { valueFlags: ["base", "repo"], booleanFlags: ["prune-safe", "help"], maxPositional: 1 },
@@ -60,7 +70,7 @@ export const SUBCOMMAND_SCHEMAS = {
   "recommend-models": { valueFlags: ["harness", "budget", "prefer-provider", "models", "models-file"], booleanFlags: ["help"], maxPositional: 0 },
   "resolve-model": { valueFlags: ["harness", "surface", "role", "author-family", "config", "repo", "bus", "unit", "delegate-id"], booleanFlags: ["allow-standalone", "ignore-cooldown", "dry", "ignore-budget", "help"], maxPositional: 0 },
   "provider-health": { valueFlags: ["record", "provider", "kind", "reason", "ttl-ms", "error-snippet"], optionalValueFlags: ["clear"], booleanFlags: ["help"], maxPositional: 1 },
-  doctor: { valueFlags: ["repo", "harness", "config", "max-width"], booleanFlags: ["hud", "help"], maxPositional: 1 },
+  doctor: { valueFlags: ["repo", "harness", "config", "max-width", "probe-execution", ...RECALL_VALUES], booleanFlags: ["hud", "with-recall", ...RECALL_SWITCHES, "help"], maxPositional: 1 },
 };
 
 function parseCommandFlags(subcmd, args) {
@@ -72,6 +82,7 @@ function parseCommandFlags(subcmd, args) {
   let end = false;
 
   const setVal = (k, v) => {
+    if (k === "verification" && flags[k] !== undefined) failInvalidArgs("同一回报只能绑定一次 --verification");
     if (!MULTI_VALUE_FLAGS.has(k)) flags[k] = v;
     else { if (!Array.isArray(flags[k])) flags[k] = flags[k] !== undefined ? [flags[k]] : []; flags[k].push(v); }
   };
@@ -134,7 +145,15 @@ const detectRuntimeProvider = () => {
   return e.ANTIGRAVITY_AGENT || e.ANTIGRAVITY_CLI ? "antigravity" : e.CLAUDECODE || e.CLAUDE_CODE ? "claude" : e.CODEX_THREAD_ID || e.CODEX_SANDBOX ? "codex" : null;
 };
 
-const usage = () => printOut(`zee-tool.mjs v${ZEE_VERSION} — zee 核心确定性原语（宿主: ${detectActiveHarness()}）\n\n可用命令：${Object.keys(SUBCOMMAND_SCHEMAS).join(", ")}`);
+const usage = () => printOut(`zee-tool.mjs v${ZEE_VERSION} — zee 核心确定性原语（宿主: ${detectActiveHarness()}）\n\n可用命令：${Object.keys(SUBCOMMAND_SCHEMAS).join(", ")}
+  recall --repo <path> --topic <text> [--related] [--days <n>] [--limit <n>]
+  doctor --repo <path> [--with-recall [--topic <text>] [--related] [--days <n>] [--limit <n>]]
+  doctor --repo <path> --probe-execution read|write   在目标执行器内单独探测
+  quick-check --repo <path> (--files <JSON数组> | --staged)   只解析，不执行
+  local-check --repo <path> --case <id>   仅运行已批准的公开样例，不能替代独立验收
+  read-changes --repo <path> --file <path> [--context <0..12>] [--limit <1..120>] [--from <行> --digest <摘要>]
+  update-state <busDir> --unit-upsert <json> [--execution-log <单次会话.jsonl>] [--verification <json>]
+  --related 仅在直接决策无命中时列出至多三条待核实线索。合并入口不查聊天记录。`);
 
 const TSV_HEADER = "ts\tunit\tphase\tdecision\twhy\tevidence\tresult\n";
 const [freshBusDirs, decisionsCache, findingClustersCache, verifiedWritableRoots] = [new Set(), new Map(), new Map(), new Set()];
@@ -182,14 +201,6 @@ function appendDecisionRow(busDir, entry) {
   return { tsvPath, row };
 }
 
-let cachedSkillsDigest = "";
-function computeSkillsDigest() {
-  if (cachedSkillsDigest) return cachedSkillsDigest;
-  const hash = crypto.createHash("sha256");
-  for (const rel of ["SKILL.md", "principles.md"]) try { hash.update(fs.readFileSync(path.join(SOURCE_SKILLS_DIR, "zee", rel))); } catch {}
-  return (cachedSkillsDigest = hash.digest("hex").slice(0, 8));
-}
-
 function ensureGitBaseline(absRepo) {
   const fast = fastInitGitBaseline(absRepo);
   if (fast) return fast;
@@ -206,7 +217,7 @@ function lanesOverlap(fileA, fileB) {
   return ca === cb || ca.startsWith(`${cb}/`) || cb.startsWith(`${ca}/`);
 }
 
-function analyzeUnitGraph(rawUnits) {
+function analyzeUnitGraph(rawUnits, maxFailures) {
   const units = Array.isArray(rawUnits) ? rawUnits.filter((u) => u && typeof u === "object" && u.id) : [];
   if (!units.length) return { ok: true, laneCollisions: [], readyParallelBatch: [], allRemainingBlocked: false };
   const unitMap = new Map(units.map((u) => [String(u.id), u]));
@@ -241,7 +252,7 @@ function analyzeUnitGraph(rawUnits) {
     return reach.get(uid);
   };
   const laneCollisions = [];
-  const unfinished = units.filter((u) => !UNIT_DONE_SET.has(String(u.status || "pending").toLowerCase()));
+  const unfinished = units.filter((u) => !unitDone(u));
   for (let i = 0; i < unfinished.length; i++) for (let j = i + 1; j < unfinished.length; j++) {
     const [uA, uB] = [unfinished[i], unfinished[j]];
     const [idA, idB] = [String(uA.id), String(uB.id)];
@@ -256,9 +267,10 @@ function analyzeUnitGraph(rawUnits) {
 
   const [readyCands, active] = [[], []];
   for (const u of units) {
-    const st = String(u.status || "pending").toLowerCase();
+    const st = unitStatus(u);
+    const retry = st === "failed" && u.retryable !== false && (Number(u.failures) || 0) < maxFailures;
     if (UNIT_ACTIVE_SET.has(st)) active.push(u);
-    else if (st === "pending" && getDeps(u).every((d) => UNIT_DONE_SET.has(String(unitMap.get(d)?.status || "").toLowerCase()))) readyCands.push(u);
+    else if ((st === "pending" || retry) && getDeps(u).every((d) => unitDone(unitMap.get(d)))) readyCands.push(u);
   }
   const [occupied, readyParallelBatch] = [active.flatMap(getFiles), []];
   for (const c of readyCands) {
@@ -282,19 +294,21 @@ function cmdInitRun(args) {
   const busDir = path.join(resolveRepoRunDir(getRunsRoot(), absRepo), cleanSlug);
   const dirJustCreated = Boolean(fs.mkdirSync(path.join(busDir, "artifacts"), { recursive: true }));
   const cleared = /^(?:none|null)$/i.test(typeof flags["conversation-id"] === "string" ? flags["conversation-id"].trim() : "");
-  const [resolvedCid, skillsDigest, activeHarness, statePath] = [detectHostConversationId(flags["conversation-id"]), computeSkillsDigest(), detectActiveHarness(), path.join(busDir, "state.json")];
+  const resolvedCid = detectHostConversationId(flags["conversation-id"]), activeHarness = detectActiveHarness(), statePath = path.join(busDir, "state.json");
+  const { skillsDigest, bundleDigest, bundleFile } = captureSkillBundle(SOURCE_SKILLS_DIR, busDir, !isMainCliEntry);
+  const snapshot = readRepoGitSnapshot(absRepo), repoCommit = snapshot.head || null;
   if (!dirJustCreated && isFileFast(statePath)) cleanStaleTempFiles(busDir);
   const { state: st, created: stateCreated } = createRunStateIfAbsent(busDir, () => {
     const nowIso = new Date().toISOString();
     return {
-      version: 1, runId: crypto.randomUUID(), zeeVersion: ZEE_VERSION, skillsDigest, repoRoot: absRepo, slug: cleanSlug, busDir,
+      version: 1, runId: crypto.randomUUID(), zeeVersion: ZEE_VERSION, skillsDigest, bundleDigest, repoCommit, repoRoot: absRepo, slug: cleanSlug, busDir,
       activeHarness, conversationId: resolvedCid ? redactSensitiveText(resolvedCid) : null, ...(cleared ? { conversationIdExplicitlyCleared: true } : {}),
       createdAt: nowIso, updatedAt: nowIso, mode,
       level: typeof flags.level === "string" ? redactSensitiveText(flags.level) : null,
       predicate: typeof flags.predicate === "string" ? redactSensitiveText(flags.predicate) : null, resumeNext: null,
       budget: { maxDelegates: resolveDefaultMaxDelegates(mode) }, units: [], readyParallelBatch: [], allRemainingBlocked: false,
       laneCollisions: [], delegatesDispatched: 0, usage: { costUsd: 0, inputTokens: 0, outputTokens: 0 },
-      fallbacksUsed: [], baselineDirtyFiles: readRepoGitSnapshot(absRepo).entries.map((e) => e.file), status: "initialized",
+      fallbacksUsed: [], baselineDirtyFiles: snapshot.entries.map((e) => e.file), status: "initialized",
     };
   }, { dirJustCreated });
   const tsvPath = path.join(busDir, "decisions.tsv");
@@ -304,8 +318,134 @@ function cmdInitRun(args) {
     freshBusDirs.add(path.resolve(busDir));
     try { const stTsv = fs.statSync(tsvPath, { bigint: true }); decisionsCache.set(path.resolve(tsvPath), { mtimeNs: stTsv.mtimeNs, size: stTsv.size, slug: cleanSlug, rows: [] }); } catch {}
   }
-  appendBusEvent(busDir, { type: "init_run", runId: st?.runId || null, zeeVersion: ZEE_VERSION, skillsDigest, slug: cleanSlug, mode, activeHarness, conversationId: st?.conversationId ?? resolvedCid });
-  outJson({ ok: true, activeHarness, runId: st?.runId || null, zeeVersion: ZEE_VERSION, skillsDigest, conversationId: st?.conversationId ?? resolvedCid, busDir, statePath, tsvPath, ...(gitBootstrap ? { gitBootstrap } : {}) });
+  // 重开同名任务时只追加本次观测，不把旧 run 的起始版本改成今天的版本。
+  const initialBundleDigest = st?.bundleDigest ?? null;
+  const versionInfo = { zeeVersion: ZEE_VERSION, skillsDigest, repoCommit, bundleDigest, initialBundleDigest,
+    bundleChanged: initialBundleDigest ? initialBundleDigest !== bundleDigest : null };
+  appendBusEvent(busDir, { type: "init_run", runId: st?.runId || null, ...versionInfo, slug: cleanSlug, mode, activeHarness, conversationId: st?.conversationId ?? resolvedCid });
+  outJson({ ok: true, activeHarness, runId: st?.runId || null, ...versionInfo, bundleFile, conversationId: st?.conversationId ?? resolvedCid, busDir, statePath, tsvPath, ...(gitBootstrap ? { gitBootstrap } : {}) });
+}
+
+// 派发计费按 delegate 去重，结果则按单元去重。编号只比较数值，不从 ID 猜顺序。
+function prepareUnitReport(prev, patch, delegateId, verification) {
+  if (patch.expectedUpdatedAt !== undefined && (!prev || patch.expectedUpdatedAt !== prev.updatedAt)) return "stale";
+  delete patch.expectedUpdatedAt;
+  const { attempt } = patch;
+  const status = unitStatus(patch);
+  const final = unitDone(patch) || ["failed", "blocked", "needs_decision"].includes(status);
+  const resultId = final ? patch.resultId?.trim() || delegateId : "";
+  const history = Array.isArray(prev?.resultHistory) ? prev.resultHistory : [];
+  const previous = history.find((r) => resultId && r.resultId === resultId);
+  const matches = r => r.status === status && r.verification === verification?.outcome;
+  if (prev?.attempt !== undefined && (patch.status !== undefined || attempt !== undefined)
+    && (attempt === undefined || attempt < prev.attempt)) return "stale";
+  if (previous) {
+    if (attempt !== undefined && previous.attempt !== attempt) return "conflict";
+    return matches(previous) ? "duplicate" : "conflict";
+  }
+  if (attempt !== undefined && attempt === prev?.attempt) {
+    const accepted = history.find((r) => r.attempt === attempt);
+    if (accepted) return !final ? "stale" : matches(accepted) ? "duplicate" : "conflict";
+  }
+  if (attempt === undefined && patch.status !== undefined && unitDone(prev) && !unitDone(patch)) return "stale";
+  // 只接收本次结果，不能让整批回写的旧历史覆盖锁内读到的记录。
+  delete patch.resultHistory;
+  delete patch.resultId;
+  if (final && (resultId || attempt !== undefined)) {
+    const record = { status, ...(verification ? { verification: verification.outcome } : {}), ...(attempt !== undefined ? { attempt } : {}), ...(resultId ? { resultId } : {}) };
+    patch.resultHistory = [...history, record];
+    if (resultId) patch.resultId = resultId;
+  }
+  return null;
+}
+
+// 在写锁之外解析一次原始轨迹。调用方只能通过明确的 CLI 参数读文件，单元内容不是文件路径。
+function collectExecutionEvidence(units, file) {
+  const evidence = new Map();
+  if (file !== undefined) {
+    if (units.length !== 1 || units[0].executionEvents !== undefined) failInvalidArgs("--execution-log 必须只对应一个单元，不能重复指定执行证据");
+    try {
+      const data = fs.readFileSync(path.resolve(file), "utf8").replace(/^\uFEFF/, "");
+      units[0].executionEvents = data.split(/\r?\n/).filter(s => s.trim()).map(s => JSON.parse(s));
+    } catch { failInvalidArgs("执行记录不可读或不是有效 JSONL"); }
+  }
+  for (const u of units) {
+    if (u.executionEvents !== undefined) {
+      try { evidence.set(u, summarizeExecution(u.executionEvents)); }
+      catch (e) { failInvalidArgs(e.message); }
+      delete u.executionEvents;
+    }
+    // 这些字段由锁内的持久记录和本轮证据派生，不接受旧快照的回写。
+    delete u.lastExecution;
+    delete u.environmentBlocks;
+    delete u.lastReceipt;
+  }
+  return evidence;
+}
+
+function applyReportEvidence(prev, patch, execution, receipt, scout) {
+  if (execution) patch.lastExecution = execution;
+  if (receipt) patch.lastReceipt = { ok: receipt.ok, status: receipt.status, verdict: receipt.verdict, warningsCount: receipt.warnings.length };
+  let reason = execution?.reason;
+  if (!reason && unitStatus(patch) === "blocked") reason = patch.blockedReason;
+  if (!reason && scout && receipt && !receipt.ok) reason = "scout_unverified";
+  if (!reason && (receipt?.verdict === "BLOCKED" || receipt?.status === "BLOCKED")) reason = "worker_blocked";
+  if (reason) {
+    patch.status = "blocked";
+    patch.blockedReason = reason;
+    if (reason === "environment_blocked") patch.environmentBlocks = (Number(prev?.environmentBlocks) || 0) + 1;
+    delete patch.failures;
+  }
+  delete patch.outputText;
+  delete patch.receipt;
+}
+
+function cmdLocalCheck(args) {
+  const { flags } = parseCommandFlags("local-check", args);
+  if (flags.help) return usage();
+  if (!flags.case) failInvalidArgs("local-check 需要 --case 指定公开样例");
+  const result = localCheck(path.resolve(flags.repo || process.cwd()), flags.case);
+  outJson(result);
+  if (!result.ok) exitCli(result.status === "FAIL" ? 1 : 2);
+}
+
+function cmdReadChanges(args) {
+  const { flags } = parseCommandFlags("read-changes", args);
+  if (flags.help) return usage();
+  if (!flags.file) failInvalidArgs("read-changes 需要 --file 指定仓内文件");
+  const options = { digest: flags.digest };
+  for (const k of ["context", "from", "limit"]) {
+    if (flags[k] === undefined) continue;
+    if (!/^\d+$/.test(flags[k])) failInvalidArgs("--" + k + " 必须为非负整数");
+    options[k] = Number(flags[k]);
+  }
+  const result = projectChanges(path.resolve(flags.repo || process.cwd()), flags.file, options);
+  outJson(result);
+  if (!result.ok) exitCli(2);
+}
+
+function cmdQuickCheck(args) {
+  const { flags } = parseCommandFlags("quick-check", args);
+  if (flags.help) return usage();
+  const root = path.resolve(flags.repo || process.cwd());
+  if (Boolean(flags.staged) === (flags.files !== undefined)) failInvalidArgs("--staged 和 --files 需指定且只指定一种");
+  const files = flags.staged ? [] : JSON.parse(flags.files);
+  if (!Array.isArray(files) || files.some(s => typeof s !== "string" || !s.trim())) failInvalidArgs("--files 必须是非空路径组成的 JSON 数组");
+  const result = flags.staged ? checkStaged(root) : quickCheck(root, files);
+  outJson(result);
+  if (!result.ok) exitCli(result.status === "FAIL" ? 1 : 2);
+}
+
+// 只接受验收方按单元、尝试编号显式绑定的结果。回执文本不能充当验收。
+function boundVerification(units, raw) {
+  if (raw === undefined) return null;
+  const v = JSON.parse(raw), u = units[0];
+  if (units.length !== 1 || !v || v.unitId !== u.id || !u.attempt || v.attempt !== u.attempt ||
+    Object.keys(v).some(k => !["unitId", "attempt", "outcome"].includes(k)) ||
+    !["PASS", "FAIL", "UNVERIFIED"].includes(v.outcome) ||
+    (!unitDone(u) && unitStatus(u) !== "failed") || unitStatus(u) === "skipped" ||
+    (v.outcome === "PASS" && !unitDone(u))) failInvalidArgs("--verification 必须绑定一个匹配的单元、尝试编号和终态，不能用 PASS 覆盖失败");
+  return { unitId: u.id, attempt: u.attempt, outcome: v.outcome };
 }
 
 async function cmdUpdateState(args) {
@@ -325,7 +465,28 @@ async function cmdUpdateState(args) {
     flags.mode = rm;
   }
   const [statePath, unitsToUpsert] = [path.join(busDir, "state.json"), []];
-  const pushUnit = (u) => { if (!u || typeof u !== "object" || Array.isArray(u) || !u.id) failInvalidArgs("--unit-upsert / --units 对象必须包含 id 字段"); unitsToUpsert.push(u); };
+  const pushUnit = (u) => {
+    if (!u || typeof u !== "object" || Array.isArray(u) || !u.id) failInvalidArgs("--unit-upsert / --units 对象必须包含 id 字段");
+    if (u.status !== undefined && (typeof u.status !== "string" || !u.status.trim())) failInvalidArgs("单元 status 必须是非空字符串");
+    if ((u.attempt !== undefined || u.resultId !== undefined) && u.status === undefined) failInvalidArgs("回报 attempt 或 resultId 时必须同时提供 status");
+    if (u.attempt !== undefined && (!Number.isSafeInteger(u.attempt) || u.attempt < 1)) failInvalidArgs("attempt 必须是单元内递增的正整数");
+    if (u.resultId !== undefined && (typeof u.resultId !== "string" || !u.resultId.trim())) failInvalidArgs("resultId 必须是非空字符串");
+    if (u.retryable !== undefined && typeof u.retryable !== "boolean") failInvalidArgs("retryable 必须是布尔值");
+    if (u.expectedUpdatedAt !== undefined && (typeof u.expectedUpdatedAt !== "string" || !u.expectedUpdatedAt.trim())) failInvalidArgs("expectedUpdatedAt 必须是非空时间戳");
+    for (const key of ["worktree", "worktreePath", "receipt", "outputText"]) {
+      if (u[key] != null && typeof u[key] !== "string") failInvalidArgs(key + " 必须是字符串");
+    }
+    for (const key of ["worktree", "worktreePath"]) if (!u[key]?.trim()) delete u[key];
+    if ([u.receipt, u.outputText, flags.receipt].filter(v => v != null).length > 1) failInvalidArgs("同一单元只能指定一份回执");
+    const isText = (v) => typeof v === "string" && v.trim().length > 0;
+    if (u.acceptance !== undefined && (!Array.isArray(u.acceptance) || !u.acceptance.every(isText))) failInvalidArgs("acceptance 必须是由非空字符串组成的数组");
+    if (u.verifyCommand !== undefined && !isText(u.verifyCommand)) failInvalidArgs("verifyCommand 必须是非空字符串");
+    if (u.changedFiles !== undefined && (!Array.isArray(u.changedFiles) || !u.changedFiles.every(isText))) failInvalidArgs("changedFiles 必须是文件路径数组");
+    if (u.changedFiles?.length > MAX_FILES) failInvalidArgs("changedFiles 每轮最多 " + MAX_FILES + " 个，请按单元拆分并逐批核验");
+    if (u.failure !== undefined && (!u.failure || typeof u.failure !== "object" || Array.isArray(u.failure))) failInvalidArgs("failure 必须是对象");
+    for (const key of ["lastVerification", "lastQuickCheck", "sourceBaseline", "pendingChecks", "repair", "verification"]) delete u[key];
+    unitsToUpsert.push(u);
+  };
   const pushArr = (raw, label) => { const arr = JSON.parse(raw); if (!Array.isArray(arr)) failInvalidArgs(`${label} 必须是 JSON 数组`); arr.forEach(pushUnit); };
   if (typeof flags["units-file"] === "string" && flags["units-file"].trim()) {
     const fa = flags["units-file"].trim();
@@ -333,15 +494,27 @@ async function cmdUpdateState(args) {
   }
   if (typeof flags.units === "string") pushArr(flags.units, "--units");
   for (const u of [flags["unit-upsert"]].flat()) if (typeof u === "string") pushUnit(JSON.parse(u));
+  if (unitsToUpsert.length > 1 && (flags.receipt != null || flags.worktree != null)) failInvalidArgs("多个单元须分别绑定回执和工作目录");
+  const observations = collectExecutionEvidence(unitsToUpsert, flags["execution-log"]);
+  const verification = boundVerification(unitsToUpsert, flags.verification);
+  // 耗时解析在写锁外。锁内先去重，再核对分配范围和文件摘要。
+  const snapshot = unitsToUpsert.some(unitDone) ? readRunState(busDir) : null;
+  const delivery = new Map();
+  if (snapshot) for (const u of unitsToUpsert) {
+    const prev = snapshot.units?.find(x => x?.id === u.id);
+    delivery.set(u, planDelivery(snapshot.repoRoot, prev, u, u.worktree ?? u.worktreePath ?? flags.worktree));
+  }
   const budgetObj = typeof flags.budget === "string" ? JSON.parse(flags.budget) : null;
   if (budgetObj !== null && (!budgetObj || typeof budgetObj !== "object" || Array.isArray(budgetObj))) failInvalidArgs("--budget 必须是 JSON 对象");
   const parsedDec = typeof flags.decision === "string" ? JSON.parse(flags.decision) : null;
   if (parsedDec !== null && (!parsedDec || typeof parsedDec !== "object" || Array.isArray(parsedDec) || !parsedDec.decision)) failInvalidArgs("--decision 必须是包含 decision 字段的 JSON 对象");
   const needsReceipt = typeof flags.receipt === "string" || typeof flags.worktree === "string" || unitsToUpsert.some((u) => typeof u.receipt === "string" || typeof u.outputText === "string" || typeof u.worktree === "string" || typeof u.worktreePath === "string");
-  const verifyWorkerReceipt = needsReceipt ? (guardMod || await getGuard()).verifyWorkerReceipt : null;
-  const [receiptWarnings, missingSym] = [[], Symbol("missing")];
+  const guard = needsReceipt || unitsToUpsert.some(unitDone) ? (guardMod || await getGuard()) : null;
+  const [receiptWarnings, ignoredResults, missingSym] = [[], [], Symbol("missing")];
   let valErr = null;
-  const st = withRunStateLock(busDir, (next, commit) => {
+  const st = withRunStateLock(busDir, (current, commit) => {
+    // 整批都是重复或过时回报时，连带的任务状态、预算、决策、时间戳都不变。
+    const next = unitsToUpsert.length ? structuredClone(current) : current;
     if (!freshBusDirs.delete(path.resolve(busDir))) cleanStaleTempFiles(busDir);
     const prevMode = next.mode;
     for (const k of ["status", "mode", "level", "predicate"]) if (typeof flags[k] === "string") next[k] = flags[k];
@@ -370,45 +543,173 @@ async function cmdUpdateState(args) {
       next.units = Array.isArray(next.units) ? next.units : [];
       const idx = next.units.findIndex((u) => u && u.id === rawU.id);
       const [prevU, uObj] = [idx >= 0 ? next.units[idx] : null, { ...rawU }];
-      const rec = typeof uObj.receipt === "string" ? uObj.receipt : typeof uObj.outputText === "string" ? uObj.outputText : typeof flags.receipt === "string" && unitsToUpsert.length === 1 ? flags.receipt : null;
-      const wt = typeof uObj.worktree === "string" ? uObj.worktree : typeof uObj.worktreePath === "string" ? uObj.worktreePath : typeof flags.worktree === "string" && unitsToUpsert.length === 1 ? flags.worktree : null;
-      delete uObj.outputText;
+      const execution = observations.get(rawU);
+      const rec = typeof uObj.receipt === "string" ? uObj.receipt : typeof uObj.outputText === "string" ? uObj.outputText : unitsToUpsert.length === 1 ? flags.receipt : null;
+      const wt = uObj.worktree ?? uObj.worktreePath ?? (unitsToUpsert.length === 1 ? flags.worktree : null);
+      if (wt) {
+        const linked = deliveryRoot(next.repoRoot, wt);
+        if (!linked) {
+          valErr = { ok: false, code: "INVALID_DELIVERY_SCOPE", error: "无法确认回报工作树与当前仓库的关联" };
+          return null;
+        }
+        uObj.worktree = linked;
+        delete uObj.worktreePath;
+      }
+      const role = uObj.role || prevU?.role || "coder";
+      const scout = guard?.isScoutRole(role) || guard?.isScoutRole(prevU?.role);
+      const receipt = (rec != null || wt != null || (scout && unitDone(uObj) && unitStatus(uObj) !== "skipped"))
+        ? guard.verifyWorkerReceipt({ role: scout ? "scout" : role, outputText: rec || "", worktreePath: wt || undefined }) : null;
+      applyReportEvidence(prevU, uObj, execution, receipt, scout);
+      const verifying = /^verifier(?:\.|$)/i.test(role);
+      const conclusion = verifying ? receipt?.verdict : null;
+      if (verification && ["PASS", "FAIL", "UNVERIFIED"].includes(conclusion) &&
+          verification.outcome !== "UNVERIFIED" && conclusion !== verification.outcome) {
+        valErr = { ok: false, code: "CONFLICTING_VERIFICATION", error: "验收员回执与独立验收结论冲突，请核实后重新回报" };
+        return null;
+      }
+      if (conclusion === "UNVERIFIED" || (conclusion === "FAIL" && !verification && unitDone(uObj))) {
+        // 双重受阻时保留执行故障，同时单独记住仍缺可信验收。
+        uObj.lastVerification = { unitId: uObj.id, attempt: uObj.attempt, outcome: "UNVERIFIED" };
+        uObj.status = "blocked";
+        uObj.blockedReason ||= "verification_unverified";
+        delete uObj.failures;
+      }
+      if (verification) {
+        uObj.lastVerification = verification;
+        if (unitStatus(uObj) !== "blocked") {
+          if (verification.outcome === "UNVERIFIED") {
+            uObj.status = "blocked";
+            uObj.blockedReason = "verification_unverified";
+            delete uObj.failures;
+          } else if (verification.outcome === "FAIL") uObj.status = "failed";
+        }
+      }
+      const reason = prepareUnitReport(prevU, uObj, did, verification);
+      if (reason === "conflict") {
+        valErr = { ok: false, code: "CONFLICTING_RESULT", error: `单元 ${uObj.id} 的尝试编号或结果 ID 与已接收的结果冲突，请复核后使用新的尝试编号` };
+        return null;
+      }
+      if (reason) {
+        ignoredResults.push({ id: uObj.id, attempt: uObj.attempt, resultId: uObj.resultId || did, reason });
+        continue;
+      }
+      const invalidScope = scopeError(prevU, rawU, wt);
+      if (invalidScope) {
+        valErr = { ok: false, code: "INVALID_DELIVERY_SCOPE", error: invalidScope };
+        return null;
+      }
+      const awaiting = prevU?.lastVerification?.outcome === "UNVERIFIED" || prevU?.blockedReason === "verification_unverified";
+      if (!verification && unitDone(uObj) && prevU?.lastVerification?.outcome === "FAIL") {
+        valErr = { ok: false, code: "VERIFICATION_REQUIRED", error: "此前独立验收失败，完成前须重新验收本次交付" };
+        return null;
+      }
+      if (awaiting && uObj.status !== undefined && unitStatus(uObj) !== "blocked" && !verification) {
+        valErr = { ok: false, code: "VERIFICATION_REQUIRED", error: "验收未核实，须用新的尝试编号提供匹配的验收结果" };
+        return null;
+      }
+      if (awaiting || prevU?.attempt !== undefined) delete uObj.failures;
+      const plan = delivery.get(rawU);
+      if (plan) {
+        if (!plan.current(next.repoRoot, prevU)) {
+          valErr = { ok: false, code: "DELIVERY_CHANGED", error: "快检期间文件或单元范围有变化，请核对新版本后重新回报" };
+          return null;
+        }
+        if (unitDone(uObj)) applyQuickCheck(uObj, plan.result);
+        if (wt && plan.root) uObj.worktree = plan.root;
+      }
+      const held = unitStatus(prevU) === "blocked" && ["environment_blocked", "execution_uncertain"].includes(prevU.blockedReason);
+      if (held && uObj.status !== undefined && unitStatus(uObj) !== "blocked") {
+        if (execution?.lastExit !== 0 || (prevU.blockedReason === "execution_uncertain" && uObj.effectsChecked !== true)) {
+          valErr = { ok: false, code: "EXECUTION_NOT_CONFIRMED", error: "恢复前请在相同执行环境探测成功并提供新轨迹，副作用不明时另需核实落盘结果并声明 effectsChecked:true" };
+          return null;
+        }
+        delete uObj.blockedReason;
+      }
+      delete uObj.effectsChecked;
+      // 最终回报不能丢掉已分配的文件范围。显式改派在非终态单独更新。
+      if ((unitDone(rawU) || unitStatus(rawU) === "failed") && (prevU?.files?.length || prevU?.fileLane?.length)) {
+        delete uObj.files;
+        delete uObj.fileLane;
+      }
       const merged = { ...(prevU || {}), ...uObj, updatedAt: new Date().toISOString() };
-      merged.failures = uObj.failures !== undefined ? Math.max(0, Number(uObj.failures) || 0) : (Number(prevU?.failures) || 0) + (String(uObj.status ?? "").toLowerCase() === "failed" ? 1 : 0);
-      if (merged.failures >= maxFail && !UNIT_DONE_SET.has(String(merged.status || "pending").toLowerCase())) {
+      if (plan) {
+        if (plan.pending.length && !unitDone(uObj)) merged.pendingChecks = plan.pending;
+        else delete merged.pendingChecks;
+      }
+      if (unitStatus(rawU) === "failed" && rawU.changedFiles?.length)
+        merged.pendingChecks = [...new Set([...(prevU?.pendingChecks || []), ...rawU.changedFiles])];
+      if (unitStatus(prevU) === "blocked" && uObj.status === undefined) merged.blockedReason = prevU.blockedReason;
+      if (!prevU && (uObj.status === undefined || unitStatus(uObj) === "pending" || UNIT_ACTIVE_SET.has(unitStatus(uObj)))) rememberSources(next.repoRoot, merged);
+      if (uObj.status !== undefined) {
+        if (!uObj.lastQuickCheck) delete merged.lastQuickCheck;
+        if (unitStatus(uObj) === "failed") {
+          merged.repair = makeRepair(next.repoRoot, merged, uObj.failure, wt);
+          if (merged.repair?.conflict) {
+            valErr = { ok: false, code: "CONFLICTING_EXAMPLES", error: "同一输入的样例互相矛盾或超过 16 条，请核实验收，未记录失败" };
+            return null;
+          }
+          if (merged.repair?.stale) {
+            valErr = { ok: false, code: "DELIVERY_CHANGED", error: "失败证据与当前文件或检查清单不符，请重新核实，未记录失败" };
+            return null;
+          }
+        } else if (unitDone(uObj)) delete merged.repair;
+      }
+      delete merged.failure;
+      delete merged.changedFiles;
+      if (awaiting && !verification) merged.blockedReason = "verification_unverified";
+      if (held && (uObj.status === undefined || unitStatus(uObj) === "blocked")) {
+        merged.blockedReason = prevU.blockedReason === "execution_uncertain" ? prevU.blockedReason : execution?.reason || prevU.blockedReason;
+      } else if (uObj.status !== undefined && unitStatus(uObj) !== "blocked" && !uObj.blockedReason) delete merged.blockedReason;
+      if (uObj.status !== undefined && !uObj.resultId) delete merged.resultId;
+      const failed = unitStatus(uObj) === "failed";
+      const priorFailures = unitDone(prevU) && uObj.status !== undefined ? 0 : Number(prevU?.failures) || 0;
+      const numberedFailure = failed && (uObj.attempt !== undefined || uObj.resultId);
+      merged.failures = uObj.failures !== undefined && !numberedFailure && !held
+        ? Math.max(0, Number(uObj.failures) || 0)
+        : priorFailures + Number(failed);
+      if (unitStatus(merged) === "failed" && merged.retryable === false) {
+        merged.status = "blocked";
+        merged.blockedReason ||= "non_retryable";
+      } else if (merged.failures >= maxFail && !unitDone(merged)) {
         merged.status = "blocked";
         merged.blockedReason ||= `unit_failures_exhausted(${merged.failures}/${maxFail})`;
       }
-      if (rec !== null || wt !== null) {
-        const rc = verifyWorkerReceipt({ role: merged.role || "coder", outputText: rec || "", worktreePath: wt || undefined });
-        merged.lastReceipt = { ok: rc.ok, status: rc.status, verdict: rc.verdict, warningsCount: rc.warnings.length };
-        rc.warnings.forEach((w) => receiptWarnings.push(`[${merged.id}] ${w}`));
-      }
+      receipt?.warnings.forEach((w) => receiptWarnings.push(`[${merged.id}] ${w}`));
       if (idx >= 0) next.units[idx] = merged; else next.units.push(merged);
     }
     if (!unitsToUpsert.length && (typeof flags.receipt === "string" || typeof flags.worktree === "string")) {
-      receiptWarnings.push(...verifyWorkerReceipt({ role: "coder", outputText: typeof flags.receipt === "string" ? flags.receipt : "", worktreePath: typeof flags.worktree === "string" ? flags.worktree : undefined }).warnings);
+      receiptWarnings.push(...guard.verifyWorkerReceipt({ role: "coder", outputText: typeof flags.receipt === "string" ? flags.receipt : "", worktreePath: typeof flags.worktree === "string" ? flags.worktree : undefined }).warnings);
     }
 
-    const g = analyzeUnitGraph(next.units);
+    const g = analyzeUnitGraph(next.units, maxFail);
     if (!g.ok) { valErr = { ok: false, code: g.code, error: g.error }; return null; }
     Object.assign(next, { laneCollisions: g.laneCollisions, readyParallelBatch: g.readyParallelBatch, allRemainingBlocked: g.allRemainingBlocked });
     if (next.status === "completed" && !flags["allow-incomplete"]) {
       const units = Array.isArray(next.units) ? next.units : [];
-      const unf = units.filter((u) => { const s = String(u?.status || "pending").toLowerCase(); return s === "pending" || UNIT_ACTIVE_SET.has(s); });
+      const unf = units.filter((u) => !unitDone(u));
       if (unf.length) { valErr = { ok: false, code: "INCOMPLETE_UNITS", error: `拒绝标记 completed：尚有 ${unf.length} 个未完结单元 (${unf.map((u) => `${u.id}:${u.status}`).join(", ")})`, hint: "请先完成所有单元或将其标记为 blocked 后转为 handoff（测试强行跳过可传 --allow-incomplete）" }; return null; }
       if (((units.length > 0 && next.mode === "night") || flags["require-report"]) && !readCachedText(path.join(busDir, "morning-report.md"))?.trim()) {
         valErr = { ok: false, code: "MISSING_MORNING_REPORT", error: `拒绝标记 night 任务为 completed：缺少非空晨报文件 ${path.join(busDir, "morning-report.md")}`, hint: "请先在 <busDir>/morning-report.md 写出过夜总结与证据晨报，再将状态置为 completed" };
         return null;
       }
     }
+    if (ignoredResults.length && ignoredResults.length === unitsToUpsert.length) {
+      if (flags.status === "completed" && current.status !== "completed") {
+        valErr = { ok: false, code: "IGNORED_RESULTS", error: "本批回报均已忽略，未变更任务状态。请核对最新状态后单独收口。", ignoredResults };
+      }
+      return current;
+    }
     return commit(redactSensitiveValue(next));
   }, { missing: missingSym });
   if (st === missingSym) failErr({ ok: false, code: "STATE_NOT_FOUND", error: `更新失败：未找到 ${statePath}，请先运行 init-run` });
   if (valErr) { printErr(JSON.stringify(valErr, null, 2)); exitCli(1); }
+  if (ignoredResults.length) appendBusEvent(busDir, { type: "ignored_unit_results", ignoredResults });
+  if (ignoredResults.length && ignoredResults.length === unitsToUpsert.length) {
+    return outJson({ ok: true, statePath, state: st, receiptWarnings, ignoredResults });
+  }
   if (parsedDec) appendDecisionRow(busDir, parsedDec);
   appendBusEvent(busDir, { type: "update_state", status: st.status, mode: st.mode, unitsCount: Array.isArray(st.units) ? st.units.length : 0, readyParallelBatch: st.readyParallelBatch, allRemainingBlocked: st.allRemainingBlocked, ...(receiptWarnings.length ? { receiptWarnings } : {}) });
-  outJson({ ok: true, statePath, state: st, receiptWarnings, ...(st.laneCollisions?.length ? { laneCollisions: st.laneCollisions } : {}) });
+  outJson({ ok: true, statePath, state: st, receiptWarnings, ...(ignoredResults.length ? { ignoredResults } : {}), ...(st.laneCollisions?.length ? { laneCollisions: st.laneCollisions } : {}) });
 }
 
 function cmdLogDecision(args) {
@@ -447,7 +748,8 @@ const readEventsFromRun = (runDir, maxEvents = 20) => {
 
 const summarizeRun = (st, busDir, fallbackSlug, full = false) => ({
   slug: st.slug || fallbackSlug, status: st.status || "unknown", mode: st.mode || "standard",
-  ...(full ? { level: st.level ?? null, predicate: st.predicate ?? null, repoRoot: st.repoRoot || null } : {}),
+  ...(full ? { level: st.level ?? null, predicate: st.predicate ?? null, repoRoot: st.repoRoot || null,
+    repoCommit: st.repoCommit ?? null, skillsDigest: st.skillsDigest ?? null, bundleDigest: st.bundleDigest ?? null } : {}),
   busDir, updatedAt: st.updatedAt || st.createdAt || null, resumeNext: st.resumeNext ?? null,
   readyParallelBatch: Array.isArray(st.readyParallelBatch) ? st.readyParallelBatch : [],
   allRemainingBlocked: Boolean(st.allRemainingBlocked), unitsCount: Array.isArray(st.units) ? st.units.length : 0,
@@ -462,7 +764,17 @@ function findActiveRunsForRepo(repoPath, maxAgeMs = 86400_000) {
     .sort((a, b) => b.tsMs - a.tsMs);
 }
 
-const recordDispatchInState = (busDir, delegateId) => withRunStateLock(busDir, (st, commit) => { const c = countDelegateDispatch(st, delegateId); if (c) commit(); return { state: st, deduplicated: !c }; });
+function requireDispatchable(state, unitId) {
+  const reason = unitDispatchBlock(state, unitId);
+  if (reason) failErr({ ok: false, code: "UNIT_BLOCKED", unitId, reason, error: "此单元已阻塞，请核实原因并先用 update-state 恢复" });
+}
+
+function requireCapacity(busDir, state, delegateId, checkBudgetGate, context) {
+  const gate = checkBudgetGate(busDir, { state, delegateId });
+  if (gate.allowed) return;
+  appendBusEvent(busDir, { type: "budget_blocked", ...context, delegateId: delegateId || null, reason: gate.reason });
+  failErr({ ok: false, code: "BUDGET_EXHAUSTED", error: gate.reason, budget: gate.metrics });
+}
 
 async function cmdListRuns(args) {
   const { flags, positional } = parseCommandFlags("list-runs", args);
@@ -492,6 +804,32 @@ async function cmdListRuns(args) {
     out.hud = out.hudLines.join("\n");
   }
   outJson(out);
+}
+
+// 单独的历史线索，只在直接搜索没有决策命中时计算。英文标识符保持完整。
+function topicFragments(text) {
+  const pieces = new Set();
+  for (const [word] of text.toLowerCase().matchAll(/[a-z0-9_]+|\p{Script=Han}+/gu)) {
+    if (/^[a-z0-9_]/.test(word)) { pieces.add(word); continue; }
+    let prev = "";
+    for (const ch of word) { if (prev) pieces.add(prev + ch); prev = ch; }
+  }
+  return pieces;
+}
+
+const byRelevance = (a, b) => b.score - a.score || String(b.ts || "").localeCompare(String(a.ts || ""));
+function relatedDecisions(topic, candidates, limit) {
+  const query = topicFragments(topic);
+  if (!query.size) return [];
+  const matches = [];
+  for (const d of candidates) {
+    let shared = 0;
+    for (const piece of topicFragments(d.decision)) if (query.has(piece)) shared++;
+    // 预先用开发题确定的最低覆盖率，避免长句只碰巧共用一两个字。
+    if (shared / query.size < 0.25) continue;
+    matches.push({ ...d, score: shared / query.size, requiresVerification: true });
+  }
+  return matches.sort(byRelevance).slice(0, Math.min(3, limit));
 }
 
 const tokenizeTopic = (t) => String(t || "").toLowerCase().split(/[\s\-_./,;:]+/).map((s) => s.trim()).filter(Boolean);
@@ -589,13 +927,20 @@ function cmdRecall(args) {
   const { flags, positional } = parseCommandFlags("recall", args);
   if (flags.help) return usage();
   const repoRoot = path.resolve(typeof flags.repo === "string" && flags.repo.trim() ? flags.repo.trim() : positional[0] || process.cwd());
-  if (!isDirFast(repoRoot)) failErr({ ok: false, error: `仓库路径不存在：${repoRoot}` });
+  const report = buildRecallReport(repoRoot, flags);
+  if (!report.ok) failErr(report);
+  outJson(report);
+}
+
+function buildRecallReport(repoRoot, flags) {
+  if (!isDirFast(repoRoot)) return { ok: false, error: `仓库路径不存在：${repoRoot}` };
   const topic = typeof flags.topic === "string" ? flags.topic.trim() : "";
   const [topicLow, tokens, includeSuperseded] = [topic.toLowerCase(), tokenizeTopic(topic), Boolean(flags["include-superseded"])];
   const [days, limit] = [Number(flags.days) > 0 ? Number(flags.days) : 14, Number(flags.limit) > 0 ? Math.min(100, Number(flags.limit)) : 20];
   const cutoffMs = Date.now() - days * 86400_000;
 
   const [runs, decisions, adrs, glossaryTerms] = [[], [], [], []];
+  const candidates = [];
   let [supersededDecisionCount, supersededAdrCount] = [0, 0];
   for (const { state: st, runDir, slug, tsMs } of listRunEntries({ repoPaths: [repoRoot], strict: true })) {
     if (tsMs >= cutoffMs) runs.push({ slug: st.slug || slug, status: st.status || "unknown", mode: st.mode || "standard", predicate: st.predicate ?? null, updatedAt: st.updatedAt || st.createdAt || null });
@@ -603,13 +948,17 @@ function cmdRecall(args) {
       const dm = Date.parse(d.ts || "");
       if (Number.isFinite(dm) && dm < cutoffMs) continue;
       const score = scoreTopicMatch(`${d.slug} ${d.unit} ${d.phase} ${d.decision} ${d.why} ${d.result}`, topicLow, tokens);
-      if (score <= 0) continue;
+      if (score <= 0) {
+        if (flags.related && !decisions.length && (!d.superseded || includeSuperseded)) candidates.push(d);
+        continue;
+      }
       if (d.superseded) { supersededDecisionCount++; if (!includeSuperseded) continue; }
       decisions.push({ ...d, score });
     }
   }
   runs.sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
-  decisions.sort((a, b) => b.score - a.score || String(b.ts || "").localeCompare(String(a.ts || "")));
+  decisions.sort(byRelevance);
+  const related = flags.related ? { relatedDecisions: decisions.length ? [] : relatedDecisions(topic, candidates, limit) } : {};
 
   const openFindings = readFindingClusters(repoRoot).filter((g) => g.openCount > 0)
     .map(({ pattern, openCount, lastSummary, severity }) => ({ pattern, openCount, lastSummary, severity, systemic: openCount >= 3, score: scoreTopicMatch(`${pattern} ${lastSummary}`, topicLow, tokens) }))
@@ -637,10 +986,10 @@ function cmdRecall(args) {
   }
 
   const transcriptsDir = typeof flags["transcripts-dir"] === "string" && flags["transcripts-dir"].trim() ? path.resolve(flags["transcripts-dir"].trim()) : null;
-  outJson({
+  return {
     ok: true, repoRoot, topic: topic || null, scope: { days, limit, transcriptsDir, includeSuperseded },
-    capsule: { runs: runs.slice(0, 10), decisions: decisions.slice(0, limit), supersededDecisionCount, openFindings: openFindings.slice(0, limit), adrs: adrs.slice(0, 20), supersededAdrCount, glossaryTerms, transcriptHits: transcriptsDir ? scanScopedTranscripts(transcriptsDir, { topic, cutoffMs, limit }) : [] },
-  });
+    capsule: { runs: runs.slice(0, 10), decisions: decisions.slice(0, limit), ...related, supersededDecisionCount, openFindings: openFindings.slice(0, limit), adrs: adrs.slice(0, 20), supersededAdrCount, glossaryTerms, transcriptHits: transcriptsDir ? scanScopedTranscripts(transcriptsDir, { topic, cutoffMs, limit }) : [] },
+  };
 }
 
 function cmdFinding(args) {
@@ -703,24 +1052,28 @@ async function cmdWorktreeCreate(args) {
   try { resolveRefOrGit(absRepo, baseRef); }
   catch { failErr({ ok: false, error: `创建 worktree 失败：基准引用 "${baseRef}" 不存在（0→1 空仓请先执行 init-run --ensure-git 或创建首次 git commit）` }); }
 
-  if (!flags["ignore-budget"] && hasRunState(targetBusDir)) {
-    const bc = checkBudgetGate(targetBusDir, { delegateId });
-    if (!bc.allowed) {
-      appendBusEvent(targetBusDir, { type: "budget_blocked", source: "worktree-create", lane: cleanLane, delegateId, reason: bc.reason });
-      printErr(JSON.stringify({ ok: false, code: "BUDGET_EXHAUSTED", error: bc.reason, budget: bc.metrics }, null, 2));
-      exitCli(1);
-    }
-  }
+  // 预留名额后立即释放状态锁，避免大仓库创建工作树时堵住其他单元。
+  const booking = hasRunState(targetBusDir) ? withRunStateLock(targetBusDir, (state, commit) => {
+    requireDispatchable(state, lane);
+    if (lane !== cleanLane) requireDispatchable(state, cleanLane);
+    if (!checkBudgetGate) return null;
+    requireCapacity(targetBusDir, state, delegateId, checkBudgetGate, { source: "worktree-create", lane: cleanLane });
+    const reserved = countDelegateDispatch(state, delegateId);
+    if (reserved) commit();
+    return { reserved, runId: state.runId };
+  }) : null;
   let wt;
   try { wt = createOrReuseWorktree({ runsRoot, repoRoot: absRepo, slug: cleanSlug, lane: cleanLane, baseRef, branch: flags.branch, realpathRoot: true }); }
   catch (e) {
+    if (booking?.reserved) withRunStateLock(targetBusDir, (state, commit) => {
+      if (state.runId === booking.runId && releaseDelegateDispatch(state, delegateId)) commit();
+    });
     if (e?.code === "WORKTREE_LOCKED") failErr({ ok: false, error: `拒绝覆盖：目标 worktree 正被活跃子代理锁定：${e.wtPath}` });
     if (e?.code === "WORKTREE_DIRTY") failErr({ ok: false, error: `拒绝覆盖：目标 worktree 存在未保存的数据（${e.unsaved ? `未提交改动 ${e.unsaved.changed.length} 项，被忽略的本地数据 ${e.unsaved.ignored.length} 项` : "无法读取 git 状态"}）：${e.wtPath}` });
     throw e;
   }
   let postBudget = null;
-  if (!flags["ignore-budget"] && hasRunState(targetBusDir)) {
-    recordDispatchInState(targetBusDir, delegateId);
+  if (booking) {
     postBudget = checkBudgetGate(targetBusDir);
     appendBusEvent(targetBusDir, { type: "worktree_created", lane: cleanLane, branch: wt.branch || "(detached)", delegateId, delegatesDispatched: postBudget.metrics.delegatesDispatched });
   }
@@ -1280,18 +1633,35 @@ function enforceOptionsEffortFloor(opts) {
   return out;
 }
 
+function storeBrief(base, text, digest) {
+  const primary = base + ".md", versioned = base + "@" + digest.slice(0, 16) + ".md";
+  const expected = text.replace(/\r\n/g, "\n");
+  const read = (file) => {
+    try { return fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n"); }
+    catch (e) { if (e?.code !== "ENOENT") throw e; return null; }
+  };
+  // 已发布的简报不再改写。只有第一次落盘、中文编号撞名或重新派发不同内容时才加锁。
+  if (read(primary) === expected) return primary;
+  return withFileLock(primary, () => {
+    for (const file of [primary, versioned]) {
+      const saved = read(file);
+      if (saved === expected) return file;
+      if (saved === null) { atomicWriteText(file, text); return file; }
+    }
+    throw new Error("同名简报与历史内容不符，已保留原文件，请核对 " + primary);
+  });
+}
+
 function prepareBrief({ targetBusDir, state, role, repoRoot, unitId, authorFamily, reviewerFamily, singleFamilyDegraded, assembleRoleBrief }) {
   if (!targetBusDir) return null;
   const st = state || readRunState(targetBusDir);
   if (!st && !isDirFast(targetBusDir)) return null;
   const unit = unitId && Array.isArray(st?.units) ? st.units.find((u) => u && String(u.id) === String(unitId)) || null : null;
-  const { text, expectedReturn } = assembleRoleBrief({ role, repoRoot: repoRoot || st?.repoRoot || undefined, busDir: targetBusDir, unit, authorFamily, reviewerFamily, singleFamilyDegraded });
-  const [briefFile, outText] = [path.join(targetBusDir, "artifacts", `role-brief-${sanitizeSlug(role)}${unitId ? `-${sanitizeSlug(unitId)}` : ""}.md`), `${text}\n`];
-  if (readCachedText(briefFile) !== outText) {
-    try { fs.writeFileSync(briefFile, outText, "utf8"); }
-    catch (e) { if (e?.code === "ENOENT") { fs.mkdirSync(path.dirname(briefFile), { recursive: true }); fs.writeFileSync(briefFile, outText, "utf8"); } else throw e; }
-  }
-  return { briefFile, expectedReturn };
+  const { text, expectedReturn, loadedFiles, planIncluded, briefDigest } = assembleRoleBrief({ role, repoRoot: repoRoot || st?.repoRoot || undefined, busDir: targetBusDir, unit, authorFamily, reviewerFamily, singleFamilyDegraded });
+  const base = path.join(targetBusDir, "artifacts", `role-brief-${sanitizeSlug(role)}${unitId ? `-${sanitizeSlug(unitId)}` : ""}`);
+  const briefFile = storeBrief(base, text + "\n", briefDigest);
+  const repair = !unitDone(unit) && unitStatus(unit) !== "blocked" && currentRepair(unit, repoRoot || st?.repoRoot);
+  return { briefFile, expectedReturn, loadedFiles, planIncluded, briefDigest, ...(repair ? { repair } : {}), ...(unitId ? { unitMatched: Boolean(unit) } : {}) };
 }
 
 async function cmdResolveModel(args) {
@@ -1310,25 +1680,48 @@ async function cmdResolveModel(args) {
     targetBusDir = (ar.find((r) => ["running", "in_progress"].includes(String(r.state?.status || "").toLowerCase())) || ar[0])?.busDir || null;
   }
   const busState = targetBusDir ? readRunState(targetBusDir) : null;
-  if (busState && !isDry && !ignoreBudget) {
-    const pb = checkBudgetGate(targetBusDir, { state: busState, delegateId });
-    if (!pb.allowed) {
-      appendBusEvent(targetBusDir, { type: "budget_blocked", source: "resolve-model", role, harness, delegateId: delegateId || null, reason: pb.reason });
-      printErr(JSON.stringify({ ok: false, code: "BUDGET_EXHAUSTED", error: pb.reason, budget: pb.metrics }, null, 2));
-      exitCli(1);
-    }
-  }
+  const charge = busState && !isDry && !ignoreBudget;
+  const checkCapacity = (state) => {
+    requireDispatchable(state, unitId);
+    if (charge) requireCapacity(targetBusDir, state, delegateId, checkBudgetGate, { source: "resolve-model", role, harness });
+  };
+  checkCapacity(busState);
   const standaloneObj = () => ({ harness, surface, role, effort: "medium", model: harness === "antigravity" ? "inherit" : null, standalone: true, singleFamilyDegraded: targetSlotName === "adversary", ...(harness === "pi" ? { subagentArgs: {} } : {}), ...(harness === "t3" ? { delegateTarget: null } : {}) });
   const finalize = (payload, standalone = false) => {
     const ri = payload?.resolved || {};
-    let [postBudget, latestState] = [null, busState];
-    if (busState && !isDry && !ignoreBudget) {
-      latestState = recordDispatchInState(targetBusDir, delegateId)?.state || latestState;
-      postBudget = checkBudgetGate(targetBusDir, { state: latestState });
-      appendBusEvent(targetBusDir, { type: "resolve_model", role, harness, surface, standalone, singleFamilyDegraded: Boolean(ri.singleFamilyDegraded), delegateId: delegateId || null, delegatesDispatched: postBudget.metrics.delegatesDispatched });
+    if (harness === "pi" && ri.subagentArgs) {
+      if (unitId) ri.subagentArgs.unitId = unitId;
+      if (targetBusDir && (unitId || flags.bus)) ri.subagentArgs.busDir = targetBusDir;
+      if (delegateId) ri.subagentArgs.delegateId = delegateId;
     }
-    const bi = targetBusDir && !isDry ? prepareBrief({ targetBusDir, state: latestState, role, repoRoot: explicitRepo, unitId, authorFamily: ri.effectiveAuthorFamily || extractModelFamily(authorFamilyRaw), reviewerFamily: ri.family || "", singleFamilyDegraded: Boolean(standalone || ri.singleFamilyDegraded), assembleRoleBrief }) : null;
+    const makeBrief = (state) => prepareBrief({
+      targetBusDir, state, role, repoRoot: explicitRepo, unitId, authorFamily: ri.effectiveAuthorFamily || extractModelFamily(authorFamilyRaw),
+      reviewerFamily: ri.family || "", singleFamilyDegraded: Boolean(standalone || ri.singleFamilyDegraded), assembleRoleBrief,
+    });
+    let postBudget = null, latestState = busState, bi = null;
+    if (charge) {
+      // 预检后额度或单元可能已改变。拿锁复查，以简报成功落盘为记账前提。
+      bi = withRunStateLock(targetBusDir, (state, commit) => {
+        checkCapacity(state);
+        const brief = makeBrief(state);
+        if (countDelegateDispatch(state, delegateId)) commit();
+        latestState = state;
+        postBudget = checkBudgetGate(targetBusDir, { state });
+        return brief;
+      });
+      if (!bi) failErr({ ok: false, code: "RUN_UNAVAILABLE", error: "派发前运行记录已不可用，请核对任务状态" });
+    } else if (targetBusDir && !isDry) bi = makeBrief(busState);
     if (bi && payload.resolved) Object.assign(payload.resolved, bi);
+    if (busState && !isDry) {
+      appendBusEvent(targetBusDir, {
+        type: "resolve_model", role, harness, surface, standalone, singleFamilyDegraded: Boolean(ri.singleFamilyDegraded),
+        delegateId: delegateId || null, delegatesDispatched: latestState.delegatesDispatched, budgetIgnored: ignoreBudget,
+        unitId: unitId || null, unitMatched: bi?.unitMatched ?? null, selectedModel: ri.model ?? ri.delegateTarget?.model ?? null,
+        requestedEffort: ri.effectiveEffort ?? ri.effort ?? null, loadedFiles: bi?.loadedFiles ?? [],
+        planIncluded: bi?.planIncluded ?? false, briefDigest: bi?.briefDigest ?? null,
+        briefFile: bi?.briefFile ? "artifacts/" + path.basename(bi.briefFile) : null,
+      });
+    }
     outJson({ ...payload, ...(bi || {}), ...(postBudget ? { budget: postBudget.metrics, ...(postBudget.warning ? { budgetWarning: postBudget.reason } : {}) } : {}) });
   };
   const loaded = readZeeConfigCached(configPath);
@@ -1613,7 +2006,9 @@ function parseFormalSkillMeta(skillPath, fallbackName) {
     const nextH = nl >= 0 ? rest.slice(nl + 1).search(/^#{1,2}\s/m) : -1;
     covText = nextH >= 0 ? rest.slice(0, nl + 1 + nextH) : rest;
   }
-  const rawCands = [...covText.matchAll(/`([^`\r\n]+)`/g)].map((m) => m[1].trim().replace(/:\d+(?:-\d+)?$/, "")).filter((c) => /[\\/.]/.test(c) && !/\s/.test(c) && !path.isAbsolute(c));
+  const rawCands = [...covText.matchAll(/`([^`\r\n]+)`/g)]
+    .map((m) => m[1].trim().replace(/:\d+(?:-\d+)?$/, "").replace(/\\/g, "/"))
+    .filter((c) => c && c !== syncMatch?.[1] && !c.includes("\0") && !path.win32.isAbsolute(c));
   return cache({ name: text.match(/^name:\s*(.+)$/m)?.[1]?.trim() || fallbackName, syncCommit: syncMatch ? syncMatch[1] : null, rawCands });
 }
 
@@ -1632,25 +2027,34 @@ function detectFormalChecks(targetRepo, canDiff, rootSet, agentSet) {
       const key = path.resolve(skillPath).toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
-      const coveredFiles = [];
+      const candidates = new Set();
       for (const c of meta.rawCands) {
         const abs = path.resolve(targetRepo, c);
         const rt = path.relative(targetRepo, abs);
-        if (!rt.startsWith("..") && fs.existsSync(abs)) { const norm = rt.split(path.sep).join("/"); if (!coveredFiles.includes(norm)) coveredFiles.push(norm); }
+        if (rt && rt !== ".." && !rt.startsWith(".." + path.sep) && !path.isAbsolute(rt)) candidates.add(rt.split(path.sep).join("/"));
       }
       const skillDirRel = path.relative(targetRepo, path.dirname(skillPath)).split(path.sep).join("/");
-      const diffFiles = coveredFiles.filter((f) => !(f === skillDirRel || f.startsWith(`${skillDirRel}/`)));
+      const existingFiles = [...candidates].filter((f) => isFileFast(path.join(targetRepo, f)));
+      // 登记路径要先与基线比对，不能因文件已删除或改名而漏掉它。
+      const diffFiles = [...candidates].filter((f) => !(f === skillDirRel || f.startsWith(`${skillDirRel}/`)));
       let [status, changedFiles] = [meta.syncCommit ? "unknown" : "no-sync-commit", []];
       if (meta.syncCommit && canDiff) {
-        const fastRes = fastDiffCommitFiles(targetRepo, meta.syncCommit, coveredFiles, diffFiles);
+        const fastRes = fastDiffCommitFiles(targetRepo, meta.syncCommit, existingFiles, diffFiles);
         if (fastRes) ({ status, changedFiles } = fastRes);
         else try {
-          execFileSync("git", ["-C", targetRepo, "rev-parse", "--verify", "--quiet", `${meta.syncCommit}^{commit}`], { stdio: ["ignore", "pipe", "pipe"] });
-          changedFiles = coveredFiles.length && diffFiles.length ? execFileSync("git", ["-C", targetRepo, "diff", "--name-only", meta.syncCommit, "--", ...diffFiles], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim().split(/\r?\n/).filter(Boolean) : [];
-          status = !coveredFiles.length ? "no-coverage" : changedFiles.length ? "stale" : "in-sync";
+          const gitPaths = (...args) => execFileSync("git", ["-C", targetRepo, "--literal-pathspecs", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).split("\0").filter(Boolean);
+          const ref = `${meta.syncCommit}^{commit}`;
+          const tracked = new Set(diffFiles.length ? gitPaths("ls-tree", "-rz", "--name-only", ref, "--", ...diffFiles) : []);
+          if (!diffFiles.length) gitPaths("rev-parse", "--verify", "--quiet", ref);
+          const covered = diffFiles.filter((f) => tracked.has(f) || existingFiles.includes(f));
+          const changed = new Set(covered.length ? gitPaths("diff", "--no-renames", "--name-only", "-z", ref, "--", ...covered) : []);
+          changedFiles = covered.filter((f) => changed.has(f) || !tracked.has(f) || !existingFiles.includes(f));
+          status = !covered.length ? "no-coverage" : changedFiles.length ? "stale" : "in-sync";
         } catch { status = "unknown-commit"; }
       }
-      checks.push({ name: meta.name, skillPath, syncCommit: meta.syncCommit, coveredFiles, status, changedFiles });
+      const missingFiles = changedFiles.filter((f) => !existingFiles.includes(f));
+      const coveredFiles = [...existingFiles, ...missingFiles];
+      checks.push({ name: meta.name, skillPath, syncCommit: meta.syncCommit, coveredFiles, existingFiles, missingFiles, status, changedFiles });
     }
   }
   return checks;
@@ -1704,10 +2108,23 @@ function detectProjectProfile(targetRepo, verifyCtlPath, verifySkillPath, rootSe
 async function cmdDoctor(args) {
   const { flags, positional } = parseCommandFlags("doctor", args);
   if (flags.help) return usage();
+  if (flags["probe-execution"] !== undefined) {
+    const mode = flags["probe-execution"];
+    if (!flags.repo?.trim() || !["read", "write"].includes(mode) || positional.length || Object.keys(flags).some(k => !["repo", "probe-execution"].includes(k))) {
+      failInvalidArgs("单独使用 doctor --repo <目标工作目录> --probe-execution read|write");
+    }
+    let result;
+    try { result = probeExecution(path.resolve(flags.repo), mode); }
+    catch (e) { failErr({ ok: false, code: "EXECUTION_PROBE_FAILED", probe: mode, error: e.code || "探测未通过" }); }
+    return outJson(result);
+  }
   const [{ extractModelFamily, getInvalidProjectConfigWarning }, { listActiveCooldowns }, { readProjectConfigCached, readZeeConfigCached, resolveZeeConfigPath }] = [guardMod || await getGuard(), healthMod || await getHealth(), cfgMod || await getCfg()];
   const renderCliHudSnapshot = flags.hud ? (hudMod || await getHud()).renderCliHudSnapshot : null;
   const [activeHarness, runtimeProvider, configPath] = [normalizeHarnessName(flags.harness || detectActiveHarness()), detectRuntimeProvider(), resolveZeeConfigPath(flags.config)];
   const rawRepo = typeof flags.repo === "string" && flags.repo.trim() ? flags.repo.trim() : positional[0];
+  const joinRecall = Boolean(flags["with-recall"]);
+  if (!joinRecall && [...RECALL_VALUES, ...RECALL_SWITCHES].some((k) => flags[k] !== undefined)) failInvalidArgs("doctor 的检索参数需同时指定 --with-recall");
+  if (joinRecall && !rawRepo?.trim()) failInvalidArgs("合并检索时请用 --repo 指定仓库");
   const [targetRepo, wantHud, maxWidth, errors, warnings] = [rawRepo ? path.resolve(rawRepo) : null, Boolean(flags.hud), Math.max(36, Number(flags["max-width"]) || 88), [], []];
   let [cfg, configuredHarnesses, activeHarnessConfigured] = [null, [], false];
 
@@ -1770,7 +2187,8 @@ async function cmdDoctor(args) {
       if (gitWarn) warnings.push(gitWarn);
       for (const fc of projectProfile.formalChecks) {
         if (fc.status === "stale") warnings.push(`形式化校验 ${fc.name} 已过期：覆盖文件自 sync commit ${fc.syncCommit} 后有改动（${fc.changedFiles.join(", ")}），收口前按 /zee-prove maintain 复核。`);
-        else if (fc.status === "unknown-commit" || fc.status === "no-sync-commit") warnings.push(`形式化校验 ${fc.name} 的 sync commit 无法核对（${fc.status}），收口前按 /zee-prove maintain 复核。`);
+        else if (fc.status === "no-coverage") warnings.push(`形式化校验 ${fc.name} 缺少可核对的覆盖文件，收口前按 /zee-prove maintain 复核。`);
+        else if (fc.status !== "in-sync") warnings.push(`形式化校验 ${fc.name} 的 sync commit 无法核对（${fc.status}），收口前按 /zee-prove maintain 复核。`);
       }
       if (projectProfile.configuredTrust && projectProfile.effectiveTrust !== projectProfile.configuredTrust) warnings.push(`项目请求 trustLevel=${projectProfile.configuredTrust}，但可验证性护栏未齐，已强制降级为 effectiveTrust=${projectProfile.effectiveTrust}（缺口：${projectProfile.trustGateGaps.join("；")}）。`);
       const rawRuns = findActiveRunsForRepo(targetRepo, 86400_000);
@@ -1782,14 +2200,17 @@ async function cmdDoctor(args) {
     }
   }
   const cooldowns = listActiveCooldowns();
-  const ok = errors.length === 0 && busWritable;
+  const recall = joinRecall ? buildRecallReport(targetRepo, flags) : null;
+  const ok = errors.length === 0 && busWritable && (!recall || recall.ok);
   if (wantHud && !topHudLines) topHudLines = renderCliHudSnapshot({ state: null, maxWidth });
-  outJson({ ok, zeeVersion: ZEE_VERSION, activeHarness, runtimeProvider, configPath, configExists: Boolean(cfg), configuredHarnesses, activeHarnessConfigured, busWritable, runsRoot, errors, warnings, repoStatus, projectProfile, ...(targetRepo ? { activeRuns: topActiveRuns, systemicFindings: topSystemicFindings } : {}), ...(topHudLines ? { hudLines: topHudLines, hud: topHudLines.join("\n") } : {}), providerHealth: { activeCount: cooldowns.length, cooldowns } });
+  outJson({ ok, zeeVersion: ZEE_VERSION, activeHarness, runtimeProvider, configPath, configExists: Boolean(cfg), configuredHarnesses, activeHarnessConfigured, busWritable, runsRoot, errors, warnings, repoStatus, projectProfile, ...(targetRepo ? { activeRuns: topActiveRuns, systemicFindings: topSystemicFindings } : {}), ...(topHudLines ? { hudLines: topHudLines, hud: topHudLines.join("\n") } : {}), providerHealth: { activeCount: cooldowns.length, cooldowns }, ...(recall ? { recall } : {}) });
   exitCli(ok ? 0 : 1);
 }
 
 const DISPATCH_TABLE = {
-  "init-run": cmdInitRun, "update-state": cmdUpdateState, "log-decision": cmdLogDecision, "list-runs": cmdListRuns,
+  "local-check": cmdLocalCheck,
+  "read-changes": cmdReadChanges,
+  "quick-check": cmdQuickCheck, "init-run": cmdInitRun, "update-state": cmdUpdateState, "log-decision": cmdLogDecision, "list-runs": cmdListRuns,
   recall: cmdRecall, finding: cmdFinding, "worktree-create": cmdWorktreeCreate, "cleanup-worktrees": cmdCleanupWorktrees,
   "sandbox-export": cmdSandboxExport, "sandbox-clean": cmdSandboxClean, "gate-tamper-diff": cmdGateTamperDiff,
   "recommend-models": cmdRecommendModels, "resolve-model": cmdResolveModel, "provider-health": cmdProviderHealth, doctor: cmdDoctor,

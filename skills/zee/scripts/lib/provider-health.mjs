@@ -132,6 +132,7 @@ export const mapRoleToSlotName = (role) => {
   return r === "fast" || r === "scout" ? "fast" : r === "adversary" || r === "reviewer" || r === "judge" || r.startsWith("reviewer.") ? "adversary" : "workhorse";
 };
 
+/** @param {{ role?: string, failedProvider?: string, failedModel?: string, authorFamily?: string, configPath?: string, healthPath?: string, now?: number }} [options] */
 export function findHealthyPiFallback({ role = "coder", failedProvider, failedModel, authorFamily, configPath, healthPath, now = Date.now() } = {}) {
   const loaded = readZeeConfigCached(typeof configPath === "string" && configPath.trim() ? configPath.trim() : undefined);
   if (!loaded.ok) return null;

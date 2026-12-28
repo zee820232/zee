@@ -12,6 +12,7 @@ import {
   ensureShared2100SrcFixture,
   fastGitExec as execFileSync,
   fastMkdtemp,
+  initFastGitRepo,
   fastRmDir,
 } from "./helpers/fast-test-utils.mjs";
 
@@ -1143,7 +1144,7 @@ test("HUD 接线：TUI 下 zee_subagent 运行期间面板展示子代理任务�
         `out({ type: "tool_execution_start", toolName: "read", toolCallId: "t1", args: { path: "src/app.ts" } });`,
         `await new Promise((r) => setTimeout(r, 150));`,
         `out({ type: "tool_execution_end", toolName: "read", toolCallId: "t1", isError: false });`,
-        `out({ type: "message_end", message: { role: "assistant", model: "fake-model", stopReason: "end_turn", usage: { output: 5, cost: { total: 0.02 } }, content: [{ type: "text", text: "ok" }] } });`,
+        `out({ type: "message_end", message: { role: "assistant", model: "fake-model", stopReason: "end_turn", usage: { output: 5, cost: { total: 0.02 } }, content: [{ type: "text", text: "来源 src/app.ts:1\\nReturn: VERDICT: DONE" }] } });`,
       ].join("\n"),
       "utf8",
     );
@@ -1190,6 +1191,10 @@ test("HUD 接线：TUI 下 zee_subagent 运行期间面板展示子代理任务�
     assert.match(after, /\[x\] 核对 app 入口/);
     assert.match(after, /scout · fake-model/);
     assert.ok(renders > 0, "子代理事件应触发 requestRender");
+    fs.writeFileSync(fakePi, fs.readFileSync(fakePi, "utf8").replace("来源 src/app.ts:1", "资料受阻").replace("VERDICT: DONE", "VERDICT: BLOCKED"));
+    await m.tools.get("zee_subagent").execute("tc-hud-stuck", { task: "[zee-worker]\n目标：核对变更", role: "scout" }, undefined, undefined, m.ctx);
+    assert.match(renderNow() || "", /\[!\] 核对变更.*受阻/);
+    assert.doesNotMatch(renderNow() || "", /\[x\] 核对变更/);
 
     await m.commands.get("zee-hud").handler("off", m.ctx);
     assert.equal(widgets.at(-1).key, "zee-hud");
@@ -2071,7 +2076,7 @@ setTimeout(() => {
       role: "assistant",
       model: "auto/fake-sem",
       stopReason: "stop",
-      content: [{ type: "text", text: "ok" }],
+      content: [{ type: "text", text: "并发记录 events.log:1\\nReturn: VERDICT: DONE" }],
       usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { total: 0.001 } },
     },
   }));
@@ -2500,7 +2505,7 @@ if (mode === "argv") {
       role: "assistant",
       model: "auto/fake-big",
       stopReason: "stop",
-      content: [{ type: "text", text: "big prompt received" }],
+      content: [{ type: "text", text: "big prompt received, see argv.json:1\\nReturn: VERDICT: DONE" }],
       usage: { input: 50, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 60, cost: { total: 0.001 } },
     },
   }));
@@ -2520,7 +2525,7 @@ if (mode === "tdd_progress") {
       role: "assistant",
       model: "auto/fake-tdd",
       stopReason: "stop",
-      content: [{ type: "text", text: "STATUS: DONE\\nBRANCH: main\\nHEAD_SHA: 1234567" }],
+      content: [{ type: "text", text: "定位到 src/a.ts:1，四次报错各不相同。\\nReturn: VERDICT: DONE" }],
       usage: { input: 50, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 70, cost: { total: 0.001 } },
     },
   }));
@@ -2570,6 +2575,42 @@ if (mode === "same_err_5") {
     if (prevMode === undefined) delete process.env.ZEE_R2_MISC_MODE; else process.env.ZEE_R2_MISC_MODE = prevMode;
     if (busDir) fastRmDir(path.dirname(busDir));
     fastRmDir(tmpDir);
+  }
+});
+
+test("Pi 的 Jiti 同步加载器不能读取带顶层 await 的 CLI，受阻回报仍应写回并忽略迟到结果", async () => {
+  const repo = initFastGitRepo("zee-pi-bridge-");
+  const url = pathToFileURL(path.join(REPO_ROOT, "pi-extension", "lib-bridge.ts"));
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "require");
+  try {
+    const { busDir } = JSON.parse(await runZeeTool(["init-run", repo, "jiti-block", "--conversation-id", "none"]));
+    const update = (unit) => runZeeTool(["update-state", busDir, "--unit-upsert", JSON.stringify(unit)]);
+    const { state } = JSON.parse(await update({ id: "U", attempt: 1, status: "running" }));
+    const sync = module.createRequire(url);
+    const jiti = Object.assign((id) => {
+      if (id.endsWith("/zee-tool.mjs")) throw new SyntaxError("await is only valid in async functions");
+      return sync(id);
+    }, { evalModule() {}, import: (id) => import(new URL(id, url).href) });
+    // 只在加载此桥接副本时模拟宿主的 require，模块和运行记录均使用实际实现。
+    globalThis.require = jiti;
+    const bridge = await import(url.href + "?jiti-block");
+    assert.equal(bridge.loadedViaJitiRequire, true);
+    const report = () => bridge.recordBlockedUnit(busDir, state.units[0], "environment_blocked", "delegate-1");
+    assert.equal(await report(), "recorded");
+    const read = () => JSON.parse(fs.readFileSync(path.join(busDir, "state.json"), "utf8"));
+    assert.equal(read().units[0].blockedReason, "environment_blocked");
+    assert.equal(read().units[0].failures, 0);
+    assert.deepEqual(read().readyParallelBatch, []);
+    await update({ id: "U", attempt: 2, status: "done", executionEvents: [
+      { type: "item.completed", item: { type: "command_execution", id: "ok", status: "completed", exit_code: 0 } },
+    ] });
+    const completed = read();
+    assert.equal(await report(), "stale");
+    assert.deepEqual(read(), completed);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "require", previous);
+    else delete globalThis.require;
+    fastRmDir(repo);
   }
 });
 
@@ -3134,5 +3175,251 @@ test("审查 r6 第四轮回归：riskPaths 写整个 node_modules 目录时 fin
       }
     } catch {}
     fastRmDir(repo);
+  }
+});
+
+test("Pi 执行受阻不报 completed，实际用量仍记账，已阻塞单元不再派发", async () => {
+  const dir = fastMkdtemp("zee-pi-exec-");
+  const repo = initFastGitRepo("zee-pi-exec-repo-");
+  const previous = process.env.ZEE_PI_BIN;
+  try {
+    const m = createMockPi({ cwd: repo });
+    zeeExtension(m.pi);
+    const { busDir } = JSON.parse(await runZeeTool(["init-run", repo, "pi-launch", "--conversation-id", "none"]));
+    await runZeeTool(["update-state", busDir, "--status", "running", "--units", JSON.stringify([
+      { id: "U", status: "in_progress", attempt: 1 },
+      { id: "A", status: "pending", dependsOn: ["U"] },
+      { id: "S", role: "scout", status: "pending", attempt: 1 },
+      { id: "R", status: "pending" },
+    ])]);
+    const bin = path.join(dir, "fake-pi.mjs");
+    process.env.ZEE_PI_BIN = bin;
+    const tool = m.tools.get("zee_subagent");
+    const invoke = (id, role, unitId) => tool.execute(id, { role, busDir, unitId, task: "检查本地执行环境" }, undefined, undefined, m.ctx);
+    const executed = (events, text) => {
+      const last = { type: "message_end", message: { role: "assistant", stopReason: "stop", usage: { input: 12, output: 5 }, content: [{ type: "text", text }] } };
+      fs.writeFileSync(bin, "for (const item of " + JSON.stringify([...events, last]) + ") console.log(JSON.stringify(item));\n");
+    };
+    const failed = [
+      { type: "tool_execution_start", toolName: "bash", toolCallId: "a", args: { command: "node check.mjs" } },
+      { type: "tool_execution_end", toolName: "bash", toolCallId: "a", isError: true, result: { content: [{ type: "text", text: "Failed to create unified exec process: app runtime provisioning service is unavailable; refusing helper fallback" }] } },
+    ];
+    const state = () => JSON.parse(fs.readFileSync(path.join(busDir, "state.json"), "utf8"));
+    executed(failed, "Return: STATUS: BLOCKED | BRANCH: unknown");
+    const stuck = await invoke("p1", "coder", "U");
+    assert.equal(stuck.details.status, "blocked");
+    assert.equal(stuck.details.stopReason, "environment_blocked");
+    assert.equal(state().usage.totalTokens, 17);
+    assert.equal(state().delegatesDispatched, 1);
+    assert.equal(state().units[0].status, "blocked");
+    assert.equal(state().units[0].blockedReason, "environment_blocked");
+    assert.equal(state().units[0].environmentBlocks, 1);
+    assert.equal(state().units[0].failures, 0);
+    assert.equal(state().units[0].resultId, "p1");
+    assert.equal(stuck.details.unitReport, "recorded");
+    assert.deepEqual(state().readyParallelBatch, ["S", "R"]);
+    const refused = await invoke("p2", "coder", "U");
+    assert.equal(refused.details.status, "blocked");
+    assert.equal(refused.details.budgetExhausted, undefined);
+    assert.equal(state().delegatesDispatched, 1);
+    executed([], "[MISSING] 无法读取\nReturn: VERDICT: DONE");
+    const bad = await invoke("p3", "scout", "S");
+    assert.equal(bad.details.status, "blocked");
+    assert.equal(bad.details.receipt.ok, false);
+    assert.equal(state().units[2].blockedReason, "scout_unverified");
+    assert.deepEqual(state().readyParallelBatch, ["R"]);
+    executed([], "缺少文件。\nReturn: VERDICT: BLOCKED");
+    assert.equal((await invoke("p4", "scout", "R")).details.status, "blocked");
+    assert.equal(state().units[3].blockedReason, "worker_blocked");
+    assert.equal(state().allRemainingBlocked, true);
+    executed([...failed, { type: "tool_execution_end", toolName: "bash", toolCallId: "b", isError: false }], "来自 README.md:1\nReturn: VERDICT: DONE");
+    const green = await invoke("p5", "scout", "V");
+    assert.equal(green.details.status, "completed");
+    assert.equal(state().usage.totalTokens, 68);
+    executed([], "ok");
+    const bare = await invoke("p6", "scout", "X");
+    assert.equal(bare.details.status, "blocked");
+    assert.equal(bare.details.stopReason, "scout_unverified");
+    const alias = await invoke("p7", "fast.history", "Y");
+    assert.equal(alias.details.status, "blocked");
+    assert.equal(alias.details.stopReason, "scout_unverified");
+    const log = fs.readFileSync(path.join(busDir, "events.jsonl"), "utf8").trim().split(/\r?\n/).map(s => JSON.parse(s));
+    const end = log.find(t => t.delegateId === "p1" && t.type === "subagent_end");
+    assert.equal(end.status, "blocked");
+    assert.equal(end.stopReason, "environment_blocked");
+    assert.equal(end.tokens, 17);
+    assert.doesNotMatch(JSON.stringify(log), /refusing helper fallback/);
+  } finally {
+    if (previous === undefined) delete process.env.ZEE_PI_BIN;
+    else process.env.ZEE_PI_BIN = previous;
+    fastRmDir(repo);
+    fastRmDir(dir);
+  }
+});
+
+test("Pi 真实编辑前后仅提示变更范围，重读保留原始行，切换上下文后清零", async () => {
+  const repo = fastMkdtemp("zee-pi-feedback-"), file = "读取.mjs", target = path.join(repo, file);
+  const oldRole = process.env.ZEE_ROLE, oldWorker = process.env.ZEE_WORKER;
+  try {
+    process.env.ZEE_ROLE = "coder";
+    process.env.ZEE_WORKER = "1";
+    const m = createMockPi({ cwd: repo, sessionId: "feedback" });
+    zeeWorkerGuard(m.pi);
+    fs.writeFileSync(target, "// top\n// one\n// two\n// three\n// end\n");
+    const structuredContent = { path: file };
+    const event = (text, offset = 2) => ({ toolName: "read", input: { path: file, offset }, content: [{ type: "text", text }], structuredContent, isError: false });
+    const first = event("// one\n// two\n// three");
+    assert.equal(await m.emit("tool_result", { ...first, isError: true }), undefined);
+    assert.equal(await m.emit("tool_result", first), undefined);
+    const repeat = await m.emit("tool_result", first);
+    assert.equal(repeat?.content[0], first.content[0]);
+    assert.equal(repeat.structuredContent, structuredContent);
+    assert.match(repeat.content[1].text, /重复.*3/);
+    const edit = { toolName: "edit", toolCallId: "p1", input: { path: file, oldText: "// two", newText: "// new" } };
+    assert.equal(await m.emit("tool_call", edit), undefined);
+    fs.writeFileSync(target, "// top\n// one\n// new\n// three\n// end\n");
+    const wrote = await m.emit("tool_result", { ...edit, isError: false, content: [{ type: "text", text: "saved" }] });
+    assert.equal(wrote.content[0].text, "saved");
+    assert.match(wrote.content[1].text, /改动.*3.*offset/);
+    const partial = await m.emit("tool_result", event("// one\n// new\n// three"));
+    assert.match(partial.content[1].text, /重复.*2/);
+    await m.emit("session_compact", {});
+    assert.equal(await m.emit("tool_result", event("// one\n// new\n// three")), undefined);
+  } finally {
+    if (oldWorker === undefined) delete process.env.ZEE_WORKER; else process.env.ZEE_WORKER = oldWorker;
+    if (oldRole === undefined) delete process.env.ZEE_ROLE; else process.env.ZEE_ROLE = oldRole;
+    fastRmDir(repo);
+  }
+});
+
+test("Pi 写码角色在同轮拿到快检诊断，保留已写入结果，失败写入、其他工具与只读角色不重复检查", async () => {
+  const repo = fastMkdtemp("zee-pi-quick-"), file = "新文件.mjs";
+  const oldRole = process.env.ZEE_ROLE, oldWorker = process.env.ZEE_WORKER;
+  const msg = { type: "text", text: "Saved." }, structuredContent = { path: file };
+  const evt = { toolName: "write", input: { path: file }, content: [msg], structuredContent, isError: false };
+  try {
+    process.env.ZEE_ROLE = "coder";
+    process.env.ZEE_WORKER = "1";
+    const m = createMockPi({ cwd: repo });
+    zeeWorkerGuard(m.pi);
+    fs.writeFileSync(path.join(repo, file), "export const a=1;\nreturn 1;");
+    for (const toolName of ["edit", "write"]) {
+      const result = await m.emit("tool_result", { ...evt, toolName });
+      assert.equal(result.structuredContent, structuredContent);
+      assert.equal(result.content[0], msg);
+      assert.equal(result.isError, undefined);
+      assert.match(result.content[1].text, /已保存.*新文件\.mjs:2.*Illegal return statement/);
+      assert.equal(evt.content.length, 1);
+    }
+    assert.equal(await m.emit("tool_result", { ...evt, isError: true }), undefined);
+    assert.equal(await m.emit("tool_result", { ...evt, toolName: "read" }), undefined);
+    process.env.ZEE_ROLE = "scout";
+    assert.equal(await m.emit("tool_result", evt), undefined);
+    process.env.ZEE_ROLE = "ui";
+    fs.writeFileSync(path.join(repo, file), "export const a=2;");
+    assert.equal(await m.emit("tool_result", evt), undefined);
+    assert.equal(fs.readFileSync(path.join(repo, file), "utf8"), "export const a=2;");
+  } finally {
+    if (oldWorker === undefined) delete process.env.ZEE_WORKER; else process.env.ZEE_WORKER = oldWorker;
+    if (oldRole === undefined) delete process.env.ZEE_ROLE; else process.env.ZEE_ROLE = oldRole;
+    fastRmDir(repo);
+  }
+});
+
+test("Pi 单元简报不依赖 worktree，长提示文件和已拼接角色卡也只带一份当前验收", async () => {
+  const dir = fastMkdtemp("zee-pi-unit-");
+  const repo = initFastGitRepo("zee-pi-repo-", { "README.md": "init\n" }, { branch: "pi-unit-fixture" });
+  const previous = process.env.ZEE_PI_BIN;
+  try {
+    const m = createMockPi({ cwd: repo });
+    zeeExtension(m.pi);
+    const bin = path.join(dir, "fake-pi.mjs"), output = path.join(dir, "received.txt");
+    fs.writeFileSync(bin, [
+      'import fs from "node:fs";',
+      'const file = process.argv.find(a => a.startsWith("@") && a.endsWith(".md"));',
+      'const body = file ? fs.readFileSync(file.slice(1), "utf8") : process.argv.at(-1);',
+      'fs.writeFileSync(' + JSON.stringify(output) + ', body);',
+      'const usage = body.includes("已知零费用") ? {input:11,output:7,cost:{total:0}} : undefined;',
+      'console.log(JSON.stringify({type:"message_end",message:{role:"assistant",usage,model:"observed-fixture",stopReason:"stop",content:[{type:"text",text:"Return: VERDICT: PASS"}]}}));',
+    ].join("\n"));
+    process.env.ZEE_PI_BIN = bin;
+    const { busDir } = JSON.parse(await runZeeTool(["init-run", repo, "pi-handoff", "--conversation-id", "none"]));
+    await runZeeTool(["update-state", busDir, "--units", JSON.stringify([
+      { id: "B", acceptance: ["无关单元"] },
+      { id: "A", title: "订单详情", acceptance: ["旧输出精确不变", "空列表输出方括号"], verifyCommand: "node verify-demo.mjs" },
+    ])]);
+    const tool = m.tools.get("zee_subagent");
+    async function capture(id, task, unitId = "A") {
+      await tool.execute(id, { role: "verifier", unitId, busDir, task, thinkingLevel: "low" }, undefined, undefined, m.ctx);
+      return fs.readFileSync(output, "utf8");
+    }
+    const first = await capture("unit-1", "独立复测");
+    const again = await capture("unit-2", first);
+    const long = await capture("unit-3", "# 角色卡：Verifier\n" + "长文".repeat(1600) + "\n请核对末尾");
+    for (const sent of [first, again, long]) {
+      assert.equal(sent.split("空列表输出方括号").length - 1, 1);
+      assert.match(sent, /旧输出精确不变/);
+      assert.match(sent, /verify-demo\.mjs/);
+      assert.doesNotMatch(sent, /无关单元/);
+    }
+    assert.match(long, /请核对末尾/);
+    const missed = await capture("unit-4", "全局检查", "missing");
+    assert.doesNotMatch(missed, /无关单元|空列表输出方括号/);
+    const records = fs.readFileSync(path.join(busDir, "events.jsonl"), "utf8").trim().split(/\r?\n/).map((line) => JSON.parse(line)).filter((e) => e.type === "subagent_end");
+    assert.equal(records.length, 4);
+    assert.deepEqual(records.map((r) => r.unitMatched), [true, true, true, false]);
+    assert.equal(records[0].unitId, "A");
+    assert.equal(records[0].observedModel, "observed-fixture");
+    assert.equal(records[0].requestedEffort, "low");
+    assert.equal(records[0].costReported, false);
+    assert.deepEqual(records[0].loadedFiles, ["skills/zee/worker.md", "skills/zee/roles/verifier.md"]);
+    assert.deepEqual(records[1].loadedFiles, []);
+    assert.equal(records[0].promptDigest, records[1].promptDigest);
+    assert.match(records[0].briefDigest, /^[0-9a-f]{64}$/);
+    assert.doesNotMatch(JSON.stringify(records), /旧输出精确不变/);
+
+    const stale = "# 角色卡：Verifier\n## 当前执行单元约束 (A)\n- 单元目标: 旧版本\n- 用户额外要求保留\n\n任务说明";
+    const refreshed = await capture("unit-5", stale);
+    assert.match(refreshed, /用户额外要求保留/);
+    assert.match(refreshed, /空列表输出方括号/);
+    assert.doesNotMatch(refreshed, /旧版本/);
+    await assert.rejects(capture("unit-6", first, "B"), /单元.*不一致/);
+    await assert.rejects(capture("unit-7", first, "missing"), /单元.*不一致/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(busDir, "state.json"), "utf8")).delegatesDispatched, 5);
+    const worktree = { repoRoot: repo, slug: "pi-handoff", lane: "B", baseRef: "HEAD", autoCleanup: true };
+    const dispatch = (id, args) => tool.execute(id, { role: "verifier", busDir, worktree, ...args }, undefined, undefined, m.ctx);
+    await assert.rejects(dispatch("unit-8", { task: first, unitId: "B" }), /单元.*不一致/);
+    assert(!fs.existsSync(path.join(busDir, "worktrees", "b")), "错误单元在创建工作树之前就应该被拒绝");
+    await dispatch("unit-9", { task: "已知零费用", unitId: "A" });
+    const explicit = fs.readFileSync(output, "utf8");
+    assert.match(explicit, /空列表输出方括号/);
+    assert.doesNotMatch(explicit, /无关单元/);
+    const last = fs.readFileSync(path.join(busDir, "events.jsonl"), "utf8").trim().split(/\r?\n/).map((s) => JSON.parse(s)).find((e) => e.type === "subagent_end" && e.delegateId === "unit-9");
+    assert.equal(last.usageReported, true);
+    assert.equal(last.costReported, true);
+    assert.equal(last.costUsd, 0);
+    assert.equal(last.tokens, 18);
+    await dispatch("unit-10", { task: "兼容原先按车道选单元的用法" });
+    assert.match(fs.readFileSync(output, "utf8"), /无关单元/);
+
+    // 两个任务可以有同编号的单元。透传选模结果时不能自动绑定到另一个任务，也不能二次收费。
+    const other = JSON.parse(await runZeeTool(["init-run", repo, "other-run", "--conversation-id", "none"]));
+    await runZeeTool(["update-state", other.busDir, "--status", "running", "--unit-upsert", JSON.stringify({ id: "A", acceptance: ["同号另一任务"] })]);
+    const usageBefore = JSON.parse(fs.readFileSync(path.join(busDir, "state.json"), "utf8")).delegatesDispatched;
+    const picked = JSON.parse(await runZeeTool(["resolve-model", "--harness", "pi", "--role", "verifier", "--bus", busDir, "--unit", "A",
+      "--delegate-id", "from-cli", "--allow-standalone", "--config", path.join(dir, "absent.json")]));
+    await tool.execute("unit-11", { role: "verifier", task: "核验选中任务", ...picked.resolved.subagentArgs }, undefined, undefined, m.ctx);
+    const actual = fs.readFileSync(output, "utf8");
+    assert.doesNotMatch(actual, /同号另一任务/);
+    assert.match(actual, /空列表输出方括号/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(busDir, "state.json"), "utf8")).delegatesDispatched, usageBefore + 1);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(other.busDir, "state.json"), "utf8")).delegatesDispatched, 0);
+    const trace = fs.readFileSync(path.join(busDir, "events.jsonl"), "utf8").trim().split(/\r?\n/).map((s) => JSON.parse(s));
+    assert.deepEqual(trace.filter((e) => e.delegateId === "from-cli" && ["resolve_model", "subagent_end"].includes(e.type)).map((e) => e.type), ["resolve_model", "subagent_end"]);
+  } finally {
+    if (previous === undefined) delete process.env.ZEE_PI_BIN;
+    else process.env.ZEE_PI_BIN = previous;
+    fastRmDir(repo);
+    fastRmDir(dir);
   }
 });

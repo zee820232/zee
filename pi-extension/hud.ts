@@ -4,7 +4,7 @@ import { clipText, deriveDelegateBudget, textWidth, unitStatusKind } from "./lib
 
 export { clipText, deriveDelegateBudget, textWidth };
 export type HudMode = "auto" | "on" | "off";
-export type HudSubagentStatus = "running" | "completed" | "failed" | "timeout" | "idle_timeout" | "stagnancy_loop" | "aborted";
+export type HudSubagentStatus = "running" | "completed" | "blocked" | "failed" | "timeout" | "idle_timeout" | "stagnancy_loop" | "aborted";
 export interface HudSubagent { id: string; role: string; label: string; unit?: string; model?: string; thinkingLevel?: string; status: HudSubagentStatus; startedAt: number; endedAt?: number; turns: number; cost: number; lastAction?: string; inFlight?: { name: string; detail?: string; since: number }; thinkingSince?: number; branch?: string; }
 export interface HudUnit { id: string; title?: string; role?: string; wave?: string | number; status: string; }
 export interface HudDecision { ts: string; unit: string; phase: string; decision: string; result: string; }
@@ -98,10 +98,10 @@ export function buildHudRun(st: Record<string, unknown>, runDir: string, fallbac
 export const pruneFinishedSubagents = (list: HudSubagent[], now: number) => list.filter((s) => s.status === "running" || !s.endedAt || now - s.endedAt <= HUD_FINISHED_RETENTION_MS);
 export const shouldShowHud = (mode: HudMode, routingMode: string, model: Pick<HudModel, "run" | "subagents">) => mode !== "off" && (mode === "on" || (routingMode !== "off" && (Boolean(model.run) || model.subagents.length > 0)));
 
-const SUBAGENT_BOX: Record<HudSubagentStatus, Seg> = { running: seg("[▸]", "accent", true), completed: seg("[x]", "success"), failed: seg("[✗]", "error"), timeout: seg("[✗]", "warning"), idle_timeout: seg("[✗]", "warning"), stagnancy_loop: seg("[✗]", "warning"), aborted: seg("[-]", "dim") };
+const SUBAGENT_BOX: Record<HudSubagentStatus, Seg> = { running: seg("[▸]", "accent", true), completed: seg("[x]", "success"), blocked: seg("[!]", "warning"), failed: seg("[✗]", "error"), timeout: seg("[✗]", "warning"), idle_timeout: seg("[✗]", "warning"), stagnancy_loop: seg("[✗]", "warning"), aborted: seg("[-]", "dim") };
 const UNIT_BOX: Record<string, Seg> = { done: seg("[x]", "success"), active: seg("[▸]", "accent", true), failed: seg("[✗]", "error"), skipped: seg("[-]", "dim"), pending: seg("[ ]", "dim") };
 const UNIT_STATE_SEG: Record<string, Seg> = { done: seg("已完成", "dim"), active: seg("进行中", "accent"), failed: seg("失败", "error"), skipped: seg("已跳过", "dim"), pending: seg("待开始", "dim") };
-const STATUS_TEXT: Record<HudSubagentStatus, string> = { running: "运行中", completed: "完成", failed: "失败", timeout: "超时", idle_timeout: "空闲超时", stagnancy_loop: "循环早停", aborted: "已中止" };
+const STATUS_TEXT: Record<HudSubagentStatus, string> = { running: "运行中", completed: "完成", blocked: "受阻", failed: "失败", timeout: "超时", idle_timeout: "空闲超时", stagnancy_loop: "循环早停", aborted: "已中止" };
 
 export function renderZeeHud(model: HudModel, width: number, theme: HudTheme = PLAIN_HUD_THEME): string[] {
 	const W = Math.max(24, Math.floor(width));

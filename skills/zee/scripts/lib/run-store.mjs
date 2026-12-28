@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { sleepSync, withFileLock } from "./fs-atomic.mjs";
+import { atomicWriteJson, sleepSync, withFileLock } from "./fs-atomic.mjs";
 import { repoKeyCandidates, resolveGitRoot } from "./repo-utils.mjs";
 
 const [DEFAULT_NIGHT_STALE_MS, COUNTED_MAX] = [86_400_000, 200];
@@ -41,6 +41,9 @@ export const hasRunState = (busDir) => { try { return Boolean(busDir) && fs.stat
 export const runStatus = (state) => String(state?.status || "").toLowerCase();
 export const runConversationId = (state) => (typeof state?.conversationId === "string" ? state.conversationId.trim() : "");
 export const isRunningNightRun = (state) => String(state?.mode || "").toLowerCase() === "night" && runStatus(state) === "running";
+const UNIT_DONE_SET = new Set(["done", "completed", "passed", "skipped"]);
+export const unitStatus = (unit) => typeof unit?.status === "string" ? unit.status.toLowerCase() : "pending";
+export const unitDone = (unit) => UNIT_DONE_SET.has(unitStatus(unit));
 export const isRunStale = (entry, maxAgeMs, now = Date.now()) => maxAgeMs > 0 && Number.isFinite(entry?.tsMs) && now - entry.tsMs > maxAgeMs;
 
 export function readRunState(busDir) {
@@ -58,8 +61,7 @@ export function withRunStateLock(busDir, fn, { missing = null } = {}) {
     const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
     return fn(state, (next = state) => {
       next.updatedAt = new Date().toISOString();
-      const raw = `${JSON.stringify(next, null, 2)}\n`;
-      fs.writeFileSync(statePath, raw, "utf8");
+      const raw = atomicWriteJson(statePath, next);
       cacheState(statePath, raw);
       return next;
     });
@@ -133,6 +135,11 @@ export function matchesRunConversation(state, conversationId, policy = "owner") 
   throw new Error(`未知的会话匹配规则：${policy}`);
 }
 
+/**
+ * @template {{tsMs: number}} T
+ * @param {T[]} entries
+ * @param {(entry: T) => boolean} [predicate]
+ */
 export function pickLatestRun(entries, predicate = () => true) {
   let best = null;
   for (const e of entries) if (predicate(e) && (!best || e.tsMs > best.tsMs)) best = e;

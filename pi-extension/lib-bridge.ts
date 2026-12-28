@@ -9,6 +9,19 @@ const jitiRequire: JitiRequireFn | null = typeof require === "function" && typeo
 export const loadedViaJitiRequire = Boolean(jitiRequire);
 const loadLib = async <T>(rel: string): Promise<T> => (jitiRequire ? jitiRequire(rel) : await import(rel)) as T;
 
+// 复用 CLI 的写锁、尝试编号与就绪队列计算。遇到晚到结果，保留当前单元。
+export async function recordBlockedUnit(busDir: string, unit: Record<string, unknown> | undefined, reason: string, resultId: string) {
+	if (!busDir || !unit?.updatedAt || !unit.id) return "manual";
+	try {
+		// CLI 含顶层 await，Pi 的 Jiti 同步 require 无法解析它。延迟到确需回写时异步加载。
+		const { run } = await import("../skills/zee/scripts/zee-tool.mjs");
+		const patch = { id: unit.id, attempt: unit.attempt, expectedUpdatedAt: unit.updatedAt, status: "blocked", blockedReason: reason, resultId };
+		const result = await run(["update-state", busDir, "--unit-upsert", JSON.stringify(patch)]);
+		if (result.code !== 0) return "manual";
+		return JSON.parse(result.stdout).ignoredResults?.length ? "stale" : "recorded";
+	} catch { return "manual"; }
+}
+
 export function resolveCompatGuardCore(mod: Partial<GuardCoreMod>) {
 	const rec = (mod && typeof mod === "object" ? mod : {}) as Record<string, unknown>;
 	const getRunsRoot = typeof rec.getRunsRoot === "function"
@@ -21,6 +34,9 @@ export function resolveCompatGuardCore(mod: Partial<GuardCoreMod>) {
 }
 
 const guardCoreMod = await loadLib<GuardCoreMod>("../skills/zee/scripts/lib/guard-core.mjs");
+export const { createExecutionTrace, unitDispatchBlock } = await loadLib<typeof import("../skills/zee/scripts/lib/execution.mjs")>("../skills/zee/scripts/lib/execution.mjs");
+export const { afterWrite, writerRole } = await loadLib<typeof import("../skills/zee/scripts/lib/quick-check.mjs")>("../skills/zee/scripts/lib/quick-check.mjs");
+export const { createWorkerFeedback } = await loadLib<typeof import("../skills/zee/scripts/lib/project-changes.mjs")>("../skills/zee/scripts/lib/project-changes.mjs");
 const providerHealthMod = await loadLib<typeof import("../skills/zee/scripts/lib/provider-health.mjs")>("../skills/zee/scripts/lib/provider-health.mjs");
 const fsAtomicMod = await loadLib<typeof import("../skills/zee/scripts/lib/fs-atomic.mjs")>("../skills/zee/scripts/lib/fs-atomic.mjs");
 const repoUtilsMod = await loadLib<typeof import("../skills/zee/scripts/lib/repo-utils.mjs")>("../skills/zee/scripts/lib/repo-utils.mjs");
@@ -30,7 +46,7 @@ const zeeConfigMod = await loadLib<typeof import("../skills/zee/scripts/lib/zee-
 const hudRenderMod = await loadLib<typeof import("../skills/zee/scripts/lib/hud-render.mjs")>("../skills/zee/scripts/lib/hud-render.mjs");
 
 export const { getRunsRoot, resolveDefaultMaxDelegates } = resolveCompatGuardCore(guardCoreMod);
-export const { assembleRoleBrief, checkBudgetGate, checkProjectDenyCommands, enforcePiRoleTools, evaluateDestructiveCommand, evaluateNightContinuation, extractModelFamily, getInvalidProjectConfigWarning, isProtectedGateOrRiskPath, isReadOnlyRoleWriteAllowed, isWithinDir, isWriteAllowedUnderGate, normalizeCutoffRatio, riskPathsMayReachInside, verifyWorkerReceipt } = guardCoreMod;
+export const { assembleRoleBrief, refreshUnitBrief, checkBudgetGate, checkProjectDenyCommands, enforcePiRoleTools, evaluateDestructiveCommand, evaluateNightContinuation, extractModelFamily, getInvalidProjectConfigWarning, isProtectedGateOrRiskPath, isReadOnlyRoleWriteAllowed, isWithinDir, isWriteAllowedUnderGate, normalizeCutoffRatio, riskPathsMayReachInside, isScoutRole, verifyWorkerReceipt } = guardCoreMod;
 export const { analyzeShellCommand, exeBasename, extractShellRedirectTargets, getAllNestedCommands, normalizeCandidateTokenPath, normalizeShellPath, parseCdCommand, splitShellSegments, stripHeredocBodies, stripLeadingEnvAssignments, tokenizeShell } = shellParseMod;
 export const { classifyTransientProviderFailure, clearModelCooldown, findHealthyPiFallback, getModelCooldown, makeModelHealthKey, mapRoleToSlotName, recordModelCooldown } = providerHealthMod;
 export const { atomicWriteJson, withFileLock } = fsAtomicMod;

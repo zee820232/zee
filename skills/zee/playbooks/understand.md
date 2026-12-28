@@ -8,7 +8,7 @@
    - 厘清核心入口、数据流向、模块公开接口契约与测试入口；
    - 每条结论必须附精确文件路径与行号，绝不凭印象概括。
 2. **Why — 查历史演进（Git + ADR + 跨 Run 召回）**：
-   - 先运行 `<ZEE_TOOL> recall --repo <repoRoot> [--topic <关键词>]` 一次捞取本仓 `decisions.tsv`、未闭环园艺簇、`docs/adr/` 与 `GLOSSARY.md`（严格只读本仓，绝不跨仓偷窥）；
+   - 用 `<ZEE_TOOL> recall --repo <repoRoot> --topic <关键词> --related` 读本仓决策、未闭环园艺簇、`docs/adr/` 与 `GLOSSARY.md`。只读本仓。`relatedDecisions` 最多 3 条，仅作线索，须回查原决定或提交。若还需要首次体检，可改用 `doctor --repo <repoRoot> --with-recall --topic <关键词> --related` 并复用 `recall` 字段。
    - 对反直觉或复杂逻辑用 `git log -S <关键词>`、`git log -L <起始>,<结束>:<文件>`、`git show <sha>` 追溯引入原因；
    - 明确区分**原始提交/ADR 记录**与**当前代码推断**；若仓库无历史记录，直说“未查到原因”，绝不编造理由。
 3. **懒沉淀 — 绝不抄写过时目录地图**：

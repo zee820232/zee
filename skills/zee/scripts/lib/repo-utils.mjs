@@ -834,16 +834,16 @@ export function fastCheckSquashTreeMatch(commonDir, absRepo, mergeBase, baseSha,
   return cur === mergeBase && !samePathsSeen ? false : null;
 }
 
-export function fastDiffCommitFiles(targetRepo, shortSha, coveredFiles, diffFiles) {
+export function fastDiffCommitFiles(targetRepo, shortSha, existingFiles, diffFiles) {
   const loc = locateGitDirs(targetRepo);
   if (!loc?.commonDir || !/^[0-9a-f]{4,40}$/i.test(shortSha) || hasWtFilterAttrs(targetRepo)) return null;
   const fullSha = fastResolveRef(loc.gitDir, loc.commonDir, shortSha);
   if (fullSha === "") return { status: "unknown-commit", changedFiles: [] };
   const tree = fullSha ? fastReadHeadTree(loc.commonDir, fullSha) : null;
   if (!tree) return null;
-  if (!coveredFiles.length) return { status: "no-coverage", changedFiles: [] };
-  if (!diffFiles.length) return { status: "in-sync", changedFiles: [] };
-  const changedFiles = diffFiles.filter((f) => {
+  const covered = diffFiles.filter((f) => tree.has(f) || existingFiles.includes(f));
+  if (!covered.length) return { status: "no-coverage", changedFiles: [] };
+  const changedFiles = covered.filter((f) => {
     const info = tree.get(f);
     try { return !info || blobSha(fs.readFileSync(path.join(targetRepo, f))) !== info.sha; } catch { return Boolean(info); }
   });
@@ -876,6 +876,7 @@ export function rollbackWorktreePaths(wtPath, preHead, postHead, rels, untracked
   if (resetHead && preHead) try { execFileSync("git", ["-C", wtPath, "reset", "--hard", preHead], { stdio: "ignore" }); } catch {}
 }
 
+/** @param {{ runsRoot: string, repoRoot: string, slug: string, lane: string, baseRef: string, branch?: string, verifyCommit?: boolean, realpathRoot?: boolean }} options */
 export function createOrReuseWorktree({ runsRoot, repoRoot, slug, lane, baseRef, branch: rawBranch, verifyCommit = false, realpathRoot = false }) {
   const absRepo = path.resolve(repoRoot);
   if (!pathExists(absRepo)) throw mkErr("REPO_NOT_FOUND", { absRepo });

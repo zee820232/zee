@@ -57,7 +57,10 @@ if (!isMainThread) {
 
 async function runStep(name, fn) {
   const started = Date.now();
-  try { return { name, ok: true, exitCode: 0, durationMs: Date.now() - started, ...((await fn()) || {}) }; }
+  try {
+    const result = await fn();
+    return { name, ok: true, exitCode: 0, ...result, durationMs: Date.now() - started };
+  }
   catch (e) { return { name, ok: false, exitCode: 1, durationMs: Date.now() - started, stderr: String(e?.message || e).slice(0, 600) }; }
 }
 
@@ -112,13 +115,22 @@ if (sub === "cleanup") {
 }
 if (sub !== "run" && sub !== "launch") { console.error("用法：node .agents/verify-ctl.mjs <doctor|run|cleanup> [--json]"); process.exit(1); }
 
+const auxNames = ["syntax-typecheck", "eval-calibration", "zee-doctor", "install-dry-run", "e2e-bus-smoke"];
 const spawnWorker = (workerData, label) => new Promise((resolve) => {
-  const w = new Worker(new URL(import.meta.url), { workerData });
+  const w = new Worker(new URL(import.meta.url), { workerData, stdout: asJson });
+  if (asJson) w.stdout.on("data", (chunk) => process.stderr.write(chunk));
   let done = false;
   const finish = (val) => { if (!done) { done = true; w.unref(); resolve(val); } };
-  w.on("message", finish);
-  w.on("error", (e) => finish(workerData.aux ? [{ name: "aux", ok: false, error: e.message }] : [`${label}: ${e.message}`]));
-  w.on("exit", (code) => finish(workerData.aux ? [{ name: "aux", ok: false, error: `exited ${code}` }] : code !== 0 ? [`${label}: exited ${code}`] : []));
+  const fail = (error) => finish(workerData.aux
+    ? auxNames.map((name) => ({ name, ok: false, error }))
+    : [`${label}: ${error}`]);
+  w.on("message", (value) => {
+    if (!Array.isArray(value) || (workerData.aux && !auxNames.every((name, i) => value[i]?.name === name && typeof value[i].ok === "boolean"))) {
+      fail("invalid check result");
+    } else finish(value);
+  });
+  w.on("error", (e) => fail(e.message));
+  w.on("exit", (code) => { if (!done) fail(`exited ${code} without a result`); });
 });
 const unitStart = Date.now();
 const allTests = collectSourceFiles(["tests"], [".test.mjs"]);
@@ -128,16 +140,25 @@ let mainShardPromise = Promise.resolve([]);
 const workerPromises = allTests.flatMap((testFile) => {
   const [k, label, zeeFlatFile] = [shardsFor(testFile), path.basename(testFile), pathToFileURL(testFile).href];
   if (testFile.endsWith("zee-tool.test.mjs")) {
-    mainShardPromise = new Promise((resolve) => { globalThis.__zeeFlatMain = { file: zeeFlatFile, total: k, resolve }; import(zeeFlatFile); });
+    // 首片要用 process.chdir()，只能在主线程运行。JSON 模式仅在测试期间重定向诊断日志。
+    const write = process.stdout.write;
+    if (asJson) process.stdout.write = process.stderr.write.bind(process.stderr);
+    mainShardPromise = new Promise((resolve) => {
+      globalThis.__zeeFlatMain = { file: zeeFlatFile, total: k, resolve };
+      import(zeeFlatFile).catch((err) => resolve([`${label}: ${err.message}`]));
+    }).finally(() => {
+      if (asJson) process.stdout.write = write;
+      delete globalThis.__zeeFlatMain;
+    });
     return Array.from({ length: k - 1 }, (_, i) => spawnWorker({ testFile, zeeFlatFile, zeeFlatShard: i + 1, zeeFlatTotal: k }, `${label}#${i + 1}`));
   }
   return Array.from({ length: k }, (_, s) => spawnWorker({ testFile, zeeFlatFile, zeeFlatShard: s, zeeFlatTotal: k }, `${label}#${s}`));
 });
 const [mainFails, workerResults, [syntaxCheck, evalRes, docRes, instRes, smokeRes]] = await Promise.all([mainShardPromise, Promise.all(workerPromises), auxPromise]);
-const failures = [...mainFails, ...workerResults.flat()];
+const failures = allTests.length ? [...mainFails, ...workerResults.flat()] : ["未发现任何 .test.mjs 测试文件"];
 const unitRes = { name: "unit-tests", ok: !failures.length, exitCode: failures.length ? 1 : 0, durationMs: Date.now() - unitStart, ...(failures.length ? { errors: failures } : {}) };
 const checks = [syntaxCheck, evalRes, unitRes, docRes, instRes, smokeRes];
 const ok = checks.every((c) => c.ok);
-if (asJson) console.log(JSON.stringify({ ok, mode: "run", repoRoot: REPO_ROOT, checks, cleanupPid: null }, null, 2));
+if (asJson) process.stdout.write(JSON.stringify({ ok, mode: "run", repoRoot: REPO_ROOT, checks, cleanupPid: null }, null, 2) + "\n", () => process.exit(ok ? 0 : 1));
 else for (const c of checks) { console.log(`${c.ok ? "PASS" : "FAIL"} ${c.name} (${c.durationMs ?? 0}ms)`); if (!c.ok && (c.stderr || c.error || c.errors)) console.error(c.stderr || c.error || c.errors.join("\n")); }
-process.exit(ok ? 0 : 1);
+if (!asJson) process.exit(ok ? 0 : 1);

@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 完整评审标准以 `skills/zee/roles/reviewer.md` 为单一事实源（全程只读，绝不修改业务源码；外层审查返工硬上限 `maxReviewRounds = 2`，超限转人工）：
 
-- **共有前置**：① 对照原始需求与 `<busDir>/plan.md` 验收标准逐条核验完整性（漏做核心需求直接 `CHANGES_REQUESTED`）；② 必跑 `<ZEE_TOOL> gate-tamper-diff --repo <repoRoot> --working-tree`，若 `requiresCountersign: true` 须核验 `GATE_CHANGE_RATIONALE:`。
+- **共有前置**：① 对照原始需求与 `<busDir>/plan.md` 验收标准逐条核验完整性（漏做核心需求直接 `CHANGES_REQUESTED`）；② 必跑 `<ZEE_TOOL> gate-tamper-diff --repo <repoRoot> --working-tree`，若 `requiresCountersign: true` 须核验 `GATE_CHANGE_RATIONALE:`。③ 涉及已登记校验时在原仓库重跑 `doctor --repo <repoRoot>`。核对 `formalChecks` 中的 `changedFiles` 和 `missingFiles`，改名、删除或基线不明时要求提供 `zee-prove maintain` 复核证据。
 - **`--quick`**：不建外部沙盒，聚焦本次 diff 与门禁异常，输出 `VERDICT: APPROVE | CHANGES_REQUESTED | NEEDS_HUMAN_REVIEW` 与经实证的 `P0/P1` 清单。
 - **`--strict`（默认）**：
   1. `<ZEE_TOOL> sandbox-export --repo <repoRoot> --working-tree --prefix rev` 建隔离沙盒；

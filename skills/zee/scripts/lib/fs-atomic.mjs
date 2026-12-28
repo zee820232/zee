@@ -77,8 +77,12 @@ export function withFileLock(targetPath, fn, { timeoutMs = 5000, staleMs = 15000
   } finally { try { if (JSON.parse(fs.readFileSync(lockPath, "utf8"))?.token === token) fs.unlinkSync(lockPath); } catch {} }
 }
 
-export function atomicWriteJson(filePath, obj, { retries = 8 } = {}) {
-  const [resolved, payload, tmp] = [path.resolve(filePath), `${JSON.stringify(obj, null, 2)}\n`, `${path.resolve(filePath)}.tmp.${process.pid}.${++tmpSeq}`];
+export function atomicWriteJson(filePath, obj, options) {
+  return atomicWriteText(filePath, `${JSON.stringify(obj, null, 2)}\n`, options);
+}
+
+export function atomicWriteText(filePath, payload, { retries = 8 } = {}) {
+  const resolved = path.resolve(filePath), tmp = `${resolved}.tmp.${process.pid}.${++tmpSeq}`;
   let [renamed, lastErr] = [false, null];
   try {
     try { fs.writeFileSync(tmp, payload, "utf8"); }
@@ -87,7 +91,9 @@ export function atomicWriteJson(filePath, obj, { retries = 8 } = {}) {
       try { fs.renameSync(tmp, resolved); renamed = true; break; }
       catch (e) { if (!e || !RENAME_RETRY_CODES.has(e.code)) throw e; lastErr = e; sleepSync(15 + i * 15 + Math.floor(Math.random() * 15)); }
     }
-    if (!renamed) try { fs.writeFileSync(resolved, payload, "utf8"); } catch (fe) { throw lastErr || fe; }
+    // 替换失败时保留上一份完整文件，不能退回原地截断写入。
+    if (!renamed) throw lastErr || new Error("原子替换失败");
+    return payload;
   } finally { if (!renamed) try { fs.unlinkSync(tmp); } catch {} }
 }
 
